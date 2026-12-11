@@ -123,7 +123,11 @@ ISOLATION_MODE=strict
 
 - 必須支援 **HTTP CONNECT**：`http://` 或 `https://` proxy URL。
 - Bun 的 `fetch({ proxy })` 目前原生支援 HTTP/HTTPS proxy，**不支援 SOCKS5**（Bun 的 SOCKS PR 尚未合併）。
-- 若你的 provider 只給 SOCKS5，請在前面放一個 local HTTP CONNECT bridge（例如 gost/3proxy），再把 `http://127.0.0.1:PORT` 填進 gateway。
+- 若你的 provider 只給 SOCKS5，請在前面放一個 local HTTP CONNECT bridge（例如 gost/3proxy），再把 `http://127.0.0.1:PORT` 填進 gateway。本專案內建 `scripts/socks5-bridge.ts`，會為每個 SOCKS5 上游開一個 loopback HTTP CONNECT port：
+  ```bash
+  bun run socks-bridge --file proxies-socks5.txt --base-port 19001
+  ```
+  假設第一行是 `socks5://user:pass@mel.socks.example.com:1080`，就在 `proxies.txt` 加 `ipvanish-mel|http://127.0.0.1:19001|AU`。
 
 ### 3.2 品質
 

@@ -4,3 +4,4 @@ data/
 *.log
 .DS_Store
 proxies.txt
+proxies-socks5.txt

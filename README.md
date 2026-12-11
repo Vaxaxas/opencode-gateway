@@ -126,6 +126,14 @@ tw-01|http://user:pass@203.0.113.10:8080|TW
 jp-01|http://user:pass@198.51.100.20:8080|JP
 ```
 
+若 provider 只提供 SOCKS5（例如 IPVanish），Bun 不支援 `socks5://`，可用內建 bridge 為每個上游開一個 loopback HTTP CONNECT port：
+
+```bash
+bun run socks-bridge --file proxies-socks5.txt --base-port 19001
+```
+
+第一行對應 `http://127.0.0.1:19001`，第二行對應 `19002`，依此類推。把這些 localhost URL 填進 `proxies.txt` 即可。
+
 驗證出口：
 
 ```bash
