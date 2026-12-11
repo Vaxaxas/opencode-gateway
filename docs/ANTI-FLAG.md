@@ -1,0 +1,204 @@
+# 避免被 flag：fingerprint、IP 衛生與操作紀律
+
+> 你說的「被 flash」我按「被 flag / 被風控 / 被限流」理解。若你指的是某個叫 flash 的模型或快取機制，這份文件的前半（fingerprint）與後半（IP 隔離）仍然適用。
+
+## 1. 先分清楚三種失敗
+
+| 現象 | 上游錯誤 | 真正原因 | 正確處理 |
+|---|---|---|---|
+| HTTP 403，訊息含 `FreeTierError` / "only be used from within OpenCode" | `FreeTierError` | Wire fingerprint 不像 OpenCode CLI（UA、session、tools、`<env>`、TLS 等） | 更新 `OPENCODE_VERSION`、確認 Bun、確認 core tools/`<env>` 有注入；不要換 proxy。 |
+| HTTP 429，`FreeUsageLimitError` | 免費額度用完 | 該 exit IP 的 UTC 日桶耗尽 | 停用到 `Retry-After`（通常是 00:00 UTC）；不要 hammer、不要一直換 IP。 |
+| HTTP 429/403，但沒有明確 quota 字樣，或新 IP 很快就被拒 | 可能是 abuse/風控 | IP 信譽、ASN、共享 proxy、行為異常 | 換乾淨的 residential/mobile IP；降低 RPM/併發；檢查是否 rotating proxy。 |
+
+Gateway 會把這三種分開：403 gate 不隔離 route；429 quota 會把 `egressKey` 停到重置；5xx/連線錯誤才隔離 route。
+
+---
+
+## 2. Fingerprint：讓請求真的像 OpenCode CLI
+
+以下是從 **OpenCode 2.4.3 實際 wire capture** 得到的形狀。Gateway 已照這個實作。
+
+### 2.1 標頭
+
+```http
+accept: */*
+accept-encoding: gzip, deflate, br, zstd
+authorization: Bearer public
+content-type: application/json
+user-agent: opencode/latest/2.4.3/cli
+x-opencode-client: cli
+x-opencode-project: <40 hex>
+x-opencode-session: ses_<12 hex><14 base62>
+x-opencode-session-id: ses_<12 hex><14 base62>
+x-session-id: ses_<12 hex><14 base62>
+x-session-affinity: ses_<12 hex><14 base62>
+b3: <trace>-<span>-1-<parent>
+traceparent: 00-<trace>-<span>-01
+```
+
+重點：
+
+- `x-opencode-project` 是 40 個 lowercase hex；gateway 用穩定的 project hash。
+- session ID 必須符合 `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`。Gateway 用 OpenCode 的 descending identifier 演算法，從 session key 決定性生成；同一個對話重試時 ID 不變。
+- 不要加瀏覽器標頭（`sec-ch-ua`、`origin`、`referer` 等）；那只會更像第三方 client。
+- `b3` / `traceparent` 是 OpenCode 的 telemetry 形狀；不是必要，但一起帶更一致。
+
+### 2.2 Body
+
+實際 capture 的重點：
+
+```json
+{
+  "model": "deepseek-v4.1-flash-free",
+  "messages": [
+    { "role": "system", "content": "...\n\n<env>\n  Working directory: ...\n  Workspace root folder: ...\n  Is directory a git repo: no\n  Platform: win32\n</env>" },
+    { "role": "user", "content": "..." }
+  ],
+  "tools": [ /* shell, edit, glob, grep, read + ... */ ],
+  "stream": true,
+  "stream_options": { "include_usage": true },
+  "max_completion_tokens": 32000
+}
+```
+
+- **一定要有 `<env>` 區塊**，內含 `Working directory:`。Gateway 會把它 append 到第一個 system message，不覆蓋客戶端 prompt。
+- **一定要有 core tools**：`shell`、`edit`、`glob`、`grep`、`read`。若 client 自己有同名 tool，client 定義優先；gateway 只補缺的。
+- 上游一律 `stream: true`；非串流 client 由 gateway 聚合。
+- 用 `max_completion_tokens`，不是舊的 `max_tokens`（官方 2.4.3 就是這樣送）。
+- `tool_choice: "none"` 只在 client 完全沒 tools 時使用，避免模型呼叫被注入的 core tools；有 client tools 時保留 client 的 choice。
+
+### 2.3 TLS / HTTP 指紋
+
+- OpenCode 是 Bun 編譯的 binary，請求由 Bun runtime 發出。**Gateway 也必須用 Bun 跑**；用 Node/curl 可能因 TLS/JA4、HTTP/2 settings、header order 被上游或 Cloudflare 標記。
+- 我們的真實測試：Bun gateway → `opencode.ai/inference/openai/v1/chat/completions`，用上述 fingerprint 取得 200 與正常 completion。
+- 不要自己用 `curl` 或 `requests` 去測試免費層；那只會得到 403/429，還會浪費 IP 信譽。
+
+### 2.4 版本
+
+`OPENCODE_VERSION` 直接影響 UA。上游 gate 會隨版本調整；請定期對照：
+
+```bash
+opencode --version
+```
+
+目前測試版本：`2.4.3`。如果上游回 403 且訊息提到版本，先更新這個值，再重啟 gateway。
+
+---
+
+## 3. IP 衛生：不是一直換，而是每個 IP 像一個正常使用者
+
+### 3.1 必做
+
+- **一個 session 黏一個 IP**：gateway 的 affinity 已做；不要在 client 端每次 request 換 `x-gateway-session`。
+- **同一個 IP 不要同時跑太多 session**：`ISOLATION_MODE=strict`（1 session / 1 併發）最保守；`balanced` 最多 8 sessions / 2 併發。
+- **每日上限留餘裕**：`DAILY_REQUEST_CAP=150`，低於上游約 200 的動態值。撞線不代表被 flag，但會浪費一個 IP 到 UTC 重置。
+- **RPM 與間隔**：`ROUTE_RPM=10`、`MIN_REQUEST_GAP_MS=150`。Coding agent 的 tool loop 可能短時間多發；如果經常撞 RPM，分散到更多 IP，而不是提高單 IP RPM。
+- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話突然從 TW 跳到 US 很不自然。
+- **429 不重試**：`Retry-After` 是給你的；重試只會增加失敗紀錄。Gateway 已把 IP 停到重置。
+- **新 IP 暖機**：第一個請求用小一點的 prompt / 少量 output；不要一上線就打 32k 輸出或平行 10 個 session。
+- **Proxy 去重**：用 `verify-proxies` 確認 `egressKey` 不重複；同一個 `/64` 的多個 address 共用 quota。
+- **不要公開 gateway**：沒有 API key 的公開端點會被人打到爆，你的 IP 會先被 flag。
+
+### 3.2 不要做
+
+- 不要用公開 proxy 清單、免費 proxy、已被大量掃描的 datacenter IP。
+- 不要在 429 時立刻換一個新 IP 重試同一個 session；這是最像濫用的模式之一。
+- 不要在同一個 IP 上開幾十個 session 平行跑。
+- 不要每次 request 都換 `x-opencode-session`；session ID 應該跟著對話。
+- 不要用 Node/curl 直接打上游來「測試」；用 gateway 的 `scripts/probe-upstream.ts`，它會帶完整 fingerprint。
+- 不要偽造多個帳號或繞過付費限制；這個專案只做協議轉換與 IP 隔離。
+
+### 3.3 怎麼判斷 IP 已被 flag
+
+- 全新、乾淨的 IP 第一個小請求就 429，`Retry-After` 很長：可能是該 IP/ASN 已被標記，或 proxy 實際出口不是 probe 看到的那個。
+- 同一批 proxy 全部同時 429，但另一個網路正常：可能是 provider 的網段被標記。
+- 403 `FreeTierError` 而不是 429：先檢查 fingerprint/版本，不要急著換 IP。
+- 429 但 `Retry-After` 只有幾秒：可能是 per-minute rate limit，不是日 quota；gateway 會用短冷卻處理（`quotaExhausted=false`）。
+
+處理：
+
+1. 看 `/admin/state` 的 `blockedUntil`、`lastError`、`requestsToday`。
+2. 用 `verify-proxies` 確認出口 IP 與國家。
+3. 把有問題的 proxy 從 `proxies.txt` 移除，讓 affinity 自然過期（或 `POST /admin/reload`）。
+4. 如果多個 IP 都很快被限，降低整體 RPM/併發，或換 provider/網段。
+
+---
+
+## 4. 營運參數建議
+
+### 保守（推薦先這樣）
+
+```dotenv
+ISOLATION_MODE=strict
+MAX_CONCURRENT_PER_ROUTE=1
+MAX_SESSIONS_PER_ROUTE=1
+ROUTE_RPM=6
+MIN_REQUEST_GAP_MS=300
+DAILY_REQUEST_CAP=120
+QUOTA_FAILOVER=1
+LOCK_COUNTRY=1
+```
+
+### 平衡（有多個乾淨 IP）
+
+```dotenv
+ISOLATION_MODE=balanced
+MAX_CONCURRENT_PER_ROUTE=2
+MAX_SESSIONS_PER_ROUTE=4
+ROUTE_RPM=10
+MIN_REQUEST_GAP_MS=150
+DAILY_REQUEST_CAP=150
+```
+
+### 不建議
+
+```dotenv
+ROUTE_RPM=60
+MAX_CONCURRENT_PER_ROUTE=10
+MAX_SESSIONS_PER_ROUTE=100
+DAILY_REQUEST_CAP=500
+```
+
+這組參數會讓單一 IP 看起來像共享代理/爬蟲，即使 protocol 完全正確，也容易被風控。
+
+---
+
+## 5. 事故處理 SOP
+
+### 403 `FreeTierError`
+
+1. `opencode --version` 對照 `OPENCODE_VERSION`。
+2. 確認 gateway 是用 Bun 跑，不是 Node。
+3. 確認 `INJECT_ENV_BLOCK=1`、`INJECT_CORE_TOOLS=1`。
+4. 用 `bun run probe -- --infer` 看上游回應；它會帶完整 fingerprint。
+5. 若版本已最新仍 403，可能是上游 gate 改了；需要重新 capture OpenCode 的請求（見 `docs/CAPTURE.md` 如果你之後補上）並更新 identity。
+
+### 429 `FreeUsageLimitError`
+
+1. 看 `Retry-After`；通常到 00:00 UTC。
+2. 不要把同一個 session 換 IP 重試。
+3. 若有其他乾淨 route，讓 **新 session** 走其他 route；已綁定的 session 等重置。
+4. 如果所有 route 都 429，停止發送，等 UTC 重置或改用 Console key。
+
+### 429 但沒有 quota 字樣
+
+1. 可能是 per-minute/provider rate limit；gateway 會短冷卻 15 秒。
+2. 降低 `ROUTE_RPM` 或增加 route。
+3. 看上游 body 的 `error.type`；若是 `FreeUsageLimitError`，走上面的流程。
+
+### 5xx / 連線錯誤
+
+1. `verify-proxies` 看該 route 是否還活著。
+2. Gateway 會隔離 `QUARANTINE_MS`；若持續失敗，移除 proxy。
+3. 如果是 upstream 5xx（不是 proxy），等一會兒；gateway 會換 route 重試。
+
+---
+
+## 6. 為什麼「保證不被 flag」不存在
+
+- 免費層的限額與 gate 是上游動態調整的；文件沒有公開數字。
+- IP 信譽由第三方（Cloudflare、ASN、abuse 資料庫）決定，gateway 無法控制。
+- 模型、版本、請求形狀都會變；今天的 fingerprint 不代表下個月有效。
+- 真正穩定的是 **Console key / OpenCode Go**；免費層適合研究、輕量使用與可接受的偶發 429。
+
+Gateway 的目標是把可控因素做到最好：fingerprint 一致、session 黏 IP、quota 隔離、429 不重試、RPM/併發有上限、proxy 可驗證。這樣能把「被 flag」的機率降到低，但不能承諾為零。

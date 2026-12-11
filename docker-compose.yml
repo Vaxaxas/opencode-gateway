@@ -1,0 +1,25 @@
+services:
+  gateway:
+    build: .
+    container_name: opencode-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      DB_PATH: /data/gateway.db
+      PROXY_FILE: /app/proxies.txt
+      OPENCODE_WORKDIR: /workspace
+      OPENCODE_PLATFORM: linux
+    volumes:
+      - ./data:/data
+      - ./proxies.txt:/app/proxies.txt:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp

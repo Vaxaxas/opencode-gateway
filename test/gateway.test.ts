@@ -1,0 +1,347 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createApp } from "../src/app.ts";
+import type { App } from "../src/app.ts";
+import { loadConfig } from "../src/config.ts";
+import type { Config } from "../src/config.ts";
+import { startMockUpstream } from "./mock-upstream.ts";
+
+let mock: ReturnType<typeof startMockUpstream>;
+let app: App;
+
+function cfgFor(mockUrl: string, modelsUrl: string): Config {
+  return {
+    ...loadConfig(),
+    upstreamBaseUrl: mockUrl,
+    upstreamModelsUrl: modelsUrl,
+    dbPath: ":memory:",
+    proxies: [],
+    proxyFile: undefined,
+    egressMode: "direct",
+    allowDirect: true,
+    probeIntervalMs: 0,
+    apiKeys: [],
+    allowNoAuth: true,
+    adminToken: "test-admin",
+    defaultModel: "deepseek-v4.1-flash-free",
+    modelFallback: true,
+    freeModelsOnly: true,
+    maxSessionsPerRoute: 100,
+    maxConcurrentPerRoute: 8,
+    routeRpm: 1000,
+    minRequestGapMs: 0,
+    logLevel: "none",
+  };
+}
+
+async function post(path: string, body: unknown): Promise<Response> {
+  return app.fetch(
+    new Request(`http://local${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+function parseSse(text: string): Array<Record<string, any>> {
+  return text
+    .split("\n\n")
+    .map((block) =>
+      block
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim())
+        .join("\n"),
+    )
+    .filter((data) => data && data !== "[DONE]")
+    .map((data) => JSON.parse(data) as Record<string, any>);
+}
+
+beforeAll(async () => {
+  mock = startMockUpstream();
+  app = createApp(cfgFor(mock.url, mock.modelsUrl));
+  await app.ctx.registry.refresh();
+});
+
+afterAll(() => {
+  app?.close();
+  mock?.stop();
+});
+
+describe("models", () => {
+  test("lists free models", async () => {
+    const res = await app.fetch(new Request("http://local/v1/models"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.object).toBe("list");
+    expect(body.data.some((m: any) => m.id === "deepseek-v4.1-flash-free")).toBe(true);
+  });
+});
+
+describe("OpenAI Responses", () => {
+  test("non-stream text", async () => {
+    const res = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "hello",
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.object).toBe("response");
+    expect(body.status).toBe("completed");
+    expect(body.output_text).toBe("mock reply");
+    expect(body.output[0].type).toBe("message");
+    expect(body.usage.input_tokens).toBe(20);
+    expect(body.usage.output_tokens).toBe(4);
+    expect(body.model).toBe("deepseek-v4.1-flash-free");
+  });
+
+  test("stream text events", async () => {
+    const res = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "hello",
+      stream: true,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const events = parseSse(await res.text());
+    expect(events[0]?.type).toBe("response.created");
+    expect(events.some((e) => e.type === "response.output_text.delta" && e.delta === "mock reply")).toBe(true);
+    expect(events.some((e) => e.type === "response.output_text.done")).toBe(true);
+    expect(events.at(-1)?.type).toBe("response.completed");
+    const added = events.find((e) => e.type === "response.output_item.added" && e.item?.type === "message");
+    const completed = events.at(-1)!.response;
+    expect(completed.output[0].id).toBe(added!.item.id);
+    expect(completed.output_text).toBe("mock reply");
+    expect(completed.usage.output_tokens).toBe(4);
+  });
+
+  test("previous_response_id carries context", async () => {
+    const first = (await (
+      await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "first" })
+    ).json()) as any;
+    const second = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "second",
+      previous_response_id: first.id,
+    });
+    expect(second.status).toBe(200);
+    const body = (await second.json()) as any;
+    expect(body.previous_response_id).toBe(first.id);
+    expect(body.output_text).toBe("mock reply");
+  });
+
+  test("function tool call", async () => {
+    const res = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "what is the weather",
+      tools: [
+        {
+          type: "function",
+          name: "get_weather",
+          description: "Get the weather",
+          parameters: {
+            type: "object",
+            properties: { city: { type: "string" } },
+            required: ["city"],
+          },
+        },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    const call = body.output.find((i: any) => i.type === "function_call");
+    expect(call).toBeTruthy();
+    expect(call.name).toBe("get_weather");
+    expect(JSON.parse(call.arguments).city).toBe("Taipei");
+  });
+
+  test("stream function arguments", async () => {
+    const res = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "what is the weather",
+      stream: true,
+      tools: [{ type: "function", name: "get_weather", parameters: { type: "object" } }],
+    });
+    expect(res.status).toBe(200);
+    const events = parseSse(await res.text());
+    expect(events.some((e) => e.type === "response.function_call_arguments.delta")).toBe(true);
+    expect(events.some((e) => e.type === "response.function_call_arguments.done")).toBe(true);
+  });
+
+  test("injected core tools do not leak", async () => {
+    const res = await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "phantom" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.output.some((i: any) => i.type === "function_call")).toBe(false);
+  });
+
+  test("previous_response_id does not replay injected tool calls", async () => {
+    const first = (await (
+      await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "phantom" })
+    ).json()) as any;
+    const second = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "after",
+      previous_response_id: first.id,
+    });
+    expect(second.status).toBe(200);
+    const sent = mock.bodies.at(-1)!;
+    const orphanCalls = (sent.messages as any[]).filter(
+      (m) => m.role === "assistant" && (m.tool_calls?.length ?? 0) > 0,
+    );
+    expect(orphanCalls).toEqual([]);
+  });
+
+  test("background response", async () => {
+    const res = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "hello",
+      background: true,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.status).toBe("queued");
+    await Bun.sleep(150);
+    const poll = await app.fetch(new Request(`http://local/v1/responses/${body.id}`));
+    expect(poll.status).toBe(200);
+    const done = (await poll.json()) as any;
+    expect(done.id).toBe(body.id);
+    expect(done.status).toBe("completed");
+    expect(done.output_text).toBe("mock reply");
+  });
+});
+
+describe("Anthropic Messages", () => {
+  test("non-stream text", async () => {
+    const res = await post("/v1/messages", {
+      model: "claude-sonnet-4-5",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.type).toBe("message");
+    expect(body.role).toBe("assistant");
+    expect(body.content[0].type).toBe("text");
+    expect(body.content[0].text).toBe("mock reply");
+    expect(body.stop_reason).toBe("end_turn");
+    expect(body.usage.output_tokens).toBe(4);
+    expect(body.model).toBe("claude-sonnet-4-5");
+  });
+
+  test("stream text events", async () => {
+    const res = await post("/v1/messages", {
+      model: "claude-sonnet-4-5",
+      max_tokens: 128,
+      stream: true,
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(res.status).toBe(200);
+    const events = parseSse(await res.text());
+    expect(events[0]?.type).toBe("message_start");
+    expect(events.some((e) => e.type === "content_block_delta" && e.delta?.type === "text_delta")).toBe(true);
+    expect(events.at(-1)?.type).toBe("message_stop");
+  });
+
+  test("tool use", async () => {
+    const res = await post("/v1/messages", {
+      model: "claude-sonnet-4-5",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "what is the weather" }],
+      tools: [
+        {
+          name: "get_weather",
+          description: "Get the weather",
+          input_schema: {
+            type: "object",
+            properties: { city: { type: "string" } },
+            required: ["city"],
+          },
+        },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    const tool = body.content.find((b: any) => b.type === "tool_use");
+    expect(tool).toBeTruthy();
+    expect(tool.name).toBe("get_weather");
+    expect(tool.input.city).toBe("Taipei");
+    expect(body.stop_reason).toBe("tool_use");
+  });
+
+  test("count_tokens", async () => {
+    const res = await post("/v1/messages/count_tokens", {
+      model: "claude-sonnet-4-5",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hello world" }],
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.input_tokens).toBeGreaterThan(0);
+  });
+
+  test("stream tool use", async () => {
+    const res = await post("/v1/messages", {
+      model: "claude-sonnet-4-5",
+      max_tokens: 128,
+      stream: true,
+      messages: [{ role: "user", content: "what is the weather" }],
+      tools: [{ name: "get_weather", input_schema: { type: "object" } }],
+    });
+    expect(res.status).toBe(200);
+    const events = parseSse(await res.text());
+    const start = events.find((e) => e.type === "content_block_start" && e.content_block?.type === "tool_use");
+    expect(start).toBeTruthy();
+    const delta = events.find((e) => e.type === "content_block_delta" && e.delta?.type === "input_json_delta");
+    expect(delta).toBeTruthy();
+    expect(JSON.parse(delta!.delta.partial_json).city).toBe("Taipei");
+    const messageDelta = events.find((e) => e.type === "message_delta");
+    expect(messageDelta?.delta?.stop_reason).toBe("tool_use");
+  });
+});
+
+describe("quota", () => {
+  test("429 is surfaced and the egress is parked", async () => {
+    const res = await post("/v1/responses", { model: "quota-free", input: "hello" });
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBeTruthy();
+    const body = (await res.json()) as any;
+    expect(body.error.message).toContain("Free usage limit");
+    const stats = app.ctx.pool.stats() as any;
+    const direct = stats.routes.find((r: any) => r.id === "direct");
+    expect(direct.blockedUntil).toBeTruthy();
+  });
+});
+
+describe("strict isolation", () => {
+  test("a pinned session can reuse its only slot", async () => {
+    const strict = createApp({
+      ...cfgFor(mock.url, mock.modelsUrl),
+      maxSessionsPerRoute: 1,
+      maxConcurrentPerRoute: 1,
+      routeRpm: 1000,
+      minRequestGapMs: 0,
+    });
+    await strict.ctx.registry.refresh();
+    try {
+      const send = () =>
+        strict.fetch(
+          new Request("http://local/v1/responses", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: "Bearer test",
+              "x-gateway-session": "strict-session",
+            },
+            body: JSON.stringify({ model: "deepseek-v4.1-flash-free", input: "hello" }),
+          }),
+        );
+      expect((await send()).status).toBe(200);
+      expect((await send()).status).toBe(200);
+    } finally {
+      strict.close();
+    }
+  });
+});
+
+

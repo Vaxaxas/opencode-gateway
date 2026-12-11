@@ -1,0 +1,218 @@
+import type { Config } from "./config.ts";
+import type { Logger } from "./util/log.ts";
+import { GatewayError, notFound } from "./util/errors.ts";
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  context: number;
+  output: number;
+  tools: boolean;
+  vision: boolean;
+  reasoning: boolean;
+  raw: Record<string, unknown>;
+}
+
+const FALLBACK_FREE_MODELS = [
+  "big-pickle",
+  "deepseek-v4.1-flash-free",
+  "flint-v1.1-free",
+  "hy4-flash-free",
+  "iceman-free",
+  "mimo-v2.6-flash-free",
+  "muse-ember-1.1-free",
+  "nemotron-3.5-lightning-free",
+  "nemotron-3.5-super-vl-free",
+  "seaglass-alpha-free",
+  "subq-savant-1.4-free",
+  "tidepool-alpha-free",
+];
+
+const FALLBACK_SET = new Set(FALLBACK_FREE_MODELS);
+
+function isFree(id: string): boolean {
+  return /-free$/i.test(id) || id === "big-pickle";
+}
+
+function toModelInfo(raw: Record<string, any>): ModelInfo {
+  const limit = raw.limit ?? {};
+  const caps = raw.capabilities ?? {};
+  const input = Array.isArray(raw.modalities?.input)
+    ? raw.modalities.input
+    : Array.isArray(caps.input)
+      ? caps.input
+      : ["text"];
+  return {
+    id: String(raw.id),
+    name: String(raw.name ?? raw.id),
+    context: Number(limit.context ?? 128_000),
+    output: Number(limit.output ?? 32_000),
+    tools: caps.tools?.supported !== false && caps.tools !== false,
+    vision: input.includes("image"),
+    reasoning: !!(caps.reasoning?.supported ?? raw.reasoning),
+    raw,
+  };
+}
+
+export class ModelRegistry {
+  private models = new Map<string, ModelInfo>();
+  private lastRefresh = 0;
+  private refreshing: Promise<void> | null = null;
+
+  constructor(
+    private readonly cfg: Config,
+    private readonly log: Logger,
+  ) {
+    for (const id of FALLBACK_FREE_MODELS) {
+      this.models.set(id, toModelInfo({ id, name: id, limit: { context: 128_000, output: 32_000 } }));
+    }
+  }
+
+  get size(): number {
+    return this.models.size;
+  }
+
+  async refresh(): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = this.doRefresh().finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async doRefresh(): Promise<void> {
+    try {
+      if (this.cfg.egressMode === "proxy_only" && this.cfg.proxies.length === 0) {
+        throw new Error("proxy_only mode has no proxies for model refresh");
+      }
+      // Do not leak the host IP to the model catalog endpoint when the
+      // operator has configured proxies. The first proxy is enough for this
+      // low-volume metadata call; a failed refresh keeps the fallback catalog
+      // and is retried later. `direct` mode deliberately stays direct.
+      const proxy =
+        this.cfg.egressMode !== "direct" && this.cfg.proxies.length > 0
+          ? { url: this.cfg.proxies[0]!.url, respectNoProxy: false }
+          : undefined;
+      const res = await fetch(this.cfg.upstreamModelsUrl, {
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
+          "user-agent": this.cfg.userAgent,
+          "x-opencode-client": "cli",
+        },
+        ...(proxy ? { proxy } : {}),
+        signal: AbortSignal.timeout(10_000),
+      } as any);
+      if (!res.ok) throw new Error(`models endpoint returned ${res.status}`);
+      const body = (await res.json()) as { data?: Array<Record<string, any>> };
+      const data = Array.isArray(body.data) ? body.data : [];
+      if (data.length === 0) throw new Error("empty model catalog");
+      const next = new Map<string, ModelInfo>();
+      for (const raw of data) {
+        if (!raw?.id) continue;
+        const id = String(raw.id);
+        if (this.cfg.freeModelsOnly && !isFree(id)) continue;
+        next.set(id, toModelInfo(raw));
+      }
+      if (next.size > 0) {
+        this.models = next;
+        this.lastRefresh = Date.now();
+        this.log.info("model catalog refreshed", { models: next.size });
+      }
+    } catch (err) {
+      this.log.warn("model refresh failed; using fallback catalog", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  start(): void {
+    void this.refresh();
+    const timer = setInterval(() => void this.refresh(), 10 * 60_000);
+    timer.unref?.();
+  }
+
+  all(): ModelInfo[] {
+    return [...this.models.values()];
+  }
+
+  get(id: string): ModelInfo | undefined {
+    return this.models.get(id);
+  }
+
+  resolve(requested: string): { requested: string; upstream: string; info: ModelInfo } {
+    const cleaned = requested.replace(/^opencode\//, "");
+    const mapped = this.cfg.modelMap[requested] ?? this.cfg.modelMap[cleaned];
+    const candidate = mapped ?? cleaned;
+
+    const direct = this.models.get(candidate);
+    if (direct) return { requested, upstream: direct.id, info: direct };
+
+    const fallback = this.models.get(this.cfg.defaultModel);
+    if (!fallback && this.cfg.modelFallback) {
+      // The catalog has not loaded and the default is not in the fallback set.
+      const info = toModelInfo({
+        id: this.cfg.defaultModel,
+        name: this.cfg.defaultModel,
+        limit: { context: 128_000, output: 32_000 },
+      });
+      return { requested, upstream: info.id, info };
+    }
+
+    const looksForeign =
+      /^(claude|gpt|o[134]|codex|gemini|grok|deepseek|qwen|kimi|glm|minimax|mistral|llama)/i.test(candidate);
+    if (this.cfg.modelFallback && (looksForeign || mapped)) {
+      return { requested, upstream: fallback!.id, info: fallback! };
+    }
+    if (mapped && fallback) return { requested, upstream: fallback.id, info: fallback };
+
+    throw new GatewayError({
+      status: 404,
+      type: "not_found_error",
+      message: `Model '${requested}' is not in the free catalog`,
+      code: "model_not_found",
+    });
+  }
+
+  openAIList(): object {
+    return {
+      object: "list",
+      data: this.all().map((m) => ({
+        id: m.id,
+        object: "model",
+        created: Math.floor(this.lastRefresh / 1000) || 0,
+        owned_by: "opencode",
+        name: m.name,
+        type: "chat",
+        capabilities: {
+          tools: m.tools,
+          input: m.vision ? ["text", "image"] : ["text"],
+          output: ["text"],
+          reasoning: { supported: m.reasoning },
+        },
+        limit: { context: m.context, output: m.output },
+      })),
+    };
+  }
+
+  anthropicList(): object {
+    return {
+      data: this.all().map((m) => ({
+        id: m.id,
+        type: "model",
+        display_name: m.name,
+        created_at: new Date(this.lastRefresh || Date.now()).toISOString(),
+      })),
+      has_more: false,
+      first_id: this.all()[0]?.id ?? null,
+      last_id: this.all().at(-1)?.id ?? null,
+    };
+  }
+}
+
+export function requireModel(registry: ModelRegistry, requested: string): ReturnType<ModelRegistry["resolve"]> {
+  if (!requested || typeof requested !== "string") {
+    throw notFound("A model is required");
+  }
+  return registry.resolve(requested);
+}

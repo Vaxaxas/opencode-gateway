@@ -1,0 +1,25 @@
+{
+  "name": "opencode-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "OpenAI Responses + Anthropic Messages gateway over the OpenCode free tier, with an isolated egress pool.",
+  "module": "src/index.ts",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "probe": "bun scripts/probe-upstream.ts",
+    "verify-proxies": "bun scripts/verify-proxies.ts",
+    "smoke": "bun scripts/sdk-smoke.ts",
+    "sdk-smoke": "bun scripts/sdk-smoke.ts"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@types/bun": "latest",
+    "openai": "^7.72.0",
+    "typescript": "^5"
+  }
+}

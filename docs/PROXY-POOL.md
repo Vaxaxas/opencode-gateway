@@ -1,0 +1,217 @@
+# Egress pool 與 IP 隔離
+
+## 1. 為什麼要池化
+
+OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per account、per API key 或 per session。對 gateway 來說，一個出口 IP 就是一個「每日額度桶」：
+
+- Key 形狀：`ip::<ip>`；IPv6 取前 4 個 hextet（`/64`），所以同一個 `/64` 內換 address 不會換桶。
+- 視窗：UTC 日曆日；`Retry-After` 通常就是距離下一個 `00:00 UTC` 的秒數。
+- 429 類型：`FreeUsageLimitError`（免費額度用完）或 `GoUsageLimitError`（Go 額度）；兩者都不該重試。
+- 200 才計數：上游在 provider 回應成功後 `track()`；429 在 provider 呼叫前就丟出，所以 429 不消耗 token，但會把該 IP 標記為耗尽。
+- 新 IP 可能有一段「lifetime count < 7 × daily limit」的加倍期；這是上游動態行為，**不要依賴**。本 gateway 用保守的 `DAILY_REQUEST_CAP=150`。
+- 數字不是公開合約：社群量測從 ~168 到 ~939 都有；文件只說每日上限、動態調整。把 150 當安全線，不是保證。
+
+因此：
+
+- 多個 proxy 若出口 IP 相同，quota 共用，不能用來「增加額度」。
+- 同一個 session 若中途換 IP，等於把同一個對話拆到兩個桶，且行為不像正常 client；不建議。
+- 真正有效的池化是「多個乾淨、獨立、穩定的出口」，而不是「同一個出口一直換」。
+
+---
+
+## 2. Gateway 的池設計
+
+### 2.1 Route
+
+每個 route 代表一個出口：
+
+```ts
+{
+  id, url, label,
+  egressIp, egressKey, country,
+  health, latencyMs, cooldownUntil, quotaUntil,
+  active, sessions, rpm[]
+}
+```
+
+- `direct` 是 host 自己的 IP，永遠存在（除非 `EGRESS_MODE=proxy_only`）。
+- 每個 proxy 一個 route；URL 支援 `http://user:pass@host:port` 與 `https://...`。
+- `egressKey` 由 probe 得到的真實 IP 正規化：IPv4 直接、IPv6 `/64`。
+- 兩個 route 若 `egressKey` 相同，視為同一個 quota 桶；`verify-proxies` 會警告。
+
+### 2.2 Probe
+
+`src/pool/probe.ts`：
+
+1. 透過 route 打 `https://cloudflare.com/cdn-cgi/trace`，取得 `ip=`、`loc=`、延遲。
+2. 失敗時 fallback 到 `https://api.ipify.org?format=json`。
+3. 再打 upstream models endpoint（不消耗 inference quota），確認 OpenCode 可達。
+4. 寫入 `route_state` 表；重啟後可先沿用上次的 egress 資訊。
+
+建議間隔 5 分鐘；`PROBE_INTERVAL_MS=0` 可關閉（測試/本機 direct 模式）。
+
+### 2.3 選擇
+
+`EgressPool.acquire()`：
+
+1. **Affinity 優先**：從 SQLite 讀 `session_key → route_id`。若 route 仍可用、quota 未耗尽、國家相符，直接使用。
+2. **評分**：對其他 route 算
+   `sessions×20 + sameIpSessions×12 + active×25 + requestsToday×0.25 + latency/100 + unknownPenalty + jitter`。
+   取前 3 名隨機，避免所有 session 擠在同一台。
+3. **硬性條件**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`、同 IP session 上限、RPM。
+4. **國家鎖**：session 第一次使用某國後，後續只選同國（`LOCK_COUNTRY=1`）。
+5. **最小間隔**：同 route 的請求至少間隔 `MIN_REQUEST_GAP_MS`，避免瞬間 burst。
+6. **Direct fallback**：`auto` + `ALLOW_DIRECT=1` 時，只有在 proxy 全部因 quota／健康問題不可用時才用 host IP；單純 concurrency／RPM 滿載會回 429，避免用 host IP 吃流量。
+
+### 2.4 Quota ledger
+
+`quotas` 表：
+
+```sql
+(egress_key, day) PRIMARY KEY,
+requests, tokens_in, tokens_out, blocked_until
+```
+
+- 每次上游 200 且串流有效：`requests += 1`（不管 client 是否中斷；上游已計數）。
+- 200 但 body 不是 SSE（例如代理登入頁）不計；200 但串流截斷會計入（上游可能已計），同時隔離該 route。
+- 收到 429 `FreeUsageLimitError`：`blocked_until = now + Retry-After`。
+- `requests >= DAILY_REQUEST_CAP`：主動 `blocked_until = next UTC midnight`，避免撞上游的線。
+- `Retry-After` 解析成 duration，再存 absolute timestamp；重啟後仍有效。
+- 若 429 發生在第一次 probe 成功之前，會先記在 `route:<id>`；probe 取得真實 IP 後會把該 bucket 合併到 `v4:`／`v6:` key，避免 block 遺失。
+
+### 2.5 Failover
+
+| 失敗 | 行為 |
+|---|---|
+| 連線錯誤 / 5xx（尚未送 header） | 標記 route failure、短冷卻、換下一個 route，最多 `MAX_ATTEMPTS`。 |
+| 429（新 session） | 停用該 IP 到重置；若有其他可用 route，換一次；沒有就回 429。 |
+| 429（已綁定 session） | **不換 IP**；回 429，保留 affinity。 |
+| 403 `FreeTierError` | 不是 route 問題，是 fingerprint/gate；不隔離 route，回 403 並提示更新版本。 |
+| 400/404/422 | 上游拒絕參數；不換 route，直接把錯誤回給 client。 |
+| Client 斷線 | 不懲罰 route；lease 以 499 釋放。 |
+| Stream 中途錯誤 | 已送 header，不能換 route；送錯誤事件並結束。 |
+
+### 2.6 隔離模式
+
+```dotenv
+ISOLATION_MODE=strict
+```
+
+| 模式 | sessions / route | concurrent / route | 適用 |
+|---|---:|---:|---|
+| `strict` | 1 | 1 | 最保守；每個 IP 一次只服務一個對話。 |
+| `balanced` | 8 | 2 | 多個乾淨 IP、想要吞吐；仍保持 session 黏 IP。 |
+
+`strict` 會把 `MAX_SESSIONS_PER_ROUTE` 與 `MAX_CONCURRENT_PER_ROUTE` 強制為 1，不管 env 寫多少。這是刻意的：一個 IP 同時多個 session 最容易看起來像共享/代理流量。
+
+注意 session 上限是以 affinity 計，閒置 session 仍會佔用名額直到 `SESSION_TTL_MS`（預設 12 小時）。若你的工作流程會不斷開新對話，請增加 proxy 數量或縮短 TTL；不要把 strict 當成「同一 IP 可輪流服務多個對話」。
+
+### 2.7 為什麼不「每個 request 輪換 IP」
+
+- 同一個對話會從多個 IP 出現，和正常 client 行為不符。
+- 每個 IP 只看到片段，RPM/併發更難預測，反而更容易觸發風控。
+- Prompt cache / session 連續性沒有意義（雖然免費層 cache 本來就有限）。
+- 429 時輪換 IP 會被視為規避；新 IP 也可能立刻被標記。
+
+正確做法：**session 黏 IP，IP 用完就停到 UTC 重置；pool 只負責把新 session 放到還有額度的乾淨 IP。**
+
+---
+
+## 3. Proxy 需求
+
+### 3.1 協定
+
+- 必須支援 **HTTP CONNECT**：`http://` 或 `https://` proxy URL。
+- Bun 的 `fetch({ proxy })` 目前原生支援 HTTP/HTTPS proxy，**不支援 SOCKS5**（Bun 的 SOCKS PR 尚未合併）。
+- 若你的 provider 只給 SOCKS5，請在前面放一個 local HTTP CONNECT bridge（例如 gost/3proxy），再把 `http://127.0.0.1:PORT` 填進 gateway。
+
+### 3.2 品質
+
+- **專用 residential / mobile** 優先；datacenter ASN 很容易被上游或 Cloudflare 標記。
+- 每個 route 最好有獨立的 IPv4，或獨立的 IPv6 `/64`；同一個 `/64` 的多個 address 共用 quota。
+- 不要用公開 proxy 清單：那些 IP 通常已被大量使用者打到 429 或列入 abuse。
+- 選低延遲、穩定連線；串流請求對中途斷線很敏感。
+- 支援帳號密碼；gateway 會用 URL credentials 或 `Proxy-Authorization`。
+- 注意 provider 的「sticky session」設定：如果每次連線都換 IP，session affinity 會失效。
+
+### 3.3 格式
+
+`PROXIES`（逗號或換行）：
+
+```dotenv
+PROXIES=tw-01|http://user:pass@203.0.113.10:8080|TW,jp-01|http://user:pass@198.51.100.20:8080|JP
+```
+
+`proxies.txt`：
+
+```text
+# label|url|country
+tw-01|http://user:pass@203.0.113.10:8080|TW
+jp-01|http://user:pass@198.51.100.20:8080|JP
+```
+
+- `country` 是 ISO-3166 alpha-2；probe 會用 Cloudflare `loc` 覆蓋。
+- label 要唯一；重複 URL 會去重。
+- 不要把 credential 提交到 git；`.env` 與 `proxies.txt` 已在 `.gitignore`。
+
+### 3.4 驗證
+
+```bash
+bun run verify-proxies
+```
+
+輸出每個 proxy 的真實 IP、國家、延遲、upstream 可達性，並列出共用同一 `egressKey` 的 route。建議每次換 proxy 或每次部署前跑一次。
+
+---
+
+## 4. 容量規劃
+
+以 `DAILY_REQUEST_CAP=150`、`ROUTE_RPM=10`、`MAX_CONCURRENT_PER_ROUTE=2` 估算：
+
+- 一個乾淨 IP：每天最多 150 個 gateway 請求。
+- 10 個獨立 IP：理論 1,500 請求/日，但實際受上游動態限額、模型、token 影響。
+- 一個 coding agent 的一次「任務」可能包含多個 tool step；請用「請求數」而不是「對話數」估算。
+- 若你同時在本機跑 OpenCode，它也會吃同一個 IP 的桶；把 gateway 與日常 OpenCode 分開 IP，或直接用 Console key。
+
+`/admin/state` 的 `remainingToday` 是 gateway 自己的記帳；不是上游的即時剩餘。若同一 IP 有外部使用者，實際會更低。
+
+---
+
+## 5. 安全
+
+- 預設只綁 `127.0.0.1`。對外部署請加 TLS reverse proxy 與 `API_KEYS`。
+- `ADMIN_TOKEN` 必設；否則 `/admin/*` 全部 401。
+- Proxy credential 只存在 `.env` / `proxies.txt`，`/admin/state` 會遮罩。
+- Gateway 不記錄 prompt；只記錄 endpoint、model、route、status、latency、tokens。
+- SQLite 存在 `DB_PATH`；內含 session affinity 與 response 內容（若 `store=true`）。請把 `data/` 權限設好。
+- Docker 範例使用 non-root、`cap_drop: ALL`、`no-new-privileges`、read-only root，只有 `/data` 可寫。
+
+---
+
+## 6. 常見問題
+
+
+**Q: 為什麼 429 後換 proxy 還是 429？**
+A: 可能 (1) 新 proxy 的出口 IP 已被其他使用者用完；(2) proxy 是 rotating，實際出口和 probe 時不同；(3) 上游把整個 ASN/網段標記；(4) `Retry-After` 還沒到 UTC 重置。先看 `verify-proxies` 的 `egressKey` 與 `/admin/state` 的 `blockedUntil`。
+
+**Q: 為什麼 session 被移到別的 IP？**
+A: 只會在原本 route 不可用（連線失敗/被移除）且尚未送 header 時發生；正常 quota 429 不會移動已綁定 session。`/admin/state` 的 `sessions` 與 `lastError` 可追。
+
+**Q: 可以用一個 rotating gateway 當多個 IP 嗎？**
+A: 不建議。Rotating gateway 每次連線可能換 IP，session affinity 與 quota 記帳都會失準；除非 provider 保證 sticky session，且你能用 `verify-proxies` 驗證同一 session 的出口穩定。
+
+**Q: 為什麼 direct 模式也會被限？**
+A: 你的 host IP 就是一個桶；本機 OpenCode、其他工具、瀏覽器都可能共用。Gateway 的 `DAILY_REQUEST_CAP` 只記自己的請求。
+
+---
+
+## 7. 參考資料
+
+- OpenCode Zen handler / IP limiter（v2 branch）：
+  - `packages/console/app/src/routes/zen/util/handler.ts`
+  - `packages/console/app/src/routes/zen/util/ipRateLimiter.ts`
+  - `packages/console/app/src/routes/zen/util/trialLimiter.ts`
+- GitHub issue #55816（free limit 公開）、#158（`opencode2api` 的 quota 量測）、#57323（IP flagged as abusive）、#58995（第三方 client 的 429）。
+- OpenCode 官方文件：`https://opencode.ai/docs/`、`https://opencode.ai/docs/console`。
+- OpenCode Zen 模型目錄：`https://opencode.ai/zen/v1/models`。
+

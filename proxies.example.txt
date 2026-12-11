@@ -1,0 +1,10 @@
+# One route per line. Format: label|proxy-url|country(optional)
+# The proxy must speak HTTP CONNECT (http:// or https://). Bun does not
+# natively support SOCKS5; front it with a local HTTP CONNECT bridge if needed.
+#
+# Use dedicated static residential/mobile exits. Do not paste public proxy
+# lists here: shared datacenter IPs are usually already rate-limited/flagged.
+#
+# proxy-tw-01|http://user:pass@203.0.113.10:8080|TW
+# proxy-jp-01|http://user:pass@198.51.100.20:8080|JP
+# proxy-us-01|https://user:pass@192.0.2.30:443|US
