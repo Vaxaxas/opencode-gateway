@@ -132,6 +132,8 @@ ISOLATION_MODE=strict
   bun run socks-bridge --file proxies-socks5.txt --base-port 19001
   ```
   假設第一行是 `socks5://user:pass@mel.socks.example.com:1080`，就在 `proxies.txt` 加 `ipvanish-mel|http://127.0.0.1:19001|AU`。
+  - 實測 IPVanish 共享 SOCKS5 出口時，容易有部分節點先被其他 VPN 使用者耗盡當日免費額度（2026-12-11 實測 17 條中當下 3 條回 `200`、14 條為 `429 FreeUsageLimitError` 待 UTC 重置），且部分節點延遲較高或偶發 `ECONNRESET`（如 `lin` ~11s、`mia` ~20s）。建議以 WireGuard 為主力、SOCKS5 作為補充或 fallback：gateway 的評分公式會因延遲自然優先選擇 WireGuard，已撞 429 的 SOCKS5 也會自動跳過直到 `blocked_until` 過期。
+  - 若正式環境同時啟用 WireGuard 與 SOCKS5 補充路由，重啟順序為：`wireproxy` → `socks5-bridge.ts` → `gateway` → `cloudflared`。
 - 若要在無 TUN 裝置的容器使用 WireGuard 多節點，可搭配 userspace `wireproxy`（每個節點一個 `[http]` listener），或使用內建 `scripts/ipvanish-wg.ts` 自動向 IPVanish v3 API 註冊多組獨立節點並產生 `proxies.txt`。
 
 ### 3.2 品質

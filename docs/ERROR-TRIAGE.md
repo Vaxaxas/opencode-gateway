@@ -80,3 +80,19 @@ curl -H "x-admin-token: $ADMIN_TOKEN" https://<gateway>/admin/state
 - 不應再出現因單一 pinned route 健康失敗而產生的 `No healthy egress route is available`。
 - 已綁定 session 的 pinned IP 若達每日上限，下一個請求應由另一條 route 回 200，`x-egress-route` 改變、`x-egress-ip` 改變，且 `previous_response_id` 仍可解析。
 - 只有全部出口都沒額度時才回 `429 egress_quota_exhausted`，不會再把單一 IP 耗尽誤報成整個池耗尽。
+
+## IPVanish SOCKS5 實測與原本失敗原因（2026-12-11）
+
+針對使用者提供的 17 條 `socks5://...@<city>.socks.ipvanish.com:1080`，於遠端獨立環境（`8788` + `data/test-socks.db`）與正式池（`8787`）完成傳輸層與上游實際推理驗證：
+
+- **原本失敗原因**：
+  1. **協定不相容**：Bun `fetch({ proxy })` 目前不原生支援 `socks5://`，必須先經內建 `scripts/socks5-bridge.ts` 轉為 loopback HTTP CONNECT。
+  2. **舊版 bridge 提前中止**：早期測試時 bridge log 出現 `client closed before CONNECT` / `read ECONNRESET` 後隨即收到 `SIGTERM` 關閉，導致後續對本地 port 的連線以 13–15 ms 快速失敗。
+  3. **共享 IP 當日配額已耗盡**：17 條中有 14 條共享出口 IP 在 00:30–00:45 UTC 區間已撞到上游 `429 FreeUsageLimitError`，配額重置時間落在 `2026-12-12T00:01–00:45 UTC`（符合各 IP `Retry-After`）。
+- **實測結果（17 條全測）**：
+  - **傳輸層**：經 `scripts/socks5-bridge.ts`（`127.0.0.1:19201–19217`）後，17/17 皆可連通並各自取得獨立出口 IP 與國家（含 AU、CA、IT、NL、SG、ES、GB 與 10 個 US 城市）。
+  - **上游推理（`deepseek-v4.1-flash-free`）**：
+    - **3 條立即可用回 `200 OK`**：`socks-tor`（CA，`104.36.180.119`，`test-socks` 2440 ms / 正式池 1612 ms）、`socks-atl`（US，`216.131.75.250`，4785 ms）、`socks-nyc`（US，`216.131.82.248`，3821 ms）。
+    - **14 條回 `429 FreeUsageLimitError`**：`socks-mel`、`socks-lin`、`socks-ams`、`socks-sin`、`socks-mad`、`socks-lon`、`socks-iad`、`socks-chi`、`socks-cvg`、`socks-dal`、`socks-lax`、`socks-mia`、`socks-phx`、`socks-sjc`，皆為一般 per-IP 每日配額耗盡，無 `403 FreeTierError`，也無 IPVanish ASN 連鎖封鎖。
+  - **延遲與穩定度差異**：6 條 WireGuard probe 延遲為 447–2283 ms；SOCKS5 則介於 349 ms（`socks-sin`）至 11428 ms（`socks-lin`），`socks-mia` 曾出現 `20004 ms` probe timeout 與 `read ECONNRESET`。
+- **現行正式池**：已將 17 條 SOCKS5 透過常駐 `socks5-bridge.ts` 併入正式 `proxies.txt`，與原本 6 條 WireGuard 組成 **23 條**混合出口池（當下立即可用 8 條：5 條 WireGuard + 3 條 SOCKS5；其餘 14 條 SOCKS5 與 1 條達本地上限的 `wg-isb-c03` 會在各自 UTC 重置時間過後自動恢復）。因池評分包含 `latencyMs / 100`，低延遲的 WireGuard 仍會優先承接主力流量，SOCKS5 作為額外容量與備援。
