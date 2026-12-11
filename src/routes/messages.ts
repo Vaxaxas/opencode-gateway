@@ -1,73 +1,36 @@
 import type { AppContext } from "../context.ts";
 import { explicitSession, requestId } from "../context.ts";
-import { buildUpstreamHeaders } from "../identity.ts";
-import { mintProjectId, mintSessionId } from "../util/ids.ts";
-import { notFound, toGatewayError, upstreamError } from "../util/errors.ts";
+import { toGatewayError, upstreamError } from "../util/errors.ts";
 import { estimateChatTokens } from "../translate/common.ts";
 import { collectEvents } from "../upstream/stream.ts";
 import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../translate/anthropic.ts";
 import type { AnthropicPlan } from "../translate/anthropic.ts";
 import { buildAnthropicChat } from "../translate/upstream.ts";
-import type { UpstreamEvent } from "../upstream/types.ts";
+import type { TokenUsage, UpstreamEvent } from "../upstream/types.ts";
 import type { UpstreamMeta } from "../upstream/runner.ts";
 import { sseResponse } from "../util/sse.ts";
+import { applyGatewayHeaders, buildUpstreamRequest, extractApiKey, getOrCreateSession } from "./shared.ts";
 
-function sessionFor(ctx: AppContext, plan: AnthropicPlan) {
-  let session = ctx.store.getSession(plan.sessionKey);
-  if (!session) {
-    const createdAt = Date.now();
-    session = {
-      key: plan.sessionKey,
-      upstreamSessionId: mintSessionId(plan.sessionKey, createdAt),
-      projectId: mintProjectId(ctx.cfg.opencodeWorkdir),
-      createdAt,
-      lastUsedAt: createdAt,
-      requestedModel: plan.requestedModel,
-      country: null,
-      routeId: null,
-    };
-    ctx.store.upsertSession(session);
-  } else {
-    ctx.store.touchSession(plan.sessionKey, plan.requestedModel);
-    session.lastUsedAt = Date.now();
-  }
-  return session;
-}
-
-function upstreamFor(ctx: AppContext, plan: AnthropicPlan, session: ReturnType<typeof sessionFor>) {
-  return {
-    baseUrl: ctx.cfg.upstreamBaseUrl,
-    body: buildAnthropicChat(plan, ctx.cfg),
-    sessionId: session.upstreamSessionId,
-    projectId: session.projectId,
-    apiKey: ctx.cfg.upstreamApiKey,
-    userAgent: ctx.cfg.userAgent,
-    headers: buildUpstreamHeaders(ctx.cfg, session.upstreamSessionId, session.projectId),
-    headerTimeoutMs: ctx.cfg.headerTimeoutMs,
-    chunkTimeoutMs: ctx.cfg.chunkTimeoutMs,
-    totalTimeoutMs: ctx.cfg.totalTimeoutMs,
-  };
-}
-
-function headersFor(ctx: AppContext, meta: UpstreamMeta, rid: string): Headers {
+function headersFor(
+  ctx: AppContext,
+  meta: UpstreamMeta,
+  rid: string,
+  upstreamModel?: string,
+): Headers {
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
-    "request-id": rid,
-    "x-request-id": rid,
   });
-  if (meta.routeId) {
-    headers.set("x-egress-route", meta.routeId);
-    const route = ctx.pool.list().find((r) => r.id === meta.routeId);
-    if (route?.egressIp) headers.set("x-egress-ip", route.egressIp);
-  }
-  if (meta.attempts) headers.set("x-gateway-attempts", String(meta.attempts));
-  return headers;
+  return applyGatewayHeaders(headers, ctx, meta, {
+    requestId: rid,
+    upstreamModel,
+    includeAnthropicRequestId: true,
+  });
 }
 
 export async function handleMessages(req: Request, ctx: AppContext, body: Record<string, any>): Promise<Response> {
   const rid = requestId();
   const started = Date.now();
-  const apiKey = req.headers.get("x-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "anonymous";
+  const apiKey = extractApiKey(req, true) || "anonymous";
   let plan: AnthropicPlan;
   try {
     plan = prepareMessages(body, {
@@ -82,15 +45,16 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
     throw e;
   }
 
-  const session = sessionFor(ctx, plan);
+  const session = getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
   const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
   const allowQuotaFailover = ctx.cfg.quotaFailover;
+  const upstreamReq = buildUpstreamRequest(ctx, session, buildAnthropicChat(plan, ctx.cfg));
 
   if (plan.stream) {
     const abort = new AbortController();
     const onReqAbort = () => abort.abort();
     req.signal.addEventListener("abort", onReqAbort, { once: true });
-    const gen = ctx.runner.stream(upstreamFor(ctx, plan, session), {
+    const gen = ctx.runner.stream(upstreamReq, {
       sessionKey: plan.sessionKey,
       model: plan.requestedModel,
       signal: abort.signal,
@@ -120,11 +84,13 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
       async (writer) => {
         const adapter = new AnthropicStream(plan, writer);
         let streamError: string | null = null;
+        let streamUsage: TokenUsage | null = null;
         adapter.start();
         try {
           if (!first.done) adapter.onEvent(first.value);
           for await (const ev of gen) adapter.onEvent(ev);
           adapter.finish();
+          streamUsage = adapter.getUsage();
         } catch (err) {
           streamError = err instanceof Error ? err.message : String(err);
           if (!abort.signal.aborted) adapter.fail(streamError);
@@ -136,6 +102,8 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
             routeId: meta.routeId ?? undefined,
             status: abort.signal.aborted ? 499 : streamError ? 502 : (meta.status ?? 200),
             latencyMs: Date.now() - started,
+            tokensIn: streamUsage?.inputTokens,
+            tokensOut: streamUsage?.outputTokens,
             error: streamError ?? undefined,
           });
           req.signal.removeEventListener("abort", onReqAbort);
@@ -143,21 +111,17 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
       },
       { onCancel: () => abort.abort() },
     );
-    const headers = new Headers(base.headers);
-    headers.set("request-id", rid);
-    headers.set("x-request-id", rid);
-    headers.set("x-upstream-model", plan.upstreamModel);
-    if (meta.routeId) {
-      headers.set("x-egress-route", meta.routeId);
-      const route = ctx.pool.list().find((r) => r.id === meta.routeId);
-      if (route?.egressIp) headers.set("x-egress-ip", route.egressIp);
-    }
+    const headers = applyGatewayHeaders(new Headers(base.headers), ctx, meta, {
+      requestId: rid,
+      upstreamModel: plan.upstreamModel,
+      includeAnthropicRequestId: true,
+    });
     return new Response(base.body, { status: base.status, headers });
   }
 
   try {
     const events: UpstreamEvent[] = [];
-    for await (const ev of ctx.runner.stream(upstreamFor(ctx, plan, session), {
+    for await (const ev of ctx.runner.stream(upstreamReq, {
       sessionKey: plan.sessionKey,
       model: plan.requestedModel,
       signal: req.signal,
@@ -188,9 +152,10 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
       tokensIn: result.usage.inputTokens,
       tokensOut: result.usage.outputTokens,
     });
-    const headers = headersFor(ctx, meta, rid);
-    headers.set("x-upstream-model", plan.upstreamModel);
-    return new Response(JSON.stringify(message), { status: 200, headers });
+    return new Response(JSON.stringify(message), {
+      status: 200,
+      headers: headersFor(ctx, meta, rid, plan.upstreamModel),
+    });
   } catch (err) {
     const e = toGatewayError(err);
     ctx.store.logRequest({
@@ -206,7 +171,7 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
 }
 
 export async function handleCountTokens(req: Request, ctx: AppContext, body: Record<string, any>): Promise<Response> {
-  const apiKey = req.headers.get("x-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "anonymous";
+  const apiKey = extractApiKey(req, true) || "anonymous";
   const budget = Number(body.thinking?.budget_tokens ?? 0) || 0;
   const maxTokens = Math.max(1, Number(body.max_tokens ?? 0) || 1, budget + 1);
   const plan = prepareMessages(

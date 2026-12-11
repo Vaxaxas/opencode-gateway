@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ChatMessage, TokenUsage } from "./upstream/types.ts";
+import { utcDay } from "./util/text.ts";
 
 export interface StoredResponse {
   id: string;
@@ -311,17 +312,52 @@ export class Store {
     return result.changes > 0;
   }
 
-  cleanupResponses(now = Date.now()): number {
-    const result = this.db.query("DELETE FROM responses WHERE expires_at < ?").run(now);
-    this.db.query("DELETE FROM affinity WHERE expires_at < ?").run(now);
-    return result.changes;
+  cleanup(opts: {
+    now?: number;
+    requestLogTtlMs?: number;
+    sessionTtlMs?: number;
+    conversationTtlMs?: number;
+    quotaRetentionDays?: number;
+  } = {}): {
+    responses: number;
+    affinities: number;
+    requestLogs: number;
+    sessions: number;
+    conversations: number;
+    quotas: number;
+  } {
+    const now = opts.now ?? Date.now();
+    const requestLogCutoff = now - (opts.requestLogTtlMs ?? 14 * 86_400_000);
+    const sessionCutoff = now - (opts.sessionTtlMs ?? 7 * 86_400_000);
+    const conversationCutoff = now - (opts.conversationTtlMs ?? 7 * 86_400_000);
+    const quotaCutoffDay = utcDay(now - (opts.quotaRetentionDays ?? 30) * 86_400_000);
+
+    const tx = this.db.transaction(() => {
+      const responses = this.db.query("DELETE FROM responses WHERE expires_at < ?").run(now).changes;
+      const affinities = this.db.query("DELETE FROM affinity WHERE expires_at < ?").run(now).changes;
+      const requestLogs = this.db.query("DELETE FROM request_log WHERE at < ?").run(requestLogCutoff).changes;
+      const sessions = this.db
+        .query(
+          `DELETE FROM sessions
+            WHERE last_used_at < ?
+              AND key NOT IN (SELECT session_key FROM affinity)
+              AND key NOT IN (SELECT session_key FROM responses)`,
+        )
+        .run(sessionCutoff).changes;
+      const conversations = this.db
+        .query("DELETE FROM conversations WHERE updated_at < ?")
+        .run(conversationCutoff).changes;
+      if (conversations > 0) {
+        this.db.query("DELETE FROM conversation_items WHERE conversation_id NOT IN (SELECT id FROM conversations)").run();
+      }
+      const quotas = this.db.query("DELETE FROM quotas WHERE day < ?").run(quotaCutoffDay).changes;
+      return { responses, affinities, requestLogs, sessions, conversations, quotas };
+    });
+    return tx();
   }
 
-  countResponsesForSession(sessionKey: string): number {
-    const row = this.db
-      .query("SELECT COUNT(*) AS n FROM responses WHERE session_key = ?")
-      .get(sessionKey) as { n: number } | null;
-    return row?.n ?? 0;
+  cleanupResponses(now = Date.now()): number {
+    return this.cleanup({ now }).responses;
   }
 
   /** Mark background responses left non-terminal by a previous process. */

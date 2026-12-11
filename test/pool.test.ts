@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadConfig } from "../src/config.ts";
+import { ModelRegistry } from "../src/models.ts";
 import { EgressPool } from "../src/pool/pool.ts";
 import { Store } from "../src/store.ts";
 import { UpstreamRunner } from "../src/upstream/runner.ts";
@@ -559,6 +560,73 @@ describe("egress pool", () => {
     } finally {
       globalThis.fetch = origFetch;
       store.close();
+    }
+  });
+
+  test("preferredProxyUrls orders healthy tier-1 routes ahead of tier-2 and skips unhealthy", () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        proxies: [
+          { id: "s1", label: "s1", url: "http://127.0.0.1:19961", country: "US", tier: 2 },
+          { id: "w-bad", label: "w-bad", url: "http://127.0.0.1:19962", country: "DE", tier: 1 },
+          { id: "w-slow", label: "w-slow", url: "http://127.0.0.1:19963", country: "RO", tier: 1 },
+          { id: "w-fast", label: "w-fast", url: "http://127.0.0.1:19964", country: "PL", tier: 1 },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    const routes = pool.list();
+    routes.find((r) => r.id === "s1")!.health = "healthy";
+    routes.find((r) => r.id === "s1")!.ewmaLatencyMs = 200;
+    routes.find((r) => r.id === "w-bad")!.health = "unhealthy";
+    routes.find((r) => r.id === "w-slow")!.health = "healthy";
+    routes.find((r) => r.id === "w-slow")!.ewmaLatencyMs = 1500;
+    routes.find((r) => r.id === "w-fast")!.health = "healthy";
+    routes.find((r) => r.id === "w-fast")!.ewmaLatencyMs = 400;
+
+    expect(pool.preferredProxyUrls()).toEqual([
+      "http://127.0.0.1:19964",
+      "http://127.0.0.1:19963",
+      "http://127.0.0.1:19961",
+    ]);
+
+    for (const r of routes) r.health = "unhealthy";
+    expect(pool.preferredProxyUrls().length).toBe(4);
+    store.close();
+  });
+
+  test("ModelRegistry uses preferred proxy callback and stops its timer on stop()", async () => {
+    const origFetch = globalThis.fetch;
+    const seenProxies: string[] = [];
+    (globalThis as any).fetch = async (_input: unknown, init?: any) => {
+      seenProxies.push(init?.proxy?.url ?? "direct");
+      return new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash-free", name: "DS" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19965" }],
+      };
+      const registry = new ModelRegistry(cfg as any, new Logger("none"), () => [
+        "http://127.0.0.1:19969",
+      ]);
+      registry.start();
+      await Bun.sleep(20);
+      expect(seenProxies[0]).toBe("http://127.0.0.1:19969");
+      registry.stop();
+      expect((registry as any).refreshTimer).toBeUndefined();
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

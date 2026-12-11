@@ -39,8 +39,13 @@ function arg(name: string, fallback: string): string {
 
 const file = arg("file", "proxies-socks5.txt");
 const basePort = Number(arg("base-port", "19001"));
+const idleTimeoutMs = Number(arg("idle-timeout-ms", "300000"));
 if (!Number.isInteger(basePort) || basePort < 1 || basePort > 65535) {
   console.error("[bridge] --base-port must be an integer between 1 and 65535");
+  process.exit(1);
+}
+if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
+  console.error("[bridge] --idle-timeout-ms must be a non-negative number");
   process.exit(1);
 }
 
@@ -101,6 +106,9 @@ function sendError(socket: Socket, status: number, reason: string): void {
       `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
       body,
   );
+  setTimeout(() => {
+    if (!socket.destroyed) socket.destroy();
+  }, 2_000).unref();
 }
 
 /** Read exactly one HTTP CONNECT request, leaving any pipelined bytes intact. */
@@ -169,7 +177,6 @@ async function handleConnection(client: Socket, upstream: Upstream): Promise<voi
       `[bridge] ${upstream.label}: rejected request: ${err instanceof Error ? err.message : String(err)}`,
     );
     sendError(client, 400, "Bad Request");
-    client.destroy();
     return;
   }
 
@@ -195,11 +202,12 @@ async function handleConnection(client: Socket, upstream: Upstream): Promise<voi
       }`,
     );
     sendError(client, 502, "Bad Gateway");
-    client.destroy();
     return;
   }
 
   remote.setNoDelay(true);
+  client.setKeepAlive(true, 30_000);
+  remote.setKeepAlive(true, 30_000);
   if (request.leftover.length > 0) remote.write(request.leftover);
   client.write(
     "HTTP/1.1 200 Connection Established\r\n" +
@@ -210,6 +218,10 @@ async function handleConnection(client: Socket, upstream: Upstream): Promise<voi
     client.destroy();
     remote.destroy();
   };
+  if (idleTimeoutMs > 0) {
+    client.setTimeout(idleTimeoutMs, closeBoth);
+    remote.setTimeout(idleTimeoutMs, closeBoth);
+  }
   client.on("error", closeBoth);
   remote.on("error", closeBoth);
   client.on("close", () => remote.destroy());

@@ -1,0 +1,536 @@
+import type { Config } from "../config.ts";
+import type { ModelInfo, ModelRegistry } from "../models.ts";
+import type { Store, StoredResponse } from "../store.ts";
+import type { ChatMessage, ChatTool } from "../upstream/types.ts";
+import { badRequest, notFound, unsupported } from "../util/errors.ts";
+import { mintResponseItemId } from "../util/ids.ts";
+import { CORE_TOOL_NAMES } from "../identity.ts";
+import {
+  decodeBase64Text,
+  deriveSessionKey,
+  firstUserText,
+  toolOutputText,
+  trimMessages,
+} from "./common.ts";
+
+export interface ResponsesPlan {
+  requestedModel: string;
+  upstreamModel: string;
+  modelInfo: ModelInfo;
+  messages: ChatMessage[];
+  clientTools: ChatTool[];
+  originalTools: unknown[];
+  customTools: Set<string>;
+  injectedTools: Set<string>;
+  toolChoice: unknown;
+  parallelToolCalls: boolean;
+  maxTokens: number;
+  temperature: number | null;
+  topP: number | null;
+  stop: string[] | null;
+  responseFormat: Record<string, unknown> | null;
+  reasoningEffort: string | null;
+  wantReasoning: boolean;
+  stream: boolean;
+  background: boolean;
+  store: boolean;
+  previousResponseId: string | null;
+  conversationId: string | null;
+  sessionKey: string;
+  inputItems: unknown[];
+  originalInput: unknown;
+  instructions: string | null;
+  metadata: Record<string, string> | null;
+  truncation: "auto" | "disabled";
+  maxToolCalls: number | null;
+  text: Record<string, unknown> | null;
+  raw: Record<string, any>;
+  prior: StoredResponse | null;
+}
+
+interface ConvertResult {
+  messages: ChatMessage[];
+  items: unknown[];
+}
+
+function asRecord(v: unknown): Record<string, any> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : null;
+}
+
+function textFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      const p = asRecord(part);
+      if (!p) return "";
+      if (typeof p.text === "string") return p.text;
+      if (typeof p.refusal === "string") return p.refusal;
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function imagePart(url: string, detail?: string): Record<string, unknown> {
+  return {
+    type: "image_url",
+    image_url: { url, ...(detail ? { detail } : {}) },
+  };
+}
+
+function convertFile(part: Record<string, any>, index: number): Record<string, unknown> {
+  if (typeof part.file_url === "string" && part.file_url) {
+    return { type: "text", text: `[Attached file: ${part.filename ?? part.file_url}]` };
+  }
+  if (typeof part.file_data === "string") {
+    const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(part.file_data);
+    if (!match) {
+      return { type: "text", text: `[Attached file: ${part.filename ?? "file"}]` };
+    }
+    const mime = match[1] ?? "application/octet-stream";
+    const isBase64 = !!match[2];
+    if (/^text\//.test(mime) || mime === "application/json") {
+      let text = "";
+      if (isBase64) {
+        text = decodeBase64Text(match[3] ?? "");
+      } else {
+        try {
+          text = decodeURIComponent(match[3] ?? "");
+        } catch {
+          text = match[3] ?? "";
+        }
+      }
+      return { type: "text", text: `[File: ${part.filename ?? "file"}]\n${text}` };
+    }
+    throw unsupported(
+      `File input (${mime}) is not supported by the text-only free models; extract the text client-side`,
+      `input[${index}].content`,
+    );
+  }
+  if (part.file_id) {
+    throw unsupported(
+      "input_file.file_id is not supported because the gateway cannot access OpenAI-hosted files",
+      `input[${index}].content`,
+    );
+  }
+  return { type: "text", text: `[Attached file: ${part.filename ?? "file"}]` };
+}
+
+function messageContent(parts: unknown, index: number, role: string): string | Array<Record<string, unknown>> {
+  if (typeof parts === "string") return parts;
+  if (!Array.isArray(parts)) return "";
+  const out: Array<Record<string, unknown>> = [];
+  for (const raw of parts) {
+    const p = asRecord(raw);
+    if (!p) continue;
+    switch (p.type) {
+      case "input_text":
+      case "output_text":
+      case "text":
+        if (typeof p.text === "string") out.push({ type: "text", text: p.text });
+        break;
+      case "input_image": {
+        const url = typeof p.image_url === "string" ? p.image_url : p.image_url?.url;
+        if (typeof url === "string" && url) out.push(imagePart(url, p.detail));
+        break;
+      }
+      case "input_file":
+      case "file":
+        out.push(convertFile(p, index));
+        break;
+      case "refusal":
+        if (typeof p.refusal === "string") out.push({ type: "text", text: p.refusal });
+        break;
+      case "input_audio":
+        throw unsupported("Audio input is not supported by this gateway", `input[${index}].content`);
+      default:
+        if (typeof p.text === "string") out.push({ type: "text", text: p.text });
+        break;
+    }
+  }
+  if (out.every((p) => p.type === "text")) {
+    return out.map((p) => String(p.text)).join("");
+  }
+  if (role === "assistant") {
+    return out.map((p) => (typeof p.text === "string" ? p.text : "[image]")).join("\n");
+  }
+  return out;
+}
+
+function convertInput(
+  input: unknown,
+  opts: {
+    customTools: Set<string>;
+    resolveItem: (id: string) => unknown | null;
+    baseMessages?: ChatMessage[];
+  },
+): ConvertResult {
+  const messages: ChatMessage[] = [...(opts.baseMessages ?? [])];
+  const items: unknown[] = [];
+  if (input == null) return { messages, items };
+  if (typeof input === "string") {
+    messages.push({ role: "user", content: input });
+    items.push({ type: "message", role: "user", content: [{ type: "input_text", text: input }] });
+    return { messages, items };
+  }
+  if (!Array.isArray(input)) {
+    throw badRequest("input must be a string or an array of items", "input");
+  }
+
+  const pushAssistantCall = (call: { id: string; name: string; arguments: string }) => {
+    const last = messages.at(-1);
+    const toolCall = {
+      id: call.id,
+      type: "function" as const,
+      function: { name: call.name, arguments: call.arguments },
+    };
+    if (last && last.role === "assistant" && last.tool_calls?.length && !last.content) {
+      last.tool_calls.push(toolCall);
+    } else {
+      messages.push({ role: "assistant", content: null, tool_calls: [toolCall] });
+    }
+  };
+
+  for (let index = 0; index < input.length; index++) {
+    const raw = input[index];
+    if (typeof raw === "string") {
+      messages.push({ role: "user", content: raw });
+      items.push({ type: "message", role: "user", content: [{ type: "input_text", text: raw }] });
+      continue;
+    }
+    const item = asRecord(raw);
+    if (!item) continue;
+    items.push(item);
+
+    if (item.type === "item_reference") {
+      const resolved = opts.resolveItem(String(item.id ?? ""));
+      if (!resolved) {
+        throw badRequest(`Unknown item_reference '${item.id}'`, `input[${index}]`);
+      }
+      const nested = convertInput([resolved], opts);
+      messages.push(...nested.messages);
+      continue;
+    }
+
+    if (item.type === "message" || item.role) {
+      const role = String(item.role ?? "user");
+      if (!["user", "assistant", "system", "developer"].includes(role)) {
+        throw badRequest(`Unsupported message role '${role}'`, `input[${index}].role`);
+      }
+      const content = messageContent(item.content, index, role);
+      const mappedRole = role === "developer" ? "system" : (role as ChatMessage["role"]);
+      messages.push({ role: mappedRole, content: content as ChatMessage["content"] });
+      continue;
+    }
+
+    if (item.type === "function_call") {
+      pushAssistantCall({
+        id: String(item.call_id ?? item.id ?? mintResponseItemId("call")),
+        name: String(item.name ?? ""),
+        arguments: String(item.arguments ?? "{}"),
+      });
+      continue;
+    }
+
+    if (item.type === "function_call_output") {
+      messages.push({
+        role: "tool",
+        tool_call_id: String(item.call_id ?? ""),
+        content: toolOutputText(item.output),
+      });
+      continue;
+    }
+
+    if (item.type === "custom_tool_call") {
+      opts.customTools.add(String(item.name ?? ""));
+      pushAssistantCall({
+        id: String(item.call_id ?? item.id ?? mintResponseItemId("call")),
+        name: String(item.name ?? ""),
+        arguments: JSON.stringify({ input: String(item.input ?? "") }),
+      });
+      continue;
+    }
+
+    if (item.type === "custom_tool_call_output") {
+      messages.push({
+        role: "tool",
+        tool_call_id: String(item.call_id ?? ""),
+        content: toolOutputText(item.output),
+      });
+      continue;
+    }
+
+    if (item.type === "reasoning") {
+      // Internal reasoning is not replayed into a plain Chat Completions model.
+      continue;
+    }
+
+    throw unsupported(`Responses input item type '${item.type}' is not supported`, `input[${index}]`);
+  }
+
+  return { messages, items };
+}
+
+function convertTools(rawTools: unknown): {
+  tools: ChatTool[];
+  original: unknown[];
+  custom: Set<string>;
+} {
+  const tools: ChatTool[] = [];
+  const original: unknown[] = [];
+  const custom = new Set<string>();
+  if (!Array.isArray(rawTools)) return { tools, original, custom };
+  for (let i = 0; i < rawTools.length; i++) {
+    const raw = rawTools[i];
+    const t = asRecord(raw);
+    if (!t) continue;
+    original.push(t);
+    if (t.type === "function") {
+      const src = asRecord(t.function) ?? t;
+      const name = String(src.name ?? t.name ?? "");
+      if (!name) throw badRequest(`tools[${i}] is missing a name`, `tools[${i}]`);
+      tools.push({
+        type: "function",
+        function: {
+          name,
+          ...(src.description ? { description: String(src.description) } : {}),
+          ...(src.parameters ? { parameters: src.parameters as Record<string, unknown> } : {}),
+          ...(src.strict !== undefined ? { strict: !!src.strict } : {}),
+        },
+      });
+      continue;
+    }
+    if (t.type === "custom") {
+      const name = String(t.name ?? "");
+      if (!name) throw badRequest(`tools[${i}] is missing a name`, `tools[${i}]`);
+      custom.add(name);
+      tools.push({
+        type: "function",
+        function: {
+          name,
+          description:
+            String(t.description ?? "") +
+            (t.format?.type === "grammar" ? " The input must follow the supplied grammar." : "") +
+            " Put the complete raw tool input in the `input` string field.",
+          parameters: {
+            type: "object",
+            properties: {
+              input: { type: "string", description: "The complete raw input for the custom tool." },
+            },
+            required: ["input"],
+            additionalProperties: false,
+          },
+        },
+      });
+      continue;
+    }
+    throw unsupported(
+      `Built-in tool '${String(t.type)}' is not available: the free upstream has no server-side tool runtime`,
+      `tools[${i}]`,
+    );
+  }
+  return { tools, original, custom };
+}
+
+function convertToolChoice(choice: unknown): unknown {
+  if (choice == null) return undefined;
+  if (typeof choice === "string") {
+    if (["auto", "none", "required"].includes(choice)) return choice;
+    throw badRequest(`Unsupported tool_choice '${choice}'`, "tool_choice");
+  }
+  const c = asRecord(choice);
+  if (!c) return undefined;
+  if (c.type === "function") {
+    const name = String(c.name ?? c.function?.name ?? "");
+    if (!name) throw badRequest("tool_choice.function is missing a name", "tool_choice");
+    return { type: "function", function: { name } };
+  }
+  if (c.type === "custom") {
+    const name = String(c.name ?? "");
+    if (!name) throw badRequest("tool_choice.custom is missing a name", "tool_choice");
+    return { type: "function", function: { name } };
+  }
+  if (c.type === "allowed_tools") return "auto";
+  throw unsupported(`tool_choice type '${c.type}' is not supported`, "tool_choice");
+}
+
+function convertFormat(body: Record<string, any>): Record<string, unknown> | null {
+  const fmt = body.text?.format ?? body.response_format;
+  if (!fmt) return null;
+  const f = asRecord(fmt);
+  if (!f) return null;
+  if (f.type === "text") return null;
+  if (f.type === "json_object") return { type: "json_object" };
+  if (f.type === "json_schema") {
+    const schema = f.schema ?? f.json_schema?.schema;
+    if (!schema) throw badRequest("text.format.json_schema requires a schema", "text.format");
+    return {
+      type: "json_schema",
+      json_schema: {
+        name: String(f.name ?? f.json_schema?.name ?? "response"),
+        schema,
+        ...(f.strict !== undefined ? { strict: !!f.strict } : {}),
+        ...(f.description ? { description: String(f.description) } : {}),
+      },
+    };
+  }
+  throw unsupported(`text.format type '${f.type}' is not supported`, "text.format");
+}
+
+function convertReasoning(body: Record<string, any>): { effort: string | null; want: boolean } {
+  const r = asRecord(body.reasoning);
+  if (!r) return { effort: null, want: false };
+  const effortRaw = typeof r.effort === "string" ? r.effort : null;
+  const effort =
+    effortRaw === "xhigh" ? "high" : effortRaw === "minimal" ? "low" : effortRaw;
+  const want = !!(r.summary || r.effort || r.generate_summary);
+  return { effort, want };
+}
+
+export interface PrepareOptions {
+  cfg: Config;
+  registry: ModelRegistry;
+  store: Store;
+  apiKey: string;
+  explicitSession?: string | null;
+}
+
+export function prepareResponses(body: Record<string, any>, opts: PrepareOptions): ResponsesPlan {
+  const requestedModel = String(body.model ?? opts.cfg.defaultModel);
+  const resolved = opts.registry.resolve(requestedModel);
+  const info = resolved.info;
+
+  if (body.background === true && body.stream === true) {
+    throw badRequest("background responses cannot be streamed", "stream");
+  }
+  if (body.previous_response_id && body.conversation) {
+    throw badRequest("previous_response_id and conversation cannot be used together", "previous_response_id");
+  }
+
+  const prior = body.previous_response_id
+    ? opts.store.getResponse(String(body.previous_response_id))
+    : null;
+  if (body.previous_response_id && !prior) {
+    throw notFound(`Previous response '${body.previous_response_id}' was not found`);
+  }
+
+  const conversationId = body.conversation
+    ? String(typeof body.conversation === "string" ? body.conversation : body.conversation.id ?? "")
+    : null;
+  if (body.conversation && !conversationId) {
+    throw badRequest("conversation must be an id or an object with an id", "conversation");
+  }
+
+  const customTools = new Set<string>();
+  const priorOutput = prior?.outputItems ?? [];
+  const conversationItems = conversationId ? opts.store.getConversationItems(conversationId) : [];
+  const itemIndex = new Map<string, unknown>();
+  for (const item of [...priorOutput, ...conversationItems]) {
+    const rec = asRecord(item);
+    if (rec && typeof rec.id === "string") itemIndex.set(rec.id, rec);
+  }
+
+  const baseMessages =
+    prior?.context && body.previous_response_id
+      ? prior.context.filter((m) => m.role !== "system")
+      : conversationItems.length > 0
+        ? convertInput(conversationItems, {
+            customTools,
+            resolveItem: (id) => itemIndex.get(id) ?? null,
+          }).messages
+        : [];
+
+  const converted = convertInput(body.input, {
+    customTools,
+    resolveItem: (id) => itemIndex.get(id) ?? null,
+    baseMessages,
+  });
+
+  const instructions =
+    typeof body.instructions === "string"
+      ? body.instructions
+      : Array.isArray(body.instructions)
+        ? textFromContent(body.instructions)
+        : null;
+
+  const messages: ChatMessage[] = [];
+  if (instructions) messages.push({ role: "system", content: instructions });
+  for (const msg of converted.messages) {
+    if (msg.role === "system" && body.previous_response_id) continue;
+    messages.push(msg);
+  }
+
+  if (messages.length === 0) {
+    throw badRequest("input must contain at least one message", "input");
+  }
+
+  const { tools, original, custom } = convertTools(body.tools);
+  for (const name of custom) customTools.add(name);
+  const clientToolNames = new Set(tools.map((t) => t.function.name));
+  const injectedTools = new Set(
+    opts.cfg.injectCoreTools ? [...CORE_TOOL_NAMES].filter((name) => !clientToolNames.has(name)) : [],
+  );
+  const reasoning = convertReasoning(body);
+  const text = asRecord(body.text) ?? null;
+
+  const rawMax = Number(body.max_output_tokens ?? 0);
+  const maxTokens = rawMax > 0 ? Math.min(rawMax, info.output) : Math.min(info.output, 32_000);
+  const temperature = body.temperature == null ? null : Number(body.temperature);
+  const topP = body.top_p == null ? null : Number(body.top_p);
+  const stop = Array.isArray(body.stop) ? body.stop.map(String) : typeof body.stop === "string" ? [body.stop] : null;
+
+  const sessionKey = deriveSessionKey({
+    kind: "responses",
+    priorSessionKey: prior?.sessionKey,
+    explicitSession: opts.explicitSession,
+    conversationId,
+    apiKey: opts.apiKey,
+    model: requestedModel,
+    systemOrInstructions: instructions,
+    firstUser: firstUserText(converted.messages),
+    clientSeed: body.prompt_cache_key ?? body.user ?? body.safety_identifier ?? "",
+  });
+
+  return {
+    requestedModel,
+    upstreamModel: resolved.upstream,
+    modelInfo: info,
+    messages,
+    clientTools: tools,
+    originalTools: original,
+    customTools,
+    injectedTools,
+    toolChoice: convertToolChoice(body.tool_choice),
+    parallelToolCalls: body.parallel_tool_calls !== false,
+    maxTokens,
+    temperature: Number.isFinite(temperature) ? temperature : null,
+    topP: Number.isFinite(topP) ? topP : null,
+    stop,
+    responseFormat: convertFormat(body),
+    reasoningEffort: reasoning.effort,
+    wantReasoning: reasoning.want,
+    stream: body.stream === true,
+    background: body.background === true,
+    store: body.store !== false,
+    previousResponseId: body.previous_response_id ? String(body.previous_response_id) : null,
+    conversationId,
+    sessionKey,
+    inputItems: converted.items,
+    originalInput: body.input,
+    instructions,
+    metadata: body.metadata ?? null,
+    truncation: body.truncation === "auto" ? "auto" : "disabled",
+    maxToolCalls: body.max_tool_calls == null ? null : Number(body.max_tool_calls),
+    text,
+    raw: body,
+    prior,
+  };
+}
+
+export function applyTruncation(plan: ResponsesPlan): ChatMessage[] {
+  if (plan.truncation !== "auto") return plan.messages;
+  const budget = Math.max(1024, plan.modelInfo.context - plan.maxTokens);
+  return trimMessages(plan.messages, budget);
+}

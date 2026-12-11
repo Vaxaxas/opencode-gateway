@@ -296,6 +296,24 @@ export class EgressPool {
     return this.routes;
   }
 
+  /** Return proxy URLs ordered by health, tier, and smoothed latency. */
+  preferredProxyUrls(): string[] {
+    const proxies = this.routes.filter((r) => !!r.url);
+    if (proxies.length === 0) return [];
+    const usable = proxies.filter((r) => r.health !== "unhealthy");
+    const candidates = usable.length > 0 ? usable : proxies;
+    const rank = (h: RouteHealth) => (h === "healthy" ? 0 : h === "unknown" ? 1 : 2);
+    return candidates
+      .slice()
+      .sort((a, b) => {
+        const hr = rank(a.health) - rank(b.health);
+        if (hr !== 0) return hr;
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        return (a.ewmaLatencyMs ?? a.latencyMs ?? 1000) - (b.ewmaLatencyMs ?? b.latencyMs ?? 1000);
+      })
+      .map((r) => r.url!);
+  }
+
   async probeAll(): Promise<void> {
     if (this.probing) return;
     this.probing = true;

@@ -1,6 +1,6 @@
 import type { Config } from "./config.ts";
 import type { Logger } from "./util/log.ts";
-import { GatewayError, notFound } from "./util/errors.ts";
+import { GatewayError } from "./util/errors.ts";
 
 export interface ModelInfo {
   id: string;
@@ -27,8 +27,6 @@ const FALLBACK_FREE_MODELS = [
   "subq-savant-1.4-free",
   "tidepool-alpha-free",
 ];
-
-const FALLBACK_SET = new Set(FALLBACK_FREE_MODELS);
 
 function isFree(id: string): boolean {
   return /-free$/i.test(id) || id === "big-pickle";
@@ -58,10 +56,12 @@ export class ModelRegistry {
   private models = new Map<string, ModelInfo>();
   private lastRefresh = 0;
   private refreshing: Promise<void> | null = null;
+  private refreshTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     private readonly cfg: Config,
     private readonly log: Logger,
+    private readonly getProxyUrls?: () => string[],
   ) {
     for (const id of FALLBACK_FREE_MODELS) {
       this.models.set(id, toModelInfo({ id, name: id, limit: { context: 128_000, output: 32_000 } }));
@@ -80,32 +80,51 @@ export class ModelRegistry {
     return this.refreshing;
   }
 
+  private async fetchWithDeadline(proxyUrl: string | null, timeoutMs = 10_000): Promise<Response> {
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        ctrl.abort();
+        reject(new Error("models fetch timeout"));
+      }, timeoutMs);
+    });
+    try {
+      const req = fetch(this.cfg.upstreamModelsUrl, {
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
+          "user-agent": this.cfg.userAgent,
+          "x-opencode-client": "cli",
+        },
+        ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
+        signal: ctrl.signal,
+      } as any);
+      return await Promise.race([req, deadline]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async doRefresh(): Promise<void> {
     try {
       if (this.cfg.egressMode === "proxy_only" && this.cfg.proxies.length === 0) {
         throw new Error("proxy_only mode has no proxies for model refresh");
       }
       // Do not leak the host IP to the model catalog endpoint when the
-      // operator has configured proxies. Try configured proxies in order until
-      // one succeeds; `direct` mode deliberately stays direct.
+      // operator has configured proxies. Try healthy/preferred proxies in order
+      // until one succeeds; `direct` mode deliberately stays direct.
+      const configuredProxies =
+        this.getProxyUrls?.() ?? this.cfg.proxies.map((p) => p.url);
       const proxyUrls =
-        this.cfg.egressMode !== "direct" && this.cfg.proxies.length > 0
-          ? this.cfg.proxies.map((p) => p.url)
+        this.cfg.egressMode !== "direct" && configuredProxies.length > 0
+          ? configuredProxies.slice(0, 6)
           : [null];
       let res: Response | null = null;
       let lastErr: unknown = null;
       for (const proxyUrl of proxyUrls) {
         try {
-          const attempt = await fetch(this.cfg.upstreamModelsUrl, {
-            headers: {
-              accept: "application/json",
-              authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
-              "user-agent": this.cfg.userAgent,
-              "x-opencode-client": "cli",
-            },
-            ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
-            signal: AbortSignal.timeout(10_000),
-          } as any);
+          const attempt = await this.fetchWithDeadline(proxyUrl, 10_000);
           if (!attempt.ok) {
             lastErr = new Error(`models endpoint returned ${attempt.status}`);
             continue;
@@ -140,9 +159,15 @@ export class ModelRegistry {
   }
 
   start(): void {
+    if (this.refreshTimer) return;
     void this.refresh();
-    const timer = setInterval(() => void this.refresh(), 10 * 60_000);
-    timer.unref?.();
+    this.refreshTimer = setInterval(() => void this.refresh(), 10 * 60_000);
+    this.refreshTimer.unref?.();
+  }
+
+  stop(): void {
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+    this.refreshTimer = undefined;
   }
 
   all(): ModelInfo[] {
@@ -221,11 +246,4 @@ export class ModelRegistry {
       last_id: this.all().at(-1)?.id ?? null,
     };
   }
-}
-
-export function requireModel(registry: ModelRegistry, requested: string): ReturnType<ModelRegistry["resolve"]> {
-  if (!requested || typeof requested !== "string") {
-    throw notFound("A model is required");
-  }
-  return registry.resolve(requested);
 }

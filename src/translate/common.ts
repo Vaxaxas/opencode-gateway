@@ -1,4 +1,4 @@
-import type { ChatMessage, ChatTool, FinishReason, TokenUsage } from "../upstream/types.ts";
+import type { ChatMessage, ChatTool, TokenUsage } from "../upstream/types.ts";
 import { estimateJsonTokens, estimateTokens } from "../util/text.ts";
 import { hashKey } from "../util/ids.ts";
 
@@ -11,16 +11,6 @@ export function contentText(content: ChatMessage["content"]): string {
     .map((part) => (typeof part.text === "string" ? part.text : ""))
     .filter(Boolean)
     .join("\n");
-}
-
-export function hasImages(messages: ChatMessage[]): boolean {
-  for (const m of messages) {
-    if (!Array.isArray(m.content)) continue;
-    for (const part of m.content) {
-      if (part.type === "image_url") return true;
-    }
-  }
-  return false;
 }
 
 export function estimateChatTokens(messages: ChatMessage[], tools?: ChatTool[]): number {
@@ -94,56 +84,28 @@ export function firstUserText(messages: ChatMessage[]): string {
 }
 
 export function deriveSessionKey(opts: {
-  explicit?: string | null;
-  apiKey?: string;
+  kind: "responses" | "messages";
+  priorSessionKey?: string | null;
+  explicitSession?: string | null;
+  conversationId?: string | null;
+  apiKey: string;
   model: string;
-  system?: string;
-  firstUser?: string;
-  prior?: string | null;
-  metadataUserId?: string | null;
-  promptCacheKey?: string | null;
+  systemOrInstructions?: string | null;
+  firstUser: string;
+  clientSeed?: string | null;
 }): string {
-  if (opts.prior) return `prev:${opts.prior}`;
-  if (opts.explicit) return `hdr:${hashKey("hdr", opts.explicit).slice(0, 40)}`;
-  if (opts.promptCacheKey) return `pc:${hashKey("pc", opts.promptCacheKey).slice(0, 40)}`;
-  if (opts.metadataUserId) return `uid:${hashKey("uid", opts.metadataUserId).slice(0, 40)}`;
-  const seed = [opts.apiKey ?? "", opts.model, opts.system ?? "", opts.firstUser ?? ""].join("\0");
-  return `conv:${hashKey("conv", seed).slice(0, 40)}`;
-}
-
-export function mapFinishReason(reason: FinishReason): "stop" | "length" | "tool_calls" | "content_filter" {
-  switch (reason) {
-    case "length":
-      return "length";
-    case "tool_calls":
-    case "function_call":
-      return "tool_calls";
-    case "content_filter":
-      return "content_filter";
-    default:
-      return "stop";
-  }
-}
-
-export function mergeAssistantToolCalls(messages: ChatMessage[]): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  for (const msg of messages) {
-    const last = out.at(-1);
-    if (
-      msg.role === "assistant" &&
-      last &&
-      last.role === "assistant" &&
-      msg.tool_calls &&
-      msg.tool_calls.length > 0 &&
-      (last.tool_calls?.length ?? 0) > 0 &&
-      !contentText(msg.content)
-    ) {
-      last.tool_calls = [...(last.tool_calls ?? []), ...msg.tool_calls];
-      continue;
-    }
-    out.push({ ...msg });
-  }
-  return out;
+  if (opts.priorSessionKey) return opts.priorSessionKey;
+  if (opts.explicitSession) return `hdr:${hashKey("hdr", opts.explicitSession).slice(0, 40)}`;
+  if (opts.conversationId) return `conv:${hashKey("conversation", opts.conversationId).slice(0, 40)}`;
+  const prefix = opts.kind === "responses" ? "resp" : "msg";
+  return `${prefix}:${hashKey(
+    opts.kind,
+    opts.apiKey,
+    opts.model,
+    opts.systemOrInstructions ?? "",
+    opts.firstUser,
+    opts.clientSeed ?? "",
+  ).slice(0, 40)}`;
 }
 
 export function toolOutputText(output: unknown): string {
@@ -206,4 +168,3 @@ export function usageToAnthropic(usage: TokenUsage): Record<string, unknown> {
     output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
   };
 }
-

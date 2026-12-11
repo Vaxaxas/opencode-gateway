@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { createApp } from "../src/app.ts";
 import type { App } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
@@ -366,6 +368,134 @@ describe("admin console", () => {
     expect(auth.status).toBe(200);
     const body = (await auth.json()) as { logs: unknown[] };
     expect(Array.isArray(body.logs)).toBe(true);
+  });
+
+  test("streams expose x-gateway-attempts and record token usage in request_log", async () => {
+    const isolated = createApp(cfgFor(mock.url, mock.modelsUrl));
+    await isolated.ctx.registry.refresh();
+    const send = (path: string, body: unknown) =>
+      isolated.fetch(
+        new Request(`http://local${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer test" },
+          body: JSON.stringify(body),
+        }),
+      );
+    try {
+      const respStream = await send("/v1/responses", {
+        model: "deepseek-v4.1-flash-free",
+        input: "stream tokens check",
+        stream: true,
+      });
+      expect(respStream.status).toBe(200);
+      expect(respStream.headers.get("x-gateway-attempts")).toBe("1");
+      await respStream.text();
+
+      const msgStream = await send("/v1/messages", {
+        model: "claude-sonnet-4-5",
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: "user", content: "stream tokens check" }],
+      });
+      expect(msgStream.status).toBe(200);
+      expect(msgStream.headers.get("x-gateway-attempts")).toBe("1");
+      await msgStream.text();
+
+      const logs = isolated.ctx.store.recentRequests(5);
+      const respLog = logs.find((l) => l.endpoint === "responses.stream");
+      const msgLog = logs.find((l) => l.endpoint === "messages.stream");
+      expect(Number(respLog?.tokens_in)).toBeGreaterThan(0);
+      expect(Number(respLog?.tokens_out)).toBeGreaterThan(0);
+      expect(Number(msgLog?.tokens_in)).toBeGreaterThan(0);
+      expect(Number(msgLog?.tokens_out)).toBeGreaterThan(0);
+    } finally {
+      isolated.close();
+    }
+  });
+
+  test("background responses log tokens and keep cancelled status if aborted in flight", async () => {
+    const isolated = createApp(cfgFor(mock.url, mock.modelsUrl));
+    await isolated.ctx.registry.refresh();
+    const send = (path: string, body: unknown) =>
+      isolated.fetch(
+        new Request(`http://local${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer test" },
+          body: JSON.stringify(body),
+        }),
+      );
+    try {
+      const res = await send("/v1/responses", {
+        model: "deepseek-v4.1-flash-free",
+        input: "hello",
+        background: true,
+      });
+      expect(res.status).toBe(200);
+      await Bun.sleep(150);
+      const bgLog = isolated.ctx.store.recentRequests(5).find((l) => l.endpoint === "responses.background");
+      expect(Number(bgLog?.tokens_in)).toBeGreaterThan(0);
+      expect(Number(bgLog?.tokens_out)).toBeGreaterThan(0);
+
+      const res2 = await send("/v1/responses", {
+        model: "deepseek-v4.1-flash-free",
+        input: "cancel me",
+        background: true,
+      });
+      const toCancel = (await res2.json()) as any;
+      const cancelRes = await isolated.fetch(
+        new Request(`http://local/v1/responses/${toCancel.id}/cancel`, { method: "POST" }),
+      );
+      expect(cancelRes.status).toBe(200);
+      await Bun.sleep(120);
+      const poll = await isolated.fetch(new Request(`http://local/v1/responses/${toCancel.id}`));
+      const finalBody = (await poll.json()) as any;
+      expect(finalBody.status).toBe("cancelled");
+    } finally {
+      isolated.close();
+    }
+  });
+
+  test("POST /admin/reload updates tunable config fields in /admin/state", async () => {
+    const prevRpm = process.env.ROUTE_RPM;
+    const prevCap = process.env.DAILY_REQUEST_CAP;
+    const prevProxyFile = process.env.PROXY_FILE;
+    const prevMode = process.env.EGRESS_MODE;
+    const prevDirect = process.env.ALLOW_DIRECT;
+    const reloadApp = createApp(cfgFor(mock.url, mock.modelsUrl));
+    try {
+      process.env.ROUTE_RPM = "42";
+      process.env.DAILY_REQUEST_CAP = "321";
+      process.env.PROXY_FILE = join(tmpdir(), "nonexistent-proxies-reload.txt");
+      process.env.EGRESS_MODE = "direct";
+      process.env.ALLOW_DIRECT = "1";
+
+      const reloadRes = await reloadApp.fetch(
+        new Request("http://local/admin/reload", {
+          method: "POST",
+          headers: { "x-admin-token": "test-admin" },
+        }),
+      );
+      expect(reloadRes.status).toBe(200);
+
+      const stateRes = await reloadApp.fetch(
+        new Request("http://local/admin/state", { headers: { "x-admin-token": "test-admin" } }),
+      );
+      const state = (await stateRes.json()) as any;
+      expect(state.config.routeRpm).toBe(42);
+      expect(state.config.dailyRequestCap).toBe(321);
+    } finally {
+      reloadApp.close();
+      if (prevRpm === undefined) delete process.env.ROUTE_RPM;
+      else process.env.ROUTE_RPM = prevRpm;
+      if (prevCap === undefined) delete process.env.DAILY_REQUEST_CAP;
+      else process.env.DAILY_REQUEST_CAP = prevCap;
+      if (prevProxyFile === undefined) delete process.env.PROXY_FILE;
+      else process.env.PROXY_FILE = prevProxyFile;
+      if (prevMode === undefined) delete process.env.EGRESS_MODE;
+      else process.env.EGRESS_MODE = prevMode;
+      if (prevDirect === undefined) delete process.env.ALLOW_DIRECT;
+      else process.env.ALLOW_DIRECT = prevDirect;
+    }
   });
 });
 

@@ -1,8 +1,7 @@
 import type { AppContext } from "../context.ts";
 import { explicitSession, requestId } from "../context.ts";
-import { buildUpstreamHeaders } from "../identity.ts";
-import { mintProjectId, mintResponseId, mintSessionId } from "../util/ids.ts";
-import { GatewayError, badRequest, notFound, toGatewayError, upstreamError } from "../util/errors.ts";
+import { mintResponseId } from "../util/ids.ts";
+import { badRequest, notFound, toGatewayError, upstreamError } from "../util/errors.ts";
 import { estimateChatTokens } from "../translate/common.ts";
 import { collectEvents } from "../upstream/stream.ts";
 import { buildResponse, createResponseEnvelope, prepareResponses, ResponsesStream } from "../translate/responses.ts";
@@ -12,28 +11,7 @@ import type { ChatMessage, TokenUsage, UpstreamEvent } from "../upstream/types.t
 import type { UpstreamMeta } from "../upstream/runner.ts";
 import { sseResponse } from "../util/sse.ts";
 import type { StoredResponse } from "../store.ts";
-
-function sessionFor(ctx: AppContext, plan: ResponsesPlan) {
-  let session = ctx.store.getSession(plan.sessionKey);
-  if (!session) {
-    const createdAt = Date.now();
-    session = {
-      key: plan.sessionKey,
-      upstreamSessionId: mintSessionId(plan.sessionKey, createdAt),
-      projectId: mintProjectId(ctx.cfg.opencodeWorkdir),
-      createdAt,
-      lastUsedAt: createdAt,
-      requestedModel: plan.requestedModel,
-      country: null,
-      routeId: null,
-    };
-    ctx.store.upsertSession(session);
-  } else {
-    ctx.store.touchSession(plan.sessionKey, plan.requestedModel);
-    session.lastUsedAt = Date.now();
-  }
-  return session;
-}
+import { applyGatewayHeaders, buildUpstreamRequest, extractApiKey, getOrCreateSession } from "./shared.ts";
 
 function assistantContext(result: {
   text: string;
@@ -102,7 +80,7 @@ async function execute(
   plan: ResponsesPlan,
   signal?: AbortSignal,
   meta?: UpstreamMeta,
-  fixed?: { id: string; createdAt: number; allowQuotaFailover?: boolean },
+  fixed?: { id: string; createdAt: number; allowQuotaFailover?: boolean; skipPersist?: boolean },
 ): Promise<{
   response: Record<string, unknown>;
   result: ReturnType<typeof collectEvents>;
@@ -110,22 +88,11 @@ async function execute(
   id: string;
   createdAt: number;
 }> {
-  const session = sessionFor(ctx, plan);
+  const session = getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
   const id = fixed?.id ?? mintResponseId();
   const createdAt = fixed?.createdAt ?? Math.floor(Date.now() / 1000);
   const m: UpstreamMeta = meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
-  const req = {
-    baseUrl: ctx.cfg.upstreamBaseUrl,
-    body: buildResponsesChat(plan, ctx.cfg),
-    sessionId: session.upstreamSessionId,
-    projectId: session.projectId,
-    apiKey: ctx.cfg.upstreamApiKey,
-    userAgent: ctx.cfg.userAgent,
-    headers: buildUpstreamHeaders(ctx.cfg, session.upstreamSessionId, session.projectId),
-    headerTimeoutMs: ctx.cfg.headerTimeoutMs,
-    chunkTimeoutMs: ctx.cfg.chunkTimeoutMs,
-    totalTimeoutMs: ctx.cfg.totalTimeoutMs,
-  };
+  const req = buildUpstreamRequest(ctx, session, buildResponsesChat(plan, ctx.cfg));
   const allowQuotaFailover = fixed?.allowQuotaFailover ?? ctx.cfg.quotaFailover;
   const events: UpstreamEvent[] = [];
   for await (const ev of ctx.runner.stream(req, {
@@ -150,31 +117,28 @@ async function execute(
     finishReason: result.finishReason,
     usage: result.usage,
   });
-  persist(ctx, plan, response, result, createdAt, String(response.status));
+  if (!fixed?.skipPersist) {
+    persist(ctx, plan, response, result, createdAt, String(response.status));
+  }
   return { response, result, meta: m, id, createdAt };
 }
 
-function responseHeaders(ctx: AppContext, meta: UpstreamMeta, requestIdValue: string): Headers {
+function responseHeaders(
+  ctx: AppContext,
+  meta: UpstreamMeta,
+  requestIdValue: string,
+  upstreamModel?: string,
+): Headers {
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
-    "x-request-id": requestIdValue,
   });
-  if (meta.routeId) {
-    headers.set("x-egress-route", meta.routeId);
-    const route = ctx.pool.list().find((r) => r.id === meta.routeId);
-    if (route?.egressIp) headers.set("x-egress-ip", route.egressIp);
-  }
-  if (meta.attempts) headers.set("x-gateway-attempts", String(meta.attempts));
-  return headers;
+  return applyGatewayHeaders(headers, ctx, meta, { requestId: requestIdValue, upstreamModel });
 }
 
 export async function handleResponses(req: Request, ctx: AppContext, body: Record<string, any>): Promise<Response> {
   const rid = requestId();
   const started = Date.now();
-  const apiKey =
-    req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
-    req.headers.get("x-api-key") ??
-    "anonymous";
+  const apiKey = extractApiKey(req) || "anonymous";
   let plan: ResponsesPlan;
   try {
     plan = prepareResponses(body, {
@@ -195,7 +159,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
   }
 
   if (plan.background) {
-    const session = sessionFor(ctx, plan);
+    getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
     const id = mintResponseId();
     const createdAt = Math.floor(Date.now() / 1000);
     const envelope = createResponseEnvelope(plan, id, "queued", createdAt);
@@ -222,50 +186,59 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     void (async () => {
       const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
       let logError: string | undefined;
+      let bgUsage: TokenUsage | null = null;
       try {
         ctx.store.patchResponse(id, { status: "in_progress", response: { ...envelope, status: "in_progress" } });
-        const result = await execute(ctx, plan, ctrl.signal, meta, { id, createdAt, allowQuotaFailover: true });
-        ctx.store.patchResponse(id, {
-          status: "completed",
-          completedAt: Math.floor(Date.now() / 1000),
-          response: result.response,
-          outputItems: (result.response.output as unknown[]) ?? [],
-          usage: result.result.usage,
+        const result = await execute(ctx, plan, ctrl.signal, meta, {
+          id,
+          createdAt,
+          allowQuotaFailover: ctx.cfg.quotaFailover,
+          skipPersist: true,
         });
+        const current = ctx.store.getResponse(id);
+        if (!ctrl.signal.aborted && current?.status !== "cancelled") {
+          bgUsage = result.result.usage;
+          persist(ctx, plan, result.response, result.result, createdAt, String(result.response.status));
+        }
       } catch (err) {
         const e = toGatewayError(err);
         logError = e.message;
         const current = ctx.store.getResponse(id);
-        const failed = {
-          ...(current?.response ?? envelope),
-          status: ctrl.signal.aborted ? "cancelled" : "failed",
-          error: ctrl.signal.aborted ? null : { code: e.code ?? "internal_error", message: e.message },
-        };
-        ctx.store.patchResponse(id, {
-          status: String(failed.status),
-          response: failed,
-          completedAt: Math.floor(Date.now() / 1000),
-        });
-        ctx.log.warn("background response failed", { id, error: e.message });
+        if (!ctrl.signal.aborted && current?.status !== "cancelled") {
+          const failed = {
+            ...(current?.response ?? envelope),
+            status: "failed",
+            error: { code: e.code ?? "internal_error", message: e.message },
+          };
+          ctx.store.patchResponse(id, {
+            status: "failed",
+            response: failed,
+            completedAt: Math.floor(Date.now() / 1000),
+          });
+          ctx.log.warn("background response failed", { id, error: e.message });
+        }
       } finally {
         ctx.background.delete(id);
         ctx.store.logRequest({
           endpoint: "responses.background",
           model: plan.requestedModel,
           routeId: meta.routeId ?? undefined,
-          status: meta.status ?? 500,
+          status: ctrl.signal.aborted ? 499 : logError ? (meta.status && meta.status >= 400 ? meta.status : 500) : (meta.status ?? 200),
           latencyMs: Date.now() - started,
-          tokensIn: 0,
-          tokensOut: 0,
+          tokensIn: bgUsage?.inputTokens ?? 0,
+          tokensOut: bgUsage?.outputTokens ?? 0,
           error: ctrl.signal.aborted ? "cancelled" : logError,
         });
       }
     })();
-    return new Response(JSON.stringify(envelope), { status: 200, headers: responseHeaders(ctx, { routeId: null, status: 200, attempts: 0, quotaExhausted: false }, rid) });
+    return new Response(JSON.stringify(envelope), {
+      status: 200,
+      headers: responseHeaders(ctx, { routeId: null, status: 200, attempts: 0, quotaExhausted: false }, rid),
+    });
   }
 
   if (plan.stream) {
-    const session = sessionFor(ctx, plan);
+    const session = getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
     const id = mintResponseId();
     const createdAt = Math.floor(Date.now() / 1000);
     const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
@@ -273,25 +246,13 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     const onReqAbort = () => abort.abort();
     req.signal.addEventListener("abort", onReqAbort, { once: true });
 
-    const upstreamReq = {
-      baseUrl: ctx.cfg.upstreamBaseUrl,
-      body: buildResponsesChat(plan, ctx.cfg),
-      sessionId: session.upstreamSessionId,
-      projectId: session.projectId,
-      apiKey: ctx.cfg.upstreamApiKey,
-      userAgent: ctx.cfg.userAgent,
-      headers: buildUpstreamHeaders(ctx.cfg, session.upstreamSessionId, session.projectId),
-      headerTimeoutMs: ctx.cfg.headerTimeoutMs,
-      chunkTimeoutMs: ctx.cfg.chunkTimeoutMs,
-      totalTimeoutMs: ctx.cfg.totalTimeoutMs,
-    };
-    const allowQuotaFailover = ctx.cfg.quotaFailover;
+    const upstreamReq = buildUpstreamRequest(ctx, session, buildResponsesChat(plan, ctx.cfg));
     const gen = ctx.runner.stream(upstreamReq, {
       sessionKey: plan.sessionKey,
       model: plan.requestedModel,
       signal: abort.signal,
       meta,
-      allowQuotaFailover,
+      allowQuotaFailover: ctx.cfg.quotaFailover,
       country: session.country,
     });
 
@@ -318,12 +279,18 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       async (writer) => {
         const adapter = new ResponsesStream(plan, id, writer);
         let streamError: string | null = null;
+        let streamUsage: { inputTokens: number; outputTokens: number } | null = null;
         adapter.start();
         try {
           if (!first.done) adapter.onEvent(first.value);
           for await (const ev of gen) adapter.onEvent(ev);
           const response = adapter.finish();
           const result = adapter.getResult();
+          const respUsage = response.usage as Record<string, number> | undefined;
+          streamUsage = {
+            inputTokens: result.usage.inputTokens || Number(respUsage?.input_tokens ?? 0),
+            outputTokens: result.usage.outputTokens || Number(respUsage?.output_tokens ?? 0),
+          };
           persist(ctx, plan, response, {
             text: result.text,
             toolCalls: result.toolCalls,
@@ -339,6 +306,8 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
             routeId: meta.routeId ?? undefined,
             status: abort.signal.aborted ? 499 : streamError ? 502 : (meta.status ?? 200),
             latencyMs: Date.now() - started,
+            tokensIn: streamUsage?.inputTokens,
+            tokensOut: streamUsage?.outputTokens,
             error: streamError ?? undefined,
           });
           req.signal.removeEventListener("abort", onReqAbort);
@@ -346,14 +315,10 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       },
       { onCancel: () => abort.abort() },
     );
-    const headers = new Headers(base.headers);
-    headers.set("x-request-id", rid);
-    headers.set("x-upstream-model", plan.upstreamModel);
-    if (meta.routeId) {
-      headers.set("x-egress-route", meta.routeId);
-      const route = ctx.pool.list().find((r) => r.id === meta.routeId);
-      if (route?.egressIp) headers.set("x-egress-ip", route.egressIp);
-    }
+    const headers = applyGatewayHeaders(new Headers(base.headers), ctx, meta, {
+      requestId: rid,
+      upstreamModel: plan.upstreamModel,
+    });
     return new Response(base.body, { status: base.status, headers });
   }
 
@@ -369,9 +334,10 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       tokensIn: result.usage.inputTokens,
       tokensOut: result.usage.outputTokens,
     });
-    const headers = responseHeaders(ctx, meta, rid);
-    headers.set("x-upstream-model", plan.upstreamModel);
-    return new Response(JSON.stringify(response), { status: 200, headers });
+    return new Response(JSON.stringify(response), {
+      status: 200,
+      headers: responseHeaders(ctx, meta, rid, plan.upstreamModel),
+    });
   } catch (err) {
     const e = toGatewayError(err);
     ctx.store.logRequest({
@@ -405,9 +371,9 @@ export async function handleDeleteResponse(id: string, ctx: AppContext): Promise
 export async function handleCancelResponse(id: string, ctx: AppContext): Promise<Response> {
   const stored = ctx.store.getResponse(id);
   if (!stored || !stored.response) throw notFound(`Response '${id}' not found`);
-  ctx.background.get(id)?.abort();
   const response = { ...stored.response, status: "cancelled" };
   ctx.store.patchResponse(id, { status: "cancelled", response, completedAt: Math.floor(Date.now() / 1000) });
+  ctx.background.get(id)?.abort();
   return new Response(JSON.stringify(response), {
     headers: { "content-type": "application/json; charset=utf-8", "x-request-id": requestId() },
   });
@@ -427,10 +393,7 @@ export async function handleInputItems(id: string, ctx: AppContext): Promise<Res
 }
 
 export async function handleInputTokens(req: Request, ctx: AppContext, body: Record<string, any>): Promise<Response> {
-  const apiKey =
-    req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
-    req.headers.get("x-api-key") ??
-    "anonymous";
+  const apiKey = extractApiKey(req) || "anonymous";
   const plan = prepareResponses({ ...body, stream: false, background: false, store: false }, {
     cfg: ctx.cfg,
     registry: ctx.registry,

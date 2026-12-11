@@ -20,10 +20,6 @@ export function requestId(): string {
   return `req_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
-export function getHeader(req: Request, name: string): string | null {
-  return req.headers.get(name);
-}
-
 export function explicitSession(req: Request): string | null {
   return (
     req.headers.get("x-gateway-session") ??

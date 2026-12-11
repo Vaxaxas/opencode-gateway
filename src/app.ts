@@ -1,7 +1,7 @@
 import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import type { Config } from "./config.ts";
-import { loadConfig, maskedProxy } from "./config.ts";
-import { Logger, maskSecret } from "./util/log.ts";
+import { loadConfig } from "./config.ts";
+import { Logger } from "./util/log.ts";
 import { Store } from "./store.ts";
 import { EgressPool } from "./pool/pool.ts";
 import { ModelRegistry } from "./models.ts";
@@ -9,8 +9,17 @@ import { UpstreamRunner } from "./upstream/runner.ts";
 import type { AppContext } from "./context.ts";
 import { requestId } from "./context.ts";
 import { GatewayError, errorResponse, toGatewayError, unauthorized } from "./util/errors.ts";
-import { handleResponses, handleGetResponse, handleDeleteResponse, handleCancelResponse, handleInputItems, handleInputTokens } from "./routes/responses.ts";
-import { handleMessages, handleCountTokens } from "./routes/messages.ts";
+import {
+  handleCancelResponse,
+  handleDeleteResponse,
+  handleGetResponse,
+  handleInputItems,
+  handleInputTokens,
+  handleResponses,
+} from "./routes/responses.ts";
+import { handleCountTokens, handleMessages } from "./routes/messages.ts";
+import { handleAdmin, handleMetrics } from "./routes/admin.ts";
+import { extractApiKey } from "./routes/shared.ts";
 import { renderAdminConsoleHtml } from "./admin-ui.ts";
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -83,7 +92,11 @@ export class App {
       log.warn("marked interrupted background responses as failed", { count: interrupted });
     }
     const pool = new EgressPool(cfg, store, log.child({ component: "pool" }));
-    const registry = new ModelRegistry(cfg, log.child({ component: "models" }));
+    const registry = new ModelRegistry(
+      cfg,
+      log.child({ component: "models" }),
+      () => pool.preferredProxyUrls(),
+    );
     const runner = new UpstreamRunner(cfg, pool, log.child({ component: "upstream" }));
     this.ctx = {
       cfg,
@@ -99,9 +112,9 @@ export class App {
     registry.start();
     this.cleanupTimer = setInterval(() => {
       try {
-        store.cleanupResponses();
+        store.cleanup({ conversationTtlMs: cfg.responseTtlMs });
       } catch (err) {
-        log.warn("response cleanup failed", { error: String(err) });
+        log.warn("store cleanup failed", { error: String(err) });
       }
     }, 10 * 60_000);
     this.cleanupTimer.unref?.();
@@ -118,14 +131,18 @@ export class App {
 
   close(): void {
     clearInterval(this.cleanupTimer);
+    for (const ctrl of this.ctx.background.values()) {
+      ctrl.abort();
+    }
+    this.ctx.background.clear();
+    this.ctx.registry.stop();
     this.ctx.pool.stop();
     this.ctx.store.close();
   }
 
   private authenticate(req: Request): void {
     const { cfg } = this.ctx;
-    const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-    const key = req.headers.get("x-api-key") ?? bearer;
+    const key = extractApiKey(req, true);
     if (cfg.apiKeys.length === 0) {
       const loopback = ["127.0.0.1", "::1", "localhost"].includes(cfg.host);
       if (!cfg.allowNoAuth || !loopback) {
@@ -143,7 +160,7 @@ export class App {
     if (!token) throw unauthorized("Admin API is disabled; set ADMIN_TOKEN");
     const supplied =
       req.headers.get("x-admin-token") ??
-      req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
+      req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ??
       "";
     if (!timingSafeEqual(token, supplied)) throw unauthorized("Invalid admin token");
   }
@@ -231,85 +248,12 @@ export class App {
       }
 
       if (path === "/metrics" && req.method === "GET") {
-        const stats = this.ctx.pool.stats() as any;
-        const lines = [
-          "# HELP opencode_gateway_routes Configured egress routes",
-          "# TYPE opencode_gateway_routes gauge",
-          `opencode_gateway_routes ${this.ctx.pool.routeCount}`,
-          "# HELP opencode_gateway_models Free models in the catalog",
-          "# TYPE opencode_gateway_models gauge",
-          `opencode_gateway_models ${this.ctx.registry.size}`,
-        ];
-        for (const route of stats.routes ?? []) {
-          const labels = `route="${route.id}",country="${route.country ?? ""}"`;
-          lines.push(`opencode_gateway_route_requests_today{${labels}} ${route.requestsToday}`);
-          lines.push(`opencode_gateway_route_remaining{${labels}} ${route.remainingToday}`);
-          lines.push(`opencode_gateway_route_active{${labels}} ${route.active}`);
-        }
-        return this.withCors(req, new Response(lines.join("\n") + "\n", { headers: { "content-type": "text/plain; version=0.0.4" } }));
+        return this.withCors(req, handleMetrics(this.ctx));
       }
 
       if (path.startsWith("/admin/")) {
         this.authenticateAdmin(req);
-        if (path === "/admin/state" && req.method === "GET") {
-          const cfg = this.ctx.cfg;
-          return this.withCors(
-            req,
-            Response.json({
-              config: {
-                upstreamBaseUrl: cfg.upstreamBaseUrl,
-                defaultModel: cfg.defaultModel,
-                egressMode: cfg.egressMode,
-                allowDirect: cfg.allowDirect,
-                dailyRequestCap: cfg.dailyRequestCap,
-                maxConcurrentPerRoute: cfg.maxConcurrentPerRoute,
-                maxSessionsPerRoute: cfg.maxSessionsPerRoute,
-                isolationMode: cfg.isolationMode,
-                acquireWaitMs: cfg.acquireWaitMs,
-                sessionIdleEvictMs: cfg.sessionIdleEvictMs,
-                routeRpm: cfg.routeRpm,
-                apiKeys: cfg.apiKeys.map(maskSecret),
-                adminToken: cfg.adminToken ? "***" : null,
-                proxies: cfg.proxies.map((p) => ({
-                  id: p.id,
-                  label: p.label,
-                  url: maskedProxy(p.url),
-                  country: p.country,
-                  tier: p.tier ?? 1,
-                })),
-              },
-              pool: this.ctx.pool.stats(),
-              usage: this.ctx.store.stats(),
-              models: this.ctx.registry.all().map((m) => ({
-                id: m.id,
-                name: m.name,
-                context: m.context,
-                output: m.output,
-                tools: m.tools,
-                vision: m.vision,
-                reasoning: m.reasoning,
-              })),
-            }),
-          );
-        }
-        if (path === "/admin/reload" && req.method === "POST") {
-          const next = loadConfig();
-          this.ctx.pool.reload(next.proxies, next.egressMode, next.allowDirect);
-          void this.ctx.registry.refresh();
-          return this.withCors(req, Response.json({ reloaded: true, proxies: next.proxies.length }));
-        }
-        if (path === "/admin/probe" && req.method === "POST") {
-          await this.ctx.pool.probeAll();
-          return this.withCors(req, Response.json({ probed: true, pool: this.ctx.pool.stats() }));
-        }
-        if (path === "/admin/quotas" && req.method === "GET") {
-          return this.withCors(req, Response.json({ pool: this.ctx.pool.stats(), usage: this.ctx.store.stats() }));
-        }
-        if (path === "/admin/logs" && req.method === "GET") {
-          const limit = Number(url.searchParams.get("limit") ?? 40);
-          return this.withCors(req, Response.json({ logs: this.ctx.store.recentRequests(Number.isFinite(limit) ? limit : 40) }));
-        }
-        throw new GatewayError({ status: 404, message: "Admin endpoint not found", code: "not_found" });
+        return this.withCors(req, await handleAdmin(req, url, this.ctx));
       }
 
       if (!path.startsWith("/v1/")) {
