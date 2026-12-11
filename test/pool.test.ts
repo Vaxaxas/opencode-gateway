@@ -810,4 +810,53 @@ describe("egress pool", () => {
       store.close();
     }
   });
+
+  test("ModelRegistry.fetchWithDeadline swallows async abort rejection after deadline timeout", async () => {
+    const origFetch = globalThis.fetch;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    (globalThis as any).fetch = (_input: unknown, init?: { signal?: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          setTimeout(() => reject(new Error("late abort rejection")), 25);
+        });
+      });
+
+    try {
+      const registry = new ModelRegistry({ ...testConfig(), egressMode: "direct" } as any, new Logger("none"));
+      await expect((registry as any).fetchWithDeadline(null, 15)).rejects.toThrow("models fetch timeout");
+      await Bun.sleep(60);
+      expect(unhandled.length).toBe(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("loadRoutes and reload prune persisted affinities on quota-blocked routes", () => {
+    const store = new Store(":memory:");
+    const blockedUntil = Date.now() + 3600_000;
+    store.blockQuota("route:p-blocked", utcDay(), blockedUntil);
+    store.setAffinity("s-stale-init", "p-blocked", 600_000);
+    store.setAffinity("s-keep-init", "p-open", 600_000);
+
+    const cfg = {
+      ...testConfig(),
+      egressMode: "proxy_only" as const,
+      allowDirect: false,
+      proxies: [
+        { id: "p-blocked", label: "p-blocked", url: "http://127.0.0.1:19931", country: "US", tier: 1 },
+        { id: "p-open", label: "p-open", url: "http://127.0.0.1:19932", country: "DE", tier: 1 },
+      ],
+    };
+    const pool = new EgressPool(cfg as any, store, new Logger("none"));
+    expect(store.getAffinity("s-stale-init")).toBeNull();
+    expect(store.getAffinity("s-keep-init")?.routeId).toBe("p-open");
+
+    store.blockQuota("route:p-open", utcDay(), blockedUntil);
+    pool.reload(cfg.proxies, "proxy_only", false);
+    expect(store.getAffinity("s-keep-init")).toBeNull();
+    store.close();
+  });
 });

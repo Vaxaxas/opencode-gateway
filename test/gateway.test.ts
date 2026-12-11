@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/app.ts";
@@ -496,6 +497,60 @@ describe("admin console", () => {
       else process.env.EGRESS_MODE = prevMode;
       if (prevDirect === undefined) delete process.env.ALLOW_DIRECT;
       else process.env.ALLOW_DIRECT = prevDirect;
+    }
+  });
+
+  test("POST /admin/reload hot-reloads .env changes and removed keys from disk", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-gw-env-"));
+    const envPath = join(dir, ".env");
+    const prevEnvFile = process.env.ENV_FILE;
+    const prevProxyFile = process.env.PROXY_FILE;
+    const prevRpm = process.env.ROUTE_RPM;
+    const prevConcurrent = process.env.MAX_CONCURRENT_PER_ROUTE;
+    const reloadApp = createApp(cfgFor(mock.url, mock.modelsUrl));
+    try {
+      process.env.PROXY_FILE = join(dir, "missing-proxies.txt");
+      process.env.ENV_FILE = envPath;
+      writeFileSync(envPath, "ROUTE_RPM=25\nMAX_CONCURRENT_PER_ROUTE=3\n", "utf8");
+
+      const res1 = await reloadApp.fetch(
+        new Request("http://local/admin/reload", {
+          method: "POST",
+          headers: { "x-admin-token": "test-admin" },
+        }),
+      );
+      expect(res1.status).toBe(200);
+      const state1 = (await (
+        await reloadApp.fetch(new Request("http://local/admin/state", { headers: { "x-admin-token": "test-admin" } }))
+      ).json()) as any;
+      expect(state1.config.routeRpm).toBe(25);
+      expect(state1.config.maxConcurrentPerRoute).toBe(3);
+
+      // Update .env on disk without mutating process.env
+      writeFileSync(envPath, "MAX_CONCURRENT_PER_ROUTE=7\n", "utf8");
+      const res2 = await reloadApp.fetch(
+        new Request("http://local/admin/reload", {
+          method: "POST",
+          headers: { "x-admin-token": "test-admin" },
+        }),
+      );
+      expect(res2.status).toBe(200);
+      const state2 = (await (
+        await reloadApp.fetch(new Request("http://local/admin/state", { headers: { "x-admin-token": "test-admin" } }))
+      ).json()) as any;
+      expect(state2.config.routeRpm).toBe(10);
+      expect(state2.config.maxConcurrentPerRoute).toBe(7);
+    } finally {
+      reloadApp.close();
+      rmSync(dir, { recursive: true, force: true });
+      if (prevEnvFile === undefined) delete process.env.ENV_FILE;
+      else process.env.ENV_FILE = prevEnvFile;
+      if (prevProxyFile === undefined) delete process.env.PROXY_FILE;
+      else process.env.PROXY_FILE = prevProxyFile;
+      if (prevRpm === undefined) delete process.env.ROUTE_RPM;
+      else process.env.ROUTE_RPM = prevRpm;
+      if (prevConcurrent === undefined) delete process.env.MAX_CONCURRENT_PER_ROUTE;
+      else process.env.MAX_CONCURRENT_PER_ROUTE = prevConcurrent;
     }
   });
 });

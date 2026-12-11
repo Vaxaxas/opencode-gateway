@@ -1,5 +1,5 @@
 import type { Config } from "../config.ts";
-import { loadConfig, maskedProxy } from "../config.ts";
+import { maskedProxy, reloadConfig } from "../config.ts";
 import type { AppContext } from "../context.ts";
 import { GatewayError } from "../util/errors.ts";
 import { maskSecret } from "../util/log.ts";
@@ -90,7 +90,7 @@ export async function handleAdmin(req: Request, url: URL, ctx: AppContext): Prom
     });
   }
   if (path === "/admin/reload" && req.method === "POST") {
-    const next = loadConfig();
+    const next = reloadConfig();
     applyReloadableConfig(ctx.cfg, next);
     ctx.pool.reload(next.proxies, next.egressMode, next.allowDirect);
     void ctx.registry.refresh();

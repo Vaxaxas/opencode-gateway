@@ -251,9 +251,10 @@ export class EgressPool {
     if (mode !== "proxy_only") push(DIRECT_ROUTE_ID, null, "direct", null, 1);
     for (const p of proxies) push(p.id, p.url, p.label, p.country ?? null, p.tier ?? 1);
     this.routes = next;
-    const ids = new Set(next.map((r) => r.id));
+    const byId = new Map(next.map((r) => [r.id, r]));
     for (const [key, assignment] of this.assignments) {
-      if (!ids.has(assignment.routeId)) {
+      const target = byId.get(assignment.routeId);
+      if (!target || this.isQuotaBlocked(target)) {
         this.assignments.delete(key);
         this.store.clearAffinity(key);
       }
@@ -474,7 +475,9 @@ export class EgressPool {
       }, deadlineMs);
     });
     try {
-      return await Promise.race([probeEgress(proxy, this.cfg), timeout]);
+      const probe = probeEgress(proxy, this.cfg);
+      probe.catch(() => {});
+      return await Promise.race([probe, timeout]);
     } finally {
       if (timer) clearTimeout(timer);
     }

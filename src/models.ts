@@ -100,6 +100,8 @@ export class ModelRegistry {
         ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
         signal: ctrl.signal,
       } as any);
+      // Prevent unhandled rejections if the deadline wins and ctrl.abort() rejects req later.
+      req.catch(() => {});
       return await Promise.race([req, deadline]);
     } finally {
       if (timer) clearTimeout(timer);
