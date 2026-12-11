@@ -126,13 +126,16 @@ export class UpstreamRunner {
             error: parsed.message,
           });
           lastError = rateLimited(parsed.message, retryAfterMs);
-          if (parsed.quota && opts.allowQuotaFailover && attempt < Math.min(1, maxAttempts - 1)) {
-            if (!this.pool.hasAlternative(opts.sessionKey, exclude)) {
-              throw lastError;
-            }
+          if (parsed.quota && attempt < maxAttempts - 1 && this.pool.hasAlternative(opts.sessionKey, exclude)) {
+            // The IP bucket is exhausted. Even an established conversation
+            // must move: staying pinned guarantees a 429 for the rest of the
+            // UTC day. The local response store rehydrates previous turns, so
+            // the next egress sees the full context.
             this.pool.clearSessionAffinity(opts.sessionKey);
-            this.log.warn("quota 429; failing over a new session to another egress", {
+            this.log.warn("quota 429; failing over to another egress", {
               route: route.id,
+              attempt: attempt + 1,
+              session: opts.sessionKey,
               retryAfterMs,
             });
             continue;

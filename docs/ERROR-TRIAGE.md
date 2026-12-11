@@ -22,6 +22,7 @@ GET /admin/logs?limit=200
 | 00:16–00:45 | 14 | 429 | Gateway `No egress route has free-tier quota remaining` | 同上；Gateway 主動擋掉已耗尽的路由。**非現行設定**。 |
 | 05:30、06:12 | 4 | 429 | Gateway `All egress routes are at their concurrency, RPM or session isolation limit` | 同一個 session 在一分鐘內打同一條 route 超過 `ROUTE_RPM=10`。**設計上的背壓**。 |
 | 05:30、06:12 | 2 | 503 | Gateway `No healthy egress route is available` | 該 session 被國家鎖釘在唯一一條 route；該 route 當下被 probe 判 unhealthy，其他國家節點沒有進入候選。**設定/邏輯問題，已修**。 |
+| 07:02–07:04 | 5 | 429 | Gateway `No egress route has free-tier quota remaining` | `wg-isb-c03`（PK）達到 `DAILY_REQUEST_CAP=150`；已綁定的 session 仍被釘在該 route，沒有改用其他還有額度的出口。**邏輯問題，已修**。 |
 
 現行 `proxy_only` 部署（6 條 WireGuard 出口）自 03:42 起，截至 06:25 UTC：
 
@@ -43,9 +44,22 @@ GET /admin/logs?limit=200
 
 單次 probe 失敗就隔離，讓這個情況更容易發生；probe 若在真實請求成功後才回來，還會把正在服務的 route 重新標成 unhealthy。
 
+## Pinned quota 429 的根因
+
+1. 一個長時間執行的 agent session 被 affinity 釘在 `wg-isb-c03`（PK）。
+2. 該出口當日累計到 150 筆，`release()` 把它停到 UTC 重置。
+3. 下一次請求進入 `acquireFrom()`，affinity route 的 `isUsable()` 回 `quota`。因為已開始的 session 會傳 `allowQuotaFailover=false`，舊程式直接丟 429，沒有查看其他 5 條還有額度的出口。
+4. `LOCK_COUNTRY=1` 又讓候選只剩 PK 這一條，所以最後的 quota 429 訊息看起來像「整個池都沒額度」，實際上是「這個 session 被釘住的 IP 沒額度」。
+
+同時間的 8788 測試 Gateway 使用獨立 `DB_PATH`、獨立 port、獨立 SOCKS5 routes，沒有參與正式池的 quota 記帳；正式池的 150 筆主要是該長時間 session 與少量 production 驗證請求。
+
 ## 修正
 
-- **軟性國家鎖**：先嘗試同國；若同國全部 unhealthy/cooldown，清除 affinity 並跨國選健康節點。quota/RPM 滿載仍回 429，不會為了繞限流而跨國。
+- **軟性國家鎖**：先嘗試同國；若同國全部 unhealthy/cooldown，或 pinned IP 的每日 quota 已耗尽，清除 affinity、同國優先找替代，沒有才跨國。RPM/併發滿載仍回 429，不會為了繞瞬時限流而跨國。
+- **Pinned quota failover**：affinity route 的 `quota` 不再直接回 429；立即清除 affinity、排除該 route，改選還有額度的出口。本地 response store 會重放完整 context，所以 `previous_response_id` 跨 IP 仍可解析。
+- **Quota 錯誤碼**：只有在所有候選 route 都沒額度時才回 `429 egress_quota_exhausted`；單一 route 耗尽會先嘗試替代。
+- **Runner quota retry**：上游回 `FreeUsageLimitError` 且池中還有其他可用 route 時，換一次出口；沒有替代才把 429 回給 client。
+- **Session country 更新**：`setSessionRoute()` 改為直接寫入新 route 的國家，避免跨國 failover 後被舊國家過濾掉新 affinity。
 - **Probe 抗抖動**：連續 `PROBE_FAILURE_THRESHOLD`（預設 2）次失敗才隔離；probe 期間有真實請求成功就丟棄該次結果；每支 probe 有硬性 deadline。
 - **Pinned route 健康失敗**：立即清除 affinity，不再等 2.5 秒後回 503。
 - **日誌補強**：非串流錯誤與串流中斷現在會記錄 `route_id` 與實際 status（499/502），不再把中斷的串流記成 200。
@@ -64,3 +78,5 @@ curl -H "x-admin-token: $ADMIN_TOKEN" https://<gateway>/admin/state
 - `ready: true`，6 條 route healthy。
 - 新的 429 若是 RPM/併發，response body 會明確說是 Gateway 限流，並帶 `Retry-After`。
 - 不應再出現因單一 pinned route 健康失敗而產生的 `No healthy egress route is available`。
+- 已綁定 session 的 pinned IP 若達每日上限，下一個請求應由另一條 route 回 200，`x-egress-route` 改變、`x-egress-ip` 改變，且 `previous_response_id` 仍可解析。
+- 只有全部出口都沒額度時才回 `429 egress_quota_exhausted`，不會再把單一 IP 耗尽誤報成整個池耗尽。

@@ -184,7 +184,7 @@ Docker 容器以 non-root 執行，只有 `/data` 可寫；`HOST=0.0.0.0` 時如
 | `ROUTE_RPM` | `10` | 每個出口每分鐘請求上限。 |
 | `MIN_REQUEST_GAP_MS` | `150` | 同出口請求最小間隔（含 jitter 效果）。 |
 | `DAILY_REQUEST_CAP` | `150` | 每個 exit IP 每日主動上限；低於上游約 200 的動態值。 |
-| `QUOTA_FAILOVER` | `1` | 新 session 遇到 429 時是否換出口；已開始的 session 不會換。 |
+| `QUOTA_FAILOVER` | `1` | 新 session 遇到 429，或 pinned IP 已達每日上限時是否換出口；RPM/併發背壓不換。 |
 | `LOCK_COUNTRY` | `1` | session 優先留在同國出口；該國沒有健康節點時才跨國 failover。 |
 | `PROBE_INTERVAL_MS` | `300000` | 出口健康檢查間隔；`0` = 關閉。 |
 | `PROBE_FAILURE_THRESHOLD` | `2` | 連續幾次 probe 失敗才把出口標為 unhealthy；單次失敗不移除。 |

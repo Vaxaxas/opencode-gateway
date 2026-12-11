@@ -61,7 +61,7 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
    `sessions×20 + sameIpSessions×12 + active×25 + requestsToday×0.25 + latency/100 + unknownPenalty + jitter`。
    取前 3 名隨機，避免所有 session 擠在同一台。
 3. **硬性條件**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`、同 IP session 上限、RPM。
-4. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown，會清除 affinity 並跨國選健康節點；quota/RPM 滿載仍回 429，不會為了繞過限流而跨國。
+4. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown，或 pinned IP 的每日 quota 已耗尽，會清除 affinity、同國優先找替代，沒有才跨國；RPM/併發滿載仍回 429，不會為了繞過瞬時限流而跨國。
 5. **最小間隔**：同 route 的請求至少間隔 `MIN_REQUEST_GAP_MS`，避免瞬間 burst。
 6. **Direct fallback**：`auto` + `ALLOW_DIRECT=1` 時，只有在 proxy 全部因 quota／健康問題不可用時才用 host IP；單純 concurrency／RPM 滿載會回 429，避免用 host IP 吃流量。
 
@@ -88,7 +88,8 @@ requests, tokens_in, tokens_out, blocked_until
 | 連線錯誤 / 5xx（尚未送 header） | 標記 route failure、短冷卻、換下一個 route，最多 `MAX_ATTEMPTS`。 |
 | Route 被 probe 判 unhealthy | 清除該 session 的 affinity，先找同國其他節點，沒有就跨國 failover；不再因單一 pinned route 直接回 503。 |
 | 429（新 session） | 停用該 IP 到重置；若有其他可用 route，換一次；沒有就回 429。 |
-| 429（已綁定 session） | **不換 IP**；回 429，保留 affinity。 |
+| 429（已綁定 session，IP 當日 quota 耗尽） | 清除 affinity，保留本地對話 context，換到還有額度的 route（同國優先，沒有才跨國）；回傳 `egress_quota_exhausted` 只會在全部 route 都沒額度時發生。 |
+| 429（已綁定 session，RPM/併發背壓） | **不換 IP**；回 429 並帶 `Retry-After`，避免把正常限流變成跨國輪換。 |
 | 403 `FreeTierError` | 不是 route 問題，是 fingerprint/gate；不隔離 route，回 403 並提示更新版本。 |
 | 400/404/422 | 上游拒絕參數；不換 route，直接把錯誤回給 client。 |
 | Client 斷線 | 不懲罰 route；lease 以 499 釋放。 |
@@ -116,7 +117,7 @@ ISOLATION_MODE=strict
 - Prompt cache / session 連續性沒有意義（雖然免費層 cache 本來就有限）。
 - 429 時輪換 IP 會被視為規避；新 IP 也可能立刻被標記。
 
-正確做法：**session 黏 IP，IP 用完就停到 UTC 重置；pool 只負責把新 session 放到還有額度的乾淨 IP。**
+正確做法：**session 預設黏 IP；只有 pinned IP 的當日 quota 確定耗尽，或 tunnel 被隔離時才移動，並由本地 response store 重放完整對話 context。不是 per-request 輪換，也不是遇到 RPM 429 就換。**
 
 ---
 
@@ -203,7 +204,7 @@ bun run verify-proxies
 A: 可能 (1) 新 proxy 的出口 IP 已被其他使用者用完；(2) proxy 是 rotating，實際出口和 probe 時不同；(3) 上游把整個 ASN/網段標記；(4) `Retry-After` 還沒到 UTC 重置。先看 `verify-proxies` 的 `egressKey` 與 `/admin/state` 的 `blockedUntil`。
 
 **Q: 為什麼 session 被移到別的 IP？**
-A: 只會在原本 route 不可用（連線失敗/被隔離/被移除）時發生；正常 quota/RPM 429 不會移動已綁定 session。健康失敗且同國沒有其他節點時，會跨國 failover，log 會留下 `country pin has no usable egress`。`/admin/state` 的 `sessions`、`lastError`、`probeFailures` 可追。
+A: 四種情況：原本 route 連線失敗/被隔離/被移除、pinned IP 的每日 quota 耗尽、或同國已無可用節點。quota 移動會保留本地對話 context，`previous_response_id` 仍可解析；RPM/併發的短暫 429 不會移動。log 會留下 `pinned egress hit its daily quota; moving this session` 或 `country pin has no usable egress`。`/admin/state` 的 `sessions`、`lastError`、`probeFailures` 可追。
 
 **Q: 可以用一個 rotating gateway 當多個 IP 嗎？**
 A: 不建議。Rotating gateway 每次連線可能換 IP，session affinity 與 quota 記帳都會失準；除非 provider 保證 sticky session，且你能用 `verify-proxies` 驗證同一 session 的出口穩定。

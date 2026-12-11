@@ -229,8 +229,11 @@ export class Store {
   }
 
   setSessionRoute(key: string, routeId: string, country: string | null): void {
+    // The route row is authoritative. COALESCE here would keep the old
+    // country after a cross-country failover and filter the new affinity out
+    // of the next acquisition.
     this.db
-      .query("UPDATE sessions SET route_id = ?, country = COALESCE(?, country), last_used_at = ? WHERE key = ?")
+      .query("UPDATE sessions SET route_id = ?, country = ?, last_used_at = ? WHERE key = ?")
       .run(routeId, country, Date.now(), key);
   }
 

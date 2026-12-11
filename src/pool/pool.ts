@@ -9,6 +9,9 @@ import type { TokenUsage } from "../upstream/types.ts";
 
 export type RouteHealth = "unknown" | "healthy" | "unhealthy";
 
+/** Distinguishes an exhausted IP bucket from RPM/concurrency backpressure. */
+export const QUOTA_EXHAUSTED_CODE = "egress_quota_exhausted";
+
 export interface Route {
   id: string;
   url: string | null;
@@ -538,12 +541,13 @@ export class EgressPool {
       return await this.acquireFrom(opts);
     } catch (err) {
       // This pool usually has one route per country. If the country pinned to
-      // a session is unhealthy, refusing every request with a 503 is worse
-      // than moving that session to another healthy egress. Only a health
-      // failure relaxes the pin: quota and RPM stay deliberate backpressure.
+      // a session has no usable egress, refusing every request is worse than
+      // moving that session to another healthy egress. Health failures and an
+      // exhausted daily IP bucket are recoverable by moving; RPM/concurrency
+      // stay deliberate backpressure and never cross the country boundary.
       if (
         err instanceof GatewayError &&
-        err.status === 503 &&
+        (err.status === 503 || err.code === QUOTA_EXHAUSTED_CODE) &&
         this.cfg.lockCountry &&
         opts.country &&
         !opts.ignoreCountry
@@ -553,6 +557,7 @@ export class EgressPool {
           this.log.warn("country pin has no usable egress; failing over across countries", {
             session: opts.sessionKey,
             pinnedCountry: opts.country,
+            reason: err.code ?? `status ${err.status}`,
           });
           this.clearSessionAffinity(opts.sessionKey);
           return this.acquireFrom({ ...opts, ignoreCountry: true });
@@ -565,7 +570,8 @@ export class EgressPool {
   private async acquireFrom(opts: AcquireOptions): Promise<RouteLease> {
     this.expireAssignments();
     const affinity = this.store.getAffinity(opts.sessionKey);
-    const candidates = this.candidatePool(opts);
+    let candidates = this.candidatePool(opts);
+    let quotaPinned = false;
 
     if (affinity) {
       const route = candidates.find((r) => r.id === affinity.routeId);
@@ -576,7 +582,23 @@ export class EgressPool {
           if (reservation.waitMs > 0) await sleep(reservation.waitMs);
           return reservation.lease;
         }
-        if (usable.reason === "unhealthy" || usable.reason === "cooldown") {
+        if (usable.reason === "quota") {
+          // An IP that reached its free-tier daily cap cannot serve this
+          // conversation again before the UTC reset. Keeping the affinity
+          // turns every later turn into a 429 and kills a long agent session;
+          // move it now. The response context lives in the local store, so
+          // previous_response_id still resolves after the egress IP changes.
+          this.log.warn("pinned egress hit its daily quota; moving this session", {
+            session: opts.sessionKey,
+            route: route.id,
+            egress: route.egressIp,
+            retryAfterMs: usable.waitMs,
+          });
+          this.clearSessionAffinity(opts.sessionKey);
+          quotaPinned = true;
+          opts = { ...opts, exclude: new Set([...(opts.exclude ?? []), route.id]) };
+          candidates = this.candidatePool(opts);
+        } else if (usable.reason === "unhealthy" || usable.reason === "cooldown") {
           // A dead tunnel is not a reason to keep a conversation pinned to it.
           // Drop the affinity and let the normal selection find a live route
           // (same country first, then the cross-country fallback above).
@@ -588,19 +610,21 @@ export class EgressPool {
           });
           this.clearSessionAffinity(opts.sessionKey);
         } else if (!opts.allowQuotaFailover) {
-          if (usable.reason === "quota") {
-            throw rateLimited(
-              `Free-tier quota exhausted for the egress IP pinned to this session; retry after the UTC reset`,
-              usable.waitMs,
-            );
-          }
           throw rateLimited(
             "The egress route for this session is at its concurrency, RPM or session limit",
             usable.waitMs ?? this.cfg.quarantineMs,
           );
         }
-      } else if (!opts.allowQuotaFailover) {
-        throw upstreamError("The egress route pinned to this session is no longer configured", 503);
+      } else {
+        const configured = this.routes.find((r) => r.id === affinity.routeId);
+        if (configured) {
+          // The affinity points at a route outside the requested country
+          // (normally after a failover that has not updated the session row
+          // yet). Re-select instead of failing the request.
+          this.clearSessionAffinity(opts.sessionKey);
+        } else if (!opts.allowQuotaFailover) {
+          throw upstreamError("The egress route pinned to this session is no longer configured", 503);
+        }
       }
     }
 
@@ -694,15 +718,20 @@ export class EgressPool {
     }
 
     const quotaBlocked =
-      candidates.length > 0 &&
-      candidates.every((r) => this.quotaRemaining(r) <= 0 || this.quotaBlockedUntil(r) > 0);
+      quotaPinned ||
+      (candidates.length > 0 &&
+        candidates.every((r) => this.quotaRemaining(r) <= 0 || this.quotaBlockedUntil(r) > 0));
     if (quotaBlocked) {
-      const quotaWait = candidates
-        .map((r) => this.quotaBlockedUntil(r) || nextUtcMidnight())
-        .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
+      const quotaWait =
+        candidates.length > 0
+          ? candidates
+              .map((r) => this.quotaBlockedUntil(r) || nextUtcMidnight())
+              .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY)
+          : nextUtcMidnight();
       throw rateLimited(
         "No egress route has free-tier quota remaining for this UTC day",
         Math.max(1000, quotaWait - Date.now()),
+        QUOTA_EXHAUSTED_CODE,
       );
     }
     const waits = candidates

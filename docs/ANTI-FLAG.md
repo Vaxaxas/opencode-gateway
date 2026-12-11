@@ -94,8 +94,8 @@ opencode --version
 - **同一個 IP 不要同時跑太多 session**：`ISOLATION_MODE=strict`（1 session / 1 併發）最保守；`balanced` 最多 8 sessions / 2 併發。
 - **每日上限留餘裕**：`DAILY_REQUEST_CAP=150`，低於上游約 200 的動態值。撞線不代表被 flag，但會浪費一個 IP 到 UTC 重置。
 - **RPM 與間隔**：`ROUTE_RPM=10`、`MIN_REQUEST_GAP_MS=150`。Coding agent 的 tool loop 可能短時間多發；如果經常撞 RPM，分散到更多 IP，而不是提高單 IP RPM。
-- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話優先留在同一國；只有原本節點被判定 unhealthy 且同國沒有替代時，才跨國 failover。不要在正常情況下為了繞 RPM 任意換國。
-- **429 不重試**：`Retry-After` 是給你的；重試只會增加失敗紀錄。Gateway 已把 IP 停到重置。
+- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話優先留在同一國；只有原本節點被判定 unhealthy、pinned IP 當日 quota 耗尽，且同國沒有替代時，才跨國 failover。不要在正常情況下為了繞 RPM 任意換國。
+- **429 不重試**：`Retry-After` 是給你的；重試只會增加失敗紀錄。Gateway 已把 IP 停到重置。唯一的例外是 pinned IP 的每日額度確定耗尽：Gateway 會把該對話移到還有額度的乾淨 IP 一次，並重放完整 context，而不是在原 IP 上重試。
 - **新 IP 暖機**：第一個請求用小一點的 prompt / 少量 output；不要一上線就打 32k 輸出或平行 10 個 session。
 - **Proxy 去重**：用 `verify-proxies` 確認 `egressKey` 不重複；同一個 `/64` 的多個 address 共用 quota。
 - **不要公開 gateway**：沒有 API key 的公開端點會被人打到爆，你的 IP 會先被 flag。
@@ -103,7 +103,7 @@ opencode --version
 ### 3.2 不要做
 
 - 不要用公開 proxy 清單、免費 proxy、已被大量掃描的 datacenter IP。
-- 不要在 429 時立刻換一個新 IP 重試同一個 session；這是最像濫用的模式之一。
+- 不要在每次 429（尤其是 RPM/併發）時立刻換一個新 IP 重試同一個 session；那是最像濫用的模式之一。只有 pinned IP 的每日 quota 確定耗尽時，才允許移動一次並重放完整 context。
 - 不要在同一個 IP 上開幾十個 session 平行跑。
 - 不要每次 request 都換 `x-opencode-session`；session ID 應該跟著對話。
 - 不要用 Node/curl 直接打上游來「測試」；用 gateway 的 `scripts/probe-upstream.ts`，它會帶完整 fingerprint。
@@ -177,8 +177,8 @@ DAILY_REQUEST_CAP=500
 ### 429 `FreeUsageLimitError`
 
 1. 看 `Retry-After`；通常到 00:00 UTC。
-2. 不要把同一個 session 換 IP 重試。
-3. 若有其他乾淨 route，讓 **新 session** 走其他 route；已綁定的 session 等重置。
+2. 不要在原 IP 上重試同一個請求。
+3. 這個 IP 的每日額度已耗尽。Gateway 會把該 session 移到還有額度的乾淨 route 一次（同國優先），並用本地 context 重放對話；若沒有替代 route 才回 429 `egress_quota_exhausted`。
 4. 如果所有 route 都 429，停止發送，等 UTC 重置或改用 Console key。
 
 ### 429 但沒有 quota 字樣
@@ -202,4 +202,4 @@ DAILY_REQUEST_CAP=500
 - 模型、版本、請求形狀都會變；今天的 fingerprint 不代表下個月有效。
 - 真正穩定的是 **Console key / OpenCode Go**；免費層適合研究、輕量使用與可接受的偶發 429。
 
-Gateway 的目標是把可控因素做到最好：fingerprint 一致、session 黏 IP、quota 隔離、429 不重試、RPM/併發有上限、proxy 可驗證。這樣能把「被 flag」的機率降到低，但不能承諾為零。
+Gateway 的目標是把可控因素做到最好：fingerprint 一致、session 預設黏 IP、quota 隔離、429 不原 IP 重試、pinned IP 耗尽時只移動一次並重放 context、RPM/併發有上限、proxy 可驗證。這樣能把「被 flag」的機率降到低，但不能承諾為零。

@@ -58,12 +58,16 @@ export function notFound(message: string): GatewayError {
   return new GatewayError({ status: 404, type: "not_found_error", message, code: "not_found" });
 }
 
-export function rateLimited(message: string, retryAfterMs?: number): GatewayError {
+export function rateLimited(
+  message: string,
+  retryAfterMs?: number,
+  code = "rate_limit_exceeded",
+): GatewayError {
   return new GatewayError({
     status: 429,
     type: "rate_limit_error",
     message,
-    code: "rate_limit_exceeded",
+    code,
     retryAfterMs,
   });
 }
