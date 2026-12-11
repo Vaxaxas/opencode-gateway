@@ -318,7 +318,9 @@ Gateway 已內建：
 | `GET` | `/v1/models/:id` | 單一模型。 |
 | `GET` | `/health` / `/ready` | 存活/就緒。 |
 | `GET` | `/metrics` | 簡單 Prometheus 文字。 |
+| `GET` | `/admin` / `/console` | 網頁管理台（在頁面輸入 `ADMIN_TOKEN` 登入）。 |
 | `GET` | `/admin/state` | 需要 `ADMIN_TOKEN`；池、quota、usage、模型。 |
+| `GET` | `/admin/logs` | 需要 `ADMIN_TOKEN`；最近請求紀錄。 |
 | `POST` | `/admin/reload` | 重新讀取 proxy 檔並刷新模型。 |
 | `POST` | `/admin/probe` | 立即檢查所有出口。 |
 

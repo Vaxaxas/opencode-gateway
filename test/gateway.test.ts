@@ -344,4 +344,30 @@ describe("strict isolation", () => {
   });
 });
 
+describe("admin console", () => {
+  test("serves the HTML console at /admin and /console and protects /admin/logs", async () => {
+    for (const p of ["/admin", "/admin/", "/console"]) {
+      const res = await app.fetch(new Request(`http://local${p}`));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      const html = await res.text();
+      expect(html).toContain("opencode-gateway Console");
+      expect(html).not.toContain("test-admin");
+      const script = html.match(/<script>([\s\S]*)<\/script>/)?.[1] ?? "";
+      expect(() => new Function(script)).not.toThrow();
+    }
+
+    const unauth = await app.fetch(new Request("http://local/admin/logs"));
+    expect(unauth.status).toBe(401);
+
+    const auth = await app.fetch(
+      new Request("http://local/admin/logs", { headers: { "x-admin-token": "test-admin" } }),
+    );
+    expect(auth.status).toBe(200);
+    const body = (await auth.json()) as { logs: unknown[] };
+    expect(Array.isArray(body.logs)).toBe(true);
+  });
+});
+
+
 

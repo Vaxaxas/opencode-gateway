@@ -617,6 +617,16 @@ export class Store {
     };
   }
 
+  recentRequests(limit = 40): Array<Record<string, unknown>> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.db
+      .query(
+        `SELECT id, at, endpoint, model, route_id, status, latency_ms, tokens_in, tokens_out, error
+         FROM request_log ORDER BY id DESC LIMIT ?`,
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+  }
+
   close(): void {
     this.db.close();
   }

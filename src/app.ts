@@ -11,6 +11,7 @@ import { requestId } from "./context.ts";
 import { GatewayError, errorResponse, toGatewayError, unauthorized } from "./util/errors.ts";
 import { handleResponses, handleGetResponse, handleDeleteResponse, handleCancelResponse, handleInputItems, handleInputTokens } from "./routes/responses.ts";
 import { handleMessages, handleCountTokens } from "./routes/messages.ts";
+import { renderAdminConsoleHtml } from "./admin-ui.ts";
 
 function timingSafeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a);
@@ -192,9 +193,18 @@ export class App {
           Response.json({
             name: "opencode-gateway",
             version: "0.1.0",
-            endpoints: ["/v1/responses", "/v1/messages", "/v1/models", "/health", "/ready"],
+            endpoints: ["/v1/responses", "/v1/messages", "/v1/models", "/health", "/ready", "/admin", "/console"],
           }),
         );
+      }
+
+      if ((path === "/admin" || path === "/admin/" || path === "/console" || path === "/console/") && req.method === "GET") {
+        return new Response(renderAdminConsoleHtml(), {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
       }
 
       if (path === "/health" && req.method === "GET") {
@@ -285,6 +295,10 @@ export class App {
         }
         if (path === "/admin/quotas" && req.method === "GET") {
           return this.withCors(req, Response.json({ pool: this.ctx.pool.stats(), usage: this.ctx.store.stats() }));
+        }
+        if (path === "/admin/logs" && req.method === "GET") {
+          const limit = Number(url.searchParams.get("limit") ?? 40);
+          return this.withCors(req, Response.json({ logs: this.ctx.store.recentRequests(Number.isFinite(limit) ? limit : 40) }));
         }
         throw new GatewayError({ status: 404, message: "Admin endpoint not found", code: "not_found" });
       }

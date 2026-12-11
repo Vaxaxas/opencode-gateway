@@ -31,7 +31,7 @@ app.ctx.log.info("listening", {
   responses: `http://${cfg.host}:${cfg.port}/v1/responses`,
   messages: `http://${cfg.host}:${cfg.port}/v1/messages`,
   models: `http://${cfg.host}:${cfg.port}/v1/models`,
-  admin: cfg.adminToken ? `http://${cfg.host}:${cfg.port}/admin/state` : null,
+  admin: cfg.adminToken ? `http://${cfg.host}:${cfg.port}/admin` : null,
 });
 
 let closing = false;
