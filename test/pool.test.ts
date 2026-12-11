@@ -70,4 +70,49 @@ describe("egress pool", () => {
     expect(store.getQuota("route:direct", day)).toBeNull();
     store.close();
   });
+
+  test("reload updates label and country on reused routes", () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19999", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    pool.reload(
+      [{ id: "renamed", label: "renamed", url: "http://127.0.0.1:19999", country: "DE" }],
+      "proxy_only",
+      false,
+    );
+    const route = pool.list()[0]!;
+    expect(route.id).toBe("renamed");
+    expect(route.label).toBe("renamed");
+    expect(route.country).toBe("DE");
+    store.close();
+  });
+
+  test("unhealthy pool returns 503 instead of 429 and ignores stale unhealthy when probing is disabled", async () => {
+    const store = new Store(":memory:");
+    store.saveRouteState({
+      routeId: "direct",
+      egressIp: "203.0.113.10",
+      egressKey: "v4:203.0.113.10",
+      country: "US",
+      latencyMs: 50,
+      healthy: 0,
+      checkedAt: Date.now() - 10_000,
+      lastError: "old error",
+    });
+    const recovered = new EgressPool(testConfig() as any, store, new Logger("none"));
+    expect(recovered.isReady).toBe(true);
+    const lease = await recovered.acquire({ sessionKey: "s1" });
+    lease.release({ ok: false, status: 502, error: "bad gateway" });
+    lease.release({ ok: false, status: 502, error: "bad gateway" }); // failures === 2 -> unhealthy
+    await expect(recovered.acquire({ sessionKey: "s2" })).rejects.toMatchObject({ status: 503 });
+    store.close();
+  });
 });

@@ -39,7 +39,8 @@ traceparent: 00-<trace>-<span>-01
 重點：
 
 - `x-opencode-project` 是 40 個 lowercase hex；gateway 用穩定的 project hash。
-- session ID 必須符合 `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`。Gateway 用 OpenCode 的 descending identifier 演算法，從 session key 決定性生成；同一個對話重試時 ID 不變。
+- session ID 必須符合 `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`，且前 12 hex 編碼的 descending counter 必須維持低值（`<= 63`，gateway 限制在 `1..16`）；過大的 counter 會被上游識別為合成請求。Gateway 用決定性演算法從 session key 生成，同一個對話重試時 ID 不變。
+- `<env>` 的 `Platform` 必須與注入的 `shell` 工具描述一致（不可宣稱 Linux 卻帶 Windows PowerShell 工具說明）。
 - 不要加瀏覽器標頭（`sec-ch-ua`、`origin`、`referer` 等）；那只會更像第三方 client。
 - `b3` / `traceparent` 是 OpenCode 的 telemetry 形狀；不是必要，但一起帶更一致。
 

@@ -86,24 +86,37 @@ export class ModelRegistry {
         throw new Error("proxy_only mode has no proxies for model refresh");
       }
       // Do not leak the host IP to the model catalog endpoint when the
-      // operator has configured proxies. The first proxy is enough for this
-      // low-volume metadata call; a failed refresh keeps the fallback catalog
-      // and is retried later. `direct` mode deliberately stays direct.
-      const proxy =
+      // operator has configured proxies. Try configured proxies in order until
+      // one succeeds; `direct` mode deliberately stays direct.
+      const proxyUrls =
         this.cfg.egressMode !== "direct" && this.cfg.proxies.length > 0
-          ? { url: this.cfg.proxies[0]!.url, respectNoProxy: false }
-          : undefined;
-      const res = await fetch(this.cfg.upstreamModelsUrl, {
-        headers: {
-          accept: "application/json",
-          authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
-          "user-agent": this.cfg.userAgent,
-          "x-opencode-client": "cli",
-        },
-        ...(proxy ? { proxy } : {}),
-        signal: AbortSignal.timeout(10_000),
-      } as any);
-      if (!res.ok) throw new Error(`models endpoint returned ${res.status}`);
+          ? this.cfg.proxies.map((p) => p.url)
+          : [null];
+      let res: Response | null = null;
+      let lastErr: unknown = null;
+      for (const proxyUrl of proxyUrls) {
+        try {
+          const attempt = await fetch(this.cfg.upstreamModelsUrl, {
+            headers: {
+              accept: "application/json",
+              authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
+              "user-agent": this.cfg.userAgent,
+              "x-opencode-client": "cli",
+            },
+            ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
+            signal: AbortSignal.timeout(10_000),
+          } as any);
+          if (!attempt.ok) {
+            lastErr = new Error(`models endpoint returned ${attempt.status}`);
+            continue;
+          }
+          res = attempt;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!res) throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? "models refresh failed"));
       const body = (await res.json()) as { data?: Array<Record<string, any>> };
       const data = Array.isArray(body.data) ? body.data : [];
       if (data.length === 0) throw new Error("empty model catalog");

@@ -126,13 +126,21 @@ tw-01|http://user:pass@203.0.113.10:8080|TW
 jp-01|http://user:pass@198.51.100.20:8080|JP
 ```
 
-若 provider 只提供 SOCKS5（例如 IPVanish），Bun 不支援 `socks5://`，可用內建 bridge 為每個上游開一個 loopback HTTP CONNECT port：
+若 provider 只提供 SOCKS5，Bun 不支援 `socks5://`，可用內建 bridge 為每個上游開一個 loopback HTTP CONNECT port：
 
 ```bash
 bun run socks-bridge --file proxies-socks5.txt --base-port 19001
 ```
 
 第一行對應 `http://127.0.0.1:19001`，第二行對應 `19002`，依此類推。把這些 localhost URL 填進 `proxies.txt` 即可。
+
+若有 IPVanish 帳號，也可用內建 WireGuard + userspace `wireproxy` 自動佈建多國低負載節點（無需 `/dev/net/tun`）：
+
+```bash
+IPVANISH_USER=you@example.com IPVANISH_PASS=secret \
+  bun run ipvanish-wg provision --count 6 --out-dir wg-nodes --proxies proxies.txt
+bun run ipvanish-wg serve --dir wg-nodes --bin bin/wireproxy
+```
 
 驗證出口：
 

@@ -14,6 +14,7 @@
     "probe": "bun scripts/probe-upstream.ts",
     "verify-proxies": "bun scripts/verify-proxies.ts",
     "socks-bridge": "bun scripts/socks5-bridge.ts",
+    "ipvanish-wg": "bun scripts/ipvanish-wg.ts",
     "smoke": "bun scripts/sdk-smoke.ts",
     "sdk-smoke": "bun scripts/sdk-smoke.ts"
   },

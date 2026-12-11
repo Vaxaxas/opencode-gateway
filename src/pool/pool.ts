@@ -99,7 +99,12 @@ export class EgressPool {
         egressKey: state?.egressKey ?? null,
         country: state?.country?.toUpperCase() ?? country,
         latencyMs: state?.latencyMs ?? null,
-        health: state?.healthy === 1 ? "healthy" : state?.healthy === 0 && state?.checkedAt ? "unhealthy" : "unknown",
+        health:
+          state?.healthy === 1
+            ? "healthy"
+            : state?.healthy === 0 && state?.checkedAt && this.cfg.probeIntervalMs > 0
+              ? "unhealthy"
+              : "unknown",
         failures: 0,
         cooldownUntil: 0,
         quotaUntil: 0,
@@ -149,27 +154,35 @@ export class EgressPool {
     const push = (id: string, url: string | null, label: string, country: string | null) => {
       const old = previous.get(url ?? "direct");
       const state = saved.get(id);
-      next.push(
-        old ?? {
-          id,
-          url,
-          label,
-          configuredCountry: country,
-          egressIp: state?.egressIp ?? null,
-          egressKey: state?.egressKey ?? null,
-          country: state?.country?.toUpperCase() ?? country,
-          latencyMs: state?.latencyMs ?? null,
-          health: "unknown",
-          failures: 0,
-          cooldownUntil: 0,
-          quotaUntil: 0,
-          active: 0,
-          lastRequestAt: 0,
-          lastProbeAt: 0,
-          lastError: null,
-          rpm: [],
-        },
-      );
+      if (old) {
+        old.id = id;
+        old.label = label;
+        if (old.configuredCountry !== country) {
+          if (!old.egressIp) old.country = country?.toUpperCase() ?? null;
+          old.configuredCountry = country;
+        }
+        next.push(old);
+        return;
+      }
+      next.push({
+        id,
+        url,
+        label,
+        configuredCountry: country,
+        egressIp: state?.egressIp ?? null,
+        egressKey: state?.egressKey ?? null,
+        country: state?.country?.toUpperCase() ?? country,
+        latencyMs: state?.latencyMs ?? null,
+        health: "unknown",
+        failures: 0,
+        cooldownUntil: 0,
+        quotaUntil: 0,
+        active: 0,
+        lastRequestAt: 0,
+        lastProbeAt: 0,
+        lastError: null,
+        rpm: [],
+      });
     };
     if (mode !== "proxy_only") push(DIRECT_ROUTE_ID, null, "direct", null);
     for (const p of proxies) push(p.id, p.url, p.label, p.country ?? null);
@@ -202,8 +215,18 @@ export class EgressPool {
   }
 
   get isReady(): boolean {
-    if (this.cfg.probeIntervalMs <= 0) return this.routes.length > 0;
-    return this.lastProbePass > 0 || this.routes.some((r) => r.health === "healthy");
+    const activePool = this.routes.filter((r) => {
+      if (this.cfg.egressMode === "direct") return !r.url;
+      if (this.cfg.egressMode === "proxy_only") return !!r.url;
+      if (!this.cfg.allowDirect) return !!r.url;
+      return true;
+    });
+    if (activePool.length === 0) return false;
+    if (this.cfg.probeIntervalMs <= 0) return activePool.some((r) => r.health !== "unhealthy");
+    return (
+      (this.lastProbePass > 0 || activePool.some((r) => r.health === "healthy")) &&
+      activePool.some((r) => r.health !== "unhealthy")
+    );
   }
 
   get routeCount(): number {
@@ -533,7 +556,7 @@ export class EgressPool {
     }
     const waits = candidates
       .map((r) => this.isUsable(r, opts))
-      .filter((u) => !u.ok && u.waitMs)
+      .filter((u) => !u.ok && u.waitMs && ["concurrency", "sessions", "ip-sessions", "rpm"].includes(u.reason ?? ""))
       .map((u) => u.waitMs!);
     if (waits.length > 0) {
       throw rateLimited(

@@ -35,7 +35,9 @@ function timePart(ts: number, counter: number): string {
  */
 export function mintSessionId(seed: string, createdAt = Date.now()): string {
   const digest = createHmac("sha256", "opencode-session").update(seed).digest();
-  const counter = digest.readUInt16BE(0);
+  // OpenCode's descending ID encodes ~counter in the low 12 bits; the free-tier
+  // gate rejects counters >= 64 as synthetic. Keep it in 1..16 like a real CLI.
+  const counter = (digest.readUInt16BE(0) & 0x0f) + 1;
   const rand = digitsFromBytes(digest.subarray(2, 18), BASE62, 14);
   return `ses_${timePart(createdAt, counter)}${rand}`;
 }
@@ -46,7 +48,8 @@ export function isSessionId(value: string): boolean {
 
 export function mintMessageId(seed: string, ts = Date.now()): string {
   const digest = createHmac("sha256", "opencode-message").update(seed + ts).digest();
-  return `msg_${timePart(ts, digest.readUInt16BE(0))}${digitsFromBytes(digest.subarray(2, 18), BASE62, 14)}`;
+  const counter = (digest.readUInt16BE(0) & 0x0f) + 1;
+  return `msg_${timePart(ts, counter)}${digitsFromBytes(digest.subarray(2, 18), BASE62, 14)}`;
 }
 
 export function mintProjectId(seed = "opencode-gateway"): string {

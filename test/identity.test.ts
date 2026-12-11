@@ -5,13 +5,20 @@ import { loadConfig } from "../src/config.ts";
 import { buildEnvBlock } from "../src/identity.ts";
 
 describe("identity", () => {
-  test("session id matches the CLI shape and is stable", () => {
+  test("session id matches the CLI shape, is stable, and keeps counter <= 63", () => {
     const a = mintSessionId("same-seed", 1_700_000_000_000);
     const b = mintSessionId("same-seed", 1_700_000_000_000);
     const c = mintSessionId("other-seed", 1_700_000_000_000);
     expect(a).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     expect(a).toBe(b);
     expect(a).not.toBe(c);
+    for (let i = 0; i < 30; i++) {
+      const id = mintSessionId(`seed-${i}`, 1_700_000_000_000 + i);
+      const raw = BigInt("0x" + id.slice(4, 16));
+      const counter = (~raw) & 0xfffn;
+      expect(counter).toBeGreaterThanOrEqual(1n);
+      expect(counter).toBeLessThanOrEqual(63n);
+    }
   });
 
   test("project id is 40 lowercase hex", () => {

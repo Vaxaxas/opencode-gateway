@@ -156,15 +156,34 @@ export interface MergedTools {
   defaultNothing: boolean;
 }
 
+function coreToolsFor(cfg: Config): ChatTool[] {
+  if (cfg.opencodePlatform === "win32") return CORE_TOOLS;
+  return CORE_TOOLS.map((t) =>
+    t.function.name === "shell"
+      ? {
+          ...t,
+          function: {
+            ...t.function,
+            description: (t.function.description ?? "").replace(
+              "Commands run on Windows using powershell.",
+              "Commands run using bash.",
+            ),
+          },
+        }
+      : t,
+  );
+}
+
 export function mergeCoreTools(clientTools: ChatTool[], cfg: Config): MergedTools {
   if (!cfg.injectCoreTools) return { tools: clientTools, injected: new Set(), defaultNothing: false };
+  const coreList = coreToolsFor(cfg);
   if (clientTools.length === 0) {
-    return { tools: CORE_TOOLS, injected: new Set(CORE_TOOL_NAMES), defaultNothing: true };
+    return { tools: coreList, injected: new Set(CORE_TOOL_NAMES), defaultNothing: true };
   }
   const names = new Set(clientTools.map((t) => t.function.name));
   const merged = [...clientTools];
   const injected = new Set<string>();
-  for (const core of CORE_TOOLS) {
+  for (const core of coreList) {
     if (!names.has(core.function.name)) {
       merged.push(core);
       injected.add(core.function.name);

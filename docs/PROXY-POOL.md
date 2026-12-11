@@ -128,6 +128,7 @@ ISOLATION_MODE=strict
   bun run socks-bridge --file proxies-socks5.txt --base-port 19001
   ```
   假設第一行是 `socks5://user:pass@mel.socks.example.com:1080`，就在 `proxies.txt` 加 `ipvanish-mel|http://127.0.0.1:19001|AU`。
+- 若要在無 TUN 裝置的容器使用 WireGuard 多節點，可搭配 userspace `wireproxy`（每個節點一個 `[http]` listener），或使用內建 `scripts/ipvanish-wg.ts` 自動向 IPVanish v3 API 註冊多組獨立節點並產生 `proxies.txt`。
 
 ### 3.2 品質
 
