@@ -20,10 +20,14 @@ describe("routing strategy", () => {
   };
   const cfg = { routeRpm: 10, dailyRequestCap: 150 };
 
-  test("prefers tier 1 over tier 2 when otherwise equal", () => {
+  test("prioritizes lowest latency first and prefers tier 1 on equal latency", () => {
     const t1 = scoreRoute({ ...baseMetrics, tier: 1 }, cfg);
     const t2 = scoreRoute({ ...baseMetrics, tier: 2 }, cfg);
-    expect(t2 - t1).toBe(20);
+    expect(t2 - t1).toBe(250);
+
+    const fastT2 = scoreRoute({ ...baseMetrics, tier: 2, ewmaLatencyMs: 300 }, cfg);
+    const slowT1 = scoreRoute({ ...baseMetrics, tier: 1, ewmaLatencyMs: 2500 }, cfg);
+    expect(fastT2).toBeLessThan(slowT1);
   });
 
   test("applies quota drain pressure and near-exhaustion cliff", () => {
@@ -31,7 +35,7 @@ describe("routing strategy", () => {
     const half = scoreRoute({ ...baseMetrics, requestsToday: 75, remainingToday: 75 }, cfg);
     const cliff = scoreRoute({ ...baseMetrics, requestsToday: 145, remainingToday: 5 }, cfg);
     expect(half).toBeGreaterThan(fresh);
-    expect(cliff).toBeGreaterThan(half + 25);
+    expect(cliff).toBeGreaterThan(half + 600);
   });
 
   test("penalizes active concurrency, sessions, RPM, and failures", () => {
@@ -49,15 +53,15 @@ describe("routing strategy", () => {
     expect(updateEwmaLatency(null, 0)).toBe(1);
   });
 
-  test("pickCandidate stays within score band around best route", () => {
+  test("pickCandidate stays within narrow latency band around best route", () => {
     const picked = pickCandidate(
       [
-        { id: "fast", score: 10 },
-        { id: "close", score: 14 },
-        { id: "degraded", score: 45 },
+        { id: "fast", score: 300 },
+        { id: "close", score: 380 },
+        { id: "degraded", score: 1500 },
       ],
-      6,
-      3,
+      100,
+      2,
       () => 0.99,
     );
     expect(picked.id).toBe("close");

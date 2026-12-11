@@ -629,4 +629,159 @@ describe("egress pool", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  test("failover selects next lowest-latency route until all routes are cooled/blocked", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "slow", label: "slow", url: "http://127.0.0.1:19951", country: "US", tier: 1 },
+          { id: "fast", label: "fast", url: "http://127.0.0.1:19952", country: "DE", tier: 1 },
+          { id: "mid", label: "mid", url: "http://127.0.0.1:19953", country: "RO", tier: 1 },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    const routes = pool.list();
+    for (const r of routes) r.health = "healthy";
+    routes.find((r) => r.id === "slow")!.ewmaLatencyMs = 2500;
+    routes.find((r) => r.id === "fast")!.ewmaLatencyMs = 400;
+    routes.find((r) => r.id === "mid")!.ewmaLatencyMs = 1200;
+
+    const l1 = await pool.acquire({ sessionKey: "s-lat" });
+    expect(l1.route.id).toBe("fast");
+    l1.release({ ok: false, status: 429, quotaExhausted: false }); // 15s rate_limit cooldown
+
+    const l2 = await pool.acquire({ sessionKey: "s-lat", country: "DE" });
+    expect(l2.route.id).toBe("mid");
+    l2.release({ ok: false, status: 429, quotaExhausted: true, retryAfterMs: 60_000 });
+
+    const l3 = await pool.acquire({ sessionKey: "s-lat", country: "RO" });
+    expect(l3.route.id).toBe("slow");
+    l3.release({ ok: false, status: 429, quotaExhausted: false });
+
+    await expect(pool.acquire({ sessionKey: "s-lat", country: "US" })).rejects.toMatchObject({
+      status: 429,
+    });
+    store.close();
+  });
+
+  test("pinned session hitting RPM moves to next lowest-latency route across countries", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        routeRpm: 1,
+        acquireWaitMs: 500,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "us-1", label: "us-1", url: "http://127.0.0.1:19954", country: "US", tier: 1 },
+          { id: "de-fast", label: "de-fast", url: "http://127.0.0.1:19955", country: "DE", tier: 1 },
+          { id: "jp-slow", label: "jp-slow", url: "http://127.0.0.1:19956", country: "JP", tier: 1 },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    for (const r of pool.list()) r.health = "healthy";
+    pool.list().find((r) => r.id === "us-1")!.ewmaLatencyMs = 300;
+    pool.list().find((r) => r.id === "de-fast")!.ewmaLatencyMs = 500;
+    pool.list().find((r) => r.id === "jp-slow")!.ewmaLatencyMs = 2000;
+
+    const first = await pool.acquire({ sessionKey: "s-rpm" });
+    expect(first.route.id).toBe("us-1");
+    first.release({ ok: true, status: 200, latencyMs: 300 });
+
+    // Second request immediately hits routeRpm=1 on us-1 -> fails over to de-fast (lowest latency)
+    const second = await pool.acquire({ sessionKey: "s-rpm", country: "US" });
+    expect(second.route.id).toBe("de-fast");
+    second.release({ ok: true, status: 200, latencyMs: 500 });
+
+    // Third request hits routeRpm=1 on de-fast -> fails over to jp-slow
+    const third = await pool.acquire({ sessionKey: "s-rpm", country: "DE" });
+    expect(third.route.id).toBe("jp-slow");
+    third.release({ ok: true, status: 200, latencyMs: 2000 });
+
+    // Now all 3 routes are at RPM=1 -> only now return 429
+    await expect(pool.acquire({ sessionKey: "s-rpm", country: "JP" })).rejects.toMatchObject({
+      status: 429,
+    });
+    store.close();
+  });
+
+  test("429 failover walks past maxAttempts until an uncooled route succeeds or all cool down", async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as any).fetch = async () => {
+      calls++;
+      if (calls <= 4) {
+        return new Response(
+          JSON.stringify({ error: { type: "rate_limit", message: "slow down" } }),
+          { status: 429 },
+        );
+      }
+      return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const store = new Store(":memory:");
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        maxAttempts: 2,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "r1", label: "r1", url: "http://127.0.0.1:19941", country: "US", tier: 1 },
+          { id: "r2", label: "r2", url: "http://127.0.0.1:19942", country: "DE", tier: 1 },
+          { id: "r3", label: "r3", url: "http://127.0.0.1:19943", country: "RO", tier: 1 },
+          { id: "r4", label: "r4", url: "http://127.0.0.1:19944", country: "PL", tier: 1 },
+          { id: "r5", label: "r5", url: "http://127.0.0.1:19945", country: "CA", tier: 2 },
+        ],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const latencies = [100, 200, 300, 400, 1200];
+      pool.list().forEach((r, idx) => {
+        r.health = "healthy";
+        r.ewmaLatencyMs = latencies[idx]!;
+      });
+
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      const events: any[] = [];
+      for await (const ev of runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-walk", model: "m", allowQuotaFailover: true },
+      )) {
+        events.push(ev);
+      }
+
+      expect(calls).toBe(5);
+      expect(events.some((e) => e.type === "text" && e.text === "ok")).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
 });

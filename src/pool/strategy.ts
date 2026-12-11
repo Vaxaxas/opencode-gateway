@@ -33,43 +33,43 @@ export function updateEwmaLatency(prev: number | null, sampleMs: number, alpha =
   return Math.round(prev * (1 - alpha) + clamped * alpha);
 }
 
-/** Compute route desirability score (lower is better). */
+/** Compute latency-first route desirability score (lower is better). */
 export function scoreRoute(m: RouteMetrics, cfg: ScoringConfig): number {
-  const tierPenalty = Math.max(0, m.tier - 1) * 20;
-  const activePenalty = m.active * 30;
-  const sessionPenalty = m.sessions * 14 + m.sameIpSessions * 10;
-  const rpmPenalty = (m.rpm / Math.max(1, cfg.routeRpm)) * 20;
+  const latencyMs = Math.min(m.ewmaLatencyMs ?? 1500, 15_000);
+  const activePenalty = m.active * 400;
+  const rpmPenalty = (m.rpm / Math.max(1, cfg.routeRpm)) * 300;
+  const sessionPenalty = m.sessions * 40 + m.sameIpSessions * 20;
   const cap = Math.max(1, cfg.dailyRequestCap);
   const quotaRatio = Math.min(1, m.requestsToday / cap);
   const nearExhaustionThreshold = Math.max(5, Math.floor(cap * 0.1));
-  const quotaPenalty = quotaRatio * 35 + (m.remainingToday <= nearExhaustionThreshold ? 25 : 0);
-  const latencyPenalty = Math.min(m.ewmaLatencyMs ?? 800, 5000) / 250;
+  const quotaPenalty = quotaRatio * 250 + (m.remainingToday <= nearExhaustionThreshold ? 600 : 0);
+  const tierPenalty = Math.max(0, m.tier - 1) * 250;
   const reliabilityPenalty =
-    m.failures * 15 +
-    m.probeFailures * 12 +
-    (m.health === "unknown" ? 6 : 0) +
-    (m.isHalfOpen ? 18 : 0);
+    m.failures * 1000 +
+    m.probeFailures * 800 +
+    (m.health === "unknown" ? 500 : 0) +
+    (m.isHalfOpen ? 1500 : 0);
   const evictionPenalty = m.needsEviction
-    ? 40 - Math.min(10, (m.oldestIdleMs ?? 0) / 300_000)
+    ? 1200 - Math.min(300, (m.oldestIdleMs ?? 0) / 300_000)
     : 0;
 
   return (
-    tierPenalty +
+    latencyMs +
     activePenalty +
-    sessionPenalty +
     rpmPenalty +
+    sessionPenalty +
     quotaPenalty +
-    latencyPenalty +
+    tierPenalty +
     reliabilityPenalty +
     evictionPenalty
   );
 }
 
-/** Pick randomly within a narrow score band around the best route. */
+/** Pick randomly within a narrow 100ms band around the lowest-latency route. */
 export function pickCandidate<T extends { score: number }>(
   scored: T[],
-  band = 6,
-  maxBandSize = 3,
+  band = 100,
+  maxBandSize = 2,
   rng = Math.random,
 ): T {
   const sorted = scored.slice().sort((a, b) => a.score - b.score);

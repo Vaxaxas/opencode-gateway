@@ -56,13 +56,15 @@ export class UpstreamRunner {
     const meta: UpstreamMeta =
       opts.meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
     const maxAttempts = Math.max(1, opts.attempts ?? this.cfg.maxAttempts);
+    const maxTotalAttempts = Math.max(maxAttempts, this.pool.routeCount);
     const exclude = new Set<string>();
     const activeQuotaHits: Array<{ route: Route; egressId: string }> = [];
     let country = opts.country;
+    let errorFailures = 0;
     let lastError: GatewayError | null = null;
     let emittedAny = false;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let attempt = 0; attempt < maxTotalAttempts; attempt++) {
       meta.attempts = attempt + 1;
       let lease: RouteLease;
       try {
@@ -80,7 +82,7 @@ export class UpstreamRunner {
 
       const route = lease.route;
       country = route.country ?? country;
-      const hadTraffic = this.pool.hadTrafficToday(route);
+      const lowUsageActive = this.pool.isLowUsageActive(route);
       meta.routeId = route.id;
       exclude.add(route.id);
 
@@ -133,15 +135,15 @@ export class UpstreamRunner {
           });
           lastError = rateLimited(parsed.message, retryAfterMs);
           if (parsed.quota) {
-            if (hadTraffic) {
+            if (lowUsageActive) {
               const egressId = route.egressKey ?? route.id;
               if (!activeQuotaHits.some((h) => h.egressId === egressId)) {
                 activeQuotaHits.push({ route, egressId });
               }
             }
-            // If two proven-active IPs both return FreeUsageLimitError for the
-            // same request, the upstream is almost certainly rejecting the
-            // request fingerprint/session rather than actual per-IP quotas.
+            // If two proven low-usage active IPs both return FreeUsageLimitError
+            // for the same request, the upstream is almost certainly rejecting
+            // the request fingerprint/session rather than actual per-IP quotas.
             // Revert both midnight blocks to short cooldowns and stop failing
             // over so one bad request cannot poison the entire pool.
             if (activeQuotaHits.length >= 2) {
@@ -154,27 +156,29 @@ export class UpstreamRunner {
               });
               throw lastError;
             }
-            if (
-              this.cfg.quotaFailover &&
-              attempt < maxAttempts - 1 &&
-              this.pool.hasAlternative(opts.sessionKey, exclude)
-            ) {
-              // The IP bucket is exhausted. Even an established conversation
-              // must move: staying pinned guarantees a 429 for the rest of the
-              // UTC day. The local response store rehydrates previous turns, so
-              // the next egress sees the full context.
-              this.pool.clearSessionAffinity(opts.sessionKey);
-              if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
-                country = null;
-              }
-              this.log.warn("quota 429; failing over to another egress", {
+          }
+          if (
+            this.cfg.quotaFailover &&
+            attempt < maxTotalAttempts - 1 &&
+            this.pool.hasAlternative(opts.sessionKey, exclude)
+          ) {
+            // Either this IP hit its daily cap or returned a rate-limit 429
+            // (15s cooldown). Fail over to the next lowest-latency available
+            // egress instead of returning 429 while other routes remain usable.
+            this.pool.clearSessionAffinity(opts.sessionKey);
+            if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+              country = null;
+            }
+            this.log.warn(
+              parsed.quota ? "quota 429; failing over to another egress" : "rate-limit 429; failing over to another egress",
+              {
                 route: route.id,
                 attempt: attempt + 1,
                 session: opts.sessionKey,
                 retryAfterMs,
-              });
-              continue;
-            }
+              },
+            );
+            continue;
           }
           throw lastError;
         }
@@ -183,13 +187,17 @@ export class UpstreamRunner {
           const text = await res.text().catch(() => "");
           const parsed = parseErrorBody(text);
           release({ ok: false, status: res.status, error: parsed.message });
-          if (res.status >= 500 && attempt < maxAttempts - 1) {
+          if (res.status >= 500) {
+            errorFailures++;
             lastError = upstreamError(parsed.message, 502);
-            this.pool.clearSessionAffinity(opts.sessionKey);
-            if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
-              country = null;
+            if (errorFailures < maxAttempts && this.pool.hasAlternative(opts.sessionKey, exclude)) {
+              this.pool.clearSessionAffinity(opts.sessionKey);
+              if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+                country = null;
+              }
+              continue;
             }
-            continue;
+            throw lastError;
           }
           if (res.status === 403 && /FreeTierError|only be used from within OpenCode/i.test(text)) {
             throw new GatewayError({
@@ -267,11 +275,12 @@ export class UpstreamRunner {
         if (aborted && opts.signal?.aborted) {
           throw new GatewayError({ status: 499, type: "api_error", message: "Request cancelled", code: "cancelled" });
         }
+        errorFailures++;
         lastError = upstreamError(
           headersReceived ? `upstream stream failed: ${message}` : `upstream connection failed: ${message}`,
           502,
         );
-        if (!emittedAny && attempt < maxAttempts - 1) {
+        if (!emittedAny && errorFailures < maxAttempts && this.pool.hasAlternative(opts.sessionKey, exclude)) {
           this.pool.clearSessionAffinity(opts.sessionKey);
           if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
             country = null;

@@ -36,6 +36,7 @@ export interface Route {
   halfOpenInFlight: boolean;
   lastSuccessAt: number;
   cooldownUntil: number;
+  cooldownReason: "rate_limit" | "error" | null;
   quotaUntil: number;
   active: number;
   lastRequestAt: number;
@@ -149,6 +150,7 @@ export class EgressPool {
         halfOpenInFlight: false,
         lastSuccessAt: 0,
         cooldownUntil: 0,
+        cooldownReason: null,
         quotaUntil: 0,
         active: 0,
         lastRequestAt: 0,
@@ -166,12 +168,12 @@ export class EgressPool {
     }
 
     this.routes = next;
-    const ids = new Set(next.map((r) => r.id));
+    const byId = new Map(next.map((r) => [r.id, r]));
     for (const a of this.store.listAffinities()) {
-      if (!ids.has(a.routeId)) {
-        // The proxy was removed from the config while sessions were pinned to
-        // it. Drop the stale affinity instead of failing those sessions with a
-        // 503 until its TTL expires.
+      const target = byId.get(a.routeId);
+      if (!target || this.quotaRemaining(target) <= 0) {
+        // Drop affinities pointing to removed or already-exhausted routes so
+        // restart state starts clean and routes are not artificially pinned.
         this.store.clearAffinity(a.sessionKey);
         continue;
       }
@@ -235,6 +237,7 @@ export class EgressPool {
         halfOpenInFlight: false,
         lastSuccessAt: 0,
         cooldownUntil: 0,
+        cooldownReason: null,
         quotaUntil: 0,
         active: 0,
         lastRequestAt: 0,
@@ -366,6 +369,7 @@ export class EgressPool {
       route.probeFailures = 0;
       route.halfOpenInFlight = false;
       route.cooldownUntil = 0;
+      route.cooldownReason = null;
       route.ewmaLatencyMs = updateEwmaLatency(route.ewmaLatencyMs, result.latencyMs);
       if (result.ip) {
         route.egressIp = result.ip;
@@ -404,6 +408,7 @@ export class EgressPool {
         const wasHealthy = route.health === "healthy";
         route.health = "unhealthy";
         route.cooldownUntil = Math.max(route.cooldownUntil, Date.now() + this.cfg.quarantineMs);
+        route.cooldownReason = "error";
         if (wasHealthy) {
           this.log.warn("egress marked unhealthy after repeated probe failures", {
             route: route.id,
@@ -705,14 +710,11 @@ export class EgressPool {
     try {
       return await this.acquireFrom(opts);
     } catch (err) {
-      // This pool may have one route per country. If the country pinned to
-      // a session has no usable egress, refusing every request is worse than
-      // moving that session to another healthy egress. Health failures and an
-      // exhausted daily IP bucket are recoverable by moving; RPM/concurrency
-      // stay deliberate backpressure and never cross the country boundary.
+      // Never return 429 or 503 for a pinned country while another healthy,
+      // uncooled route exists in another country.
       if (
         err instanceof GatewayError &&
-        (err.status === 503 || err.code === QUOTA_EXHAUSTED_CODE) &&
+        (err.status === 503 || err.status === 429) &&
         this.cfg.lockCountry &&
         opts.country &&
         !opts.ignoreCountry
@@ -746,11 +748,15 @@ export class EgressPool {
     const storedAffinity = this.assignments.get(opts.sessionKey) ?? this.store.getAffinity(opts.sessionKey);
     let candidates = this.candidatePool(opts);
     let quotaPinned = false;
+    let pinnedDropReason: string | null = null;
+    let pinnedDropWaitMs = 1000;
 
     if (storedAffinity) {
       const route = candidates.find((r) => r.id === storedAffinity.routeId);
       if (route) {
         const pinnedDeadline = Date.now() + this.cfg.acquireWaitMs;
+        let concurrencyWaited = 0;
+        const maxStickWait = Math.min(300, this.cfg.acquireWaitMs);
         while (true) {
           const usable = this.isUsable(route, opts, true);
           if (usable.ok) {
@@ -758,6 +764,7 @@ export class EgressPool {
             if (reservation.waitMs > 0) await sleep(reservation.waitMs);
             return reservation.lease;
           }
+          const altExclude = new Set([...(opts.exclude ?? []), route.id]);
           if (usable.reason === "quota") {
             if (!this.cfg.quotaFailover) {
               throw rateLimited(
@@ -766,11 +773,6 @@ export class EgressPool {
                 QUOTA_EXHAUSTED_CODE,
               );
             }
-            // An IP that reached its free-tier daily cap cannot serve this
-            // conversation again before the UTC reset. Keeping the affinity
-            // turns every later turn into a 429 and kills a long agent session;
-            // move it now. The response context lives in the local store, so
-            // previous_response_id still resolves after the egress IP changes.
             this.log.warn("pinned egress hit its daily quota; moving this session", {
               session: opts.sessionKey,
               route: route.id,
@@ -779,13 +781,13 @@ export class EgressPool {
             });
             this.clearSessionAffinity(opts.sessionKey);
             quotaPinned = true;
-            opts = { ...opts, exclude: new Set([...(opts.exclude ?? []), route.id]) };
+            pinnedDropReason = "quota";
+            pinnedDropWaitMs = usable.waitMs ?? Math.max(1000, nextUtcMidnight() - Date.now());
+            opts = { ...opts, exclude: altExclude };
             candidates = this.candidatePool(opts);
             break;
           }
           if (usable.reason === "unhealthy" || usable.reason === "cooldown") {
-            // A dead or quarantined tunnel should not pin a conversation to errors.
-            // Drop the affinity and let normal selection pick a healthy route.
             this.log.warn("pinned egress is unhealthy; moving this session", {
               session: opts.sessionKey,
               route: route.id,
@@ -793,12 +795,43 @@ export class EgressPool {
               error: route.lastError,
             });
             this.clearSessionAffinity(opts.sessionKey);
-            opts = { ...opts, exclude: new Set([...(opts.exclude ?? []), route.id]) };
+            pinnedDropReason =
+              usable.reason === "cooldown" && route.cooldownReason === "rate_limit"
+                ? "rate_limit"
+                : usable.reason;
+            pinnedDropWaitMs = usable.waitMs ?? this.cfg.quarantineMs;
+            opts = { ...opts, exclude: altExclude };
             candidates = this.candidatePool(opts);
             break;
           }
-          // Transient concurrency or RPM pressure: wait briefly on the SAME
-          // route instead of bouncing the conversation to a different exit IP.
+          if (usable.reason === "rpm" && this.hasAlternative(opts.sessionKey, altExclude)) {
+            this.log.info("pinned egress hit RPM limit; moving session to another egress", {
+              session: opts.sessionKey,
+              route: route.id,
+            });
+            this.clearSessionAffinity(opts.sessionKey);
+            pinnedDropReason = "rpm";
+            pinnedDropWaitMs = usable.waitMs ?? 1000;
+            opts = { ...opts, exclude: altExclude };
+            candidates = this.candidatePool(opts);
+            break;
+          }
+          if (
+            usable.reason === "concurrency" &&
+            concurrencyWaited >= maxStickWait &&
+            this.hasAlternative(opts.sessionKey, altExclude)
+          ) {
+            this.log.info("pinned egress is busy; moving session to another egress", {
+              session: opts.sessionKey,
+              route: route.id,
+            });
+            this.clearSessionAffinity(opts.sessionKey);
+            pinnedDropReason = "concurrency";
+            pinnedDropWaitMs = usable.waitMs ?? 250;
+            opts = { ...opts, exclude: altExclude };
+            candidates = this.candidatePool(opts);
+            break;
+          }
           const sleepMs = classifyWait(
             [{ reason: usable.reason ?? "concurrency", waitMs: usable.waitMs }],
             pinnedDeadline - Date.now(),
@@ -810,6 +843,7 @@ export class EgressPool {
             );
           }
           await sleep(sleepMs);
+          if (usable.reason === "concurrency") concurrencyWaited += sleepMs;
         }
       } else {
         const configured = this.routes.find((r) => r.id === storedAffinity.routeId);
@@ -825,8 +859,8 @@ export class EgressPool {
       }
     }
 
-    // Fail fast when every candidate is unhealthy or in a cooldown longer than
-    // our acquire wait window: only a probe or cooldown expiry changes that.
+    // Fail fast to 503 only when every candidate is genuinely broken
+    // (unhealthy or error-quarantined, not rate-limit cooldown).
     if (
       candidates.length > 0 &&
       candidates.every((route) => {
@@ -834,7 +868,9 @@ export class EgressPool {
         return (
           !usable.ok &&
           (usable.reason === "unhealthy" ||
-            (usable.reason === "cooldown" && (usable.waitMs ?? Infinity) > this.cfg.acquireWaitMs))
+            (usable.reason === "cooldown" &&
+              route.cooldownReason !== "rate_limit" &&
+              (usable.waitMs ?? Infinity) > this.cfg.acquireWaitMs))
         );
       })
     ) {
@@ -969,14 +1005,25 @@ export class EgressPool {
         QUOTA_EXHAUSTED_CODE,
       );
     }
-    const waits = candidates
-      .map((r) => this.isUsable(r, opts, false))
-      .filter((u) => !u.ok && u.waitMs && ["concurrency", "sessions", "ip-sessions", "rpm"].includes(u.reason ?? ""))
-      .map((u) => u.waitMs!);
-    if (waits.length > 0) {
+    const rateLimitWaits: number[] = [];
+    for (const r of candidates) {
+      const u = this.isUsable(r, opts, false);
+      if (u.ok || !u.waitMs) continue;
+      if (
+        ["concurrency", "sessions", "ip-sessions", "rpm", "quota"].includes(u.reason ?? "") ||
+        (u.reason === "cooldown" && r.cooldownReason === "rate_limit")
+      ) {
+        rateLimitWaits.push(u.waitMs);
+      }
+    }
+    if (
+      rateLimitWaits.length > 0 ||
+      (candidates.length === 0 && (pinnedDropReason === "rpm" || pinnedDropReason === "concurrency" || pinnedDropReason === "rate_limit"))
+    ) {
+      const wait = rateLimitWaits.length > 0 ? Math.min(...rateLimitWaits) : pinnedDropWaitMs;
       throw rateLimited(
-        "All egress routes are at their concurrency, RPM or session isolation limit",
-        Math.max(250, Math.min(...waits)),
+        "All egress routes are in cooldown, rate-limited, or out of quota",
+        Math.max(250, wait),
       );
     }
     throw new GatewayError({
@@ -1042,6 +1089,7 @@ export class EgressPool {
       route.health = "healthy";
       route.lastError = null;
       route.cooldownUntil = 0;
+      route.cooldownReason = null;
       if (result.latencyMs != null && result.latencyMs > 0) {
         route.ewmaLatencyMs = updateEwmaLatency(route.ewmaLatencyMs, result.latencyMs);
       }
@@ -1076,6 +1124,7 @@ export class EgressPool {
         });
       } else {
         route.cooldownUntil = Math.max(route.cooldownUntil, now + 15_000);
+        route.cooldownReason = "rate_limit";
       }
       return;
     }
@@ -1084,6 +1133,7 @@ export class EgressPool {
       route.failures++;
       route.lastError = result.error ?? `upstream status ${status}`;
       route.cooldownUntil = Math.max(route.cooldownUntil, now + this.cfg.quarantineMs);
+      route.cooldownReason = "error";
       if (route.failures >= 2) route.health = "unhealthy";
       this.log.warn("egress failure", {
         route: route.id,
@@ -1101,6 +1151,11 @@ export class EgressPool {
     return (row?.requests ?? 0) > 0 || route.lastSuccessAt > 0;
   }
 
+  isLowUsageActive(route: Route): boolean {
+    const reqs = this.store.getQuota(this.quotaKey(route), utcDay())?.requests ?? 0;
+    return (reqs > 0 || route.lastSuccessAt > 0) && reqs < Math.floor(this.cfg.dailyRequestCap * 0.6);
+  }
+
   revertQuotaBlockToCooldown(route: Route, cooldownMs = this.cfg.quarantineMs): void {
     const key = this.quotaKey(route);
     const day = utcDay();
@@ -1109,6 +1164,7 @@ export class EgressPool {
     route.quotaUntil = 0;
     this.store.unblockQuota(key, day);
     route.cooldownUntil = Math.max(route.cooldownUntil, Date.now() + cooldownMs);
+    route.cooldownReason = "rate_limit";
   }
 
   async waitForReady(maxMs = 20_000): Promise<boolean> {
