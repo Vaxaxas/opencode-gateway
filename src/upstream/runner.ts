@@ -1,5 +1,5 @@
 import type { Config } from "../config.ts";
-import type { EgressPool, RouteLease } from "../pool/pool.ts";
+import type { EgressPool, Route, RouteLease } from "../pool/pool.ts";
 import { retryAfterFromHeader } from "../pool/pool.ts";
 import type { Logger } from "../util/log.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
@@ -57,6 +57,8 @@ export class UpstreamRunner {
       opts.meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
     const maxAttempts = Math.max(1, opts.attempts ?? this.cfg.maxAttempts);
     const exclude = new Set<string>();
+    const activeQuotaHits: Array<{ route: Route; egressId: string }> = [];
+    let country = opts.country;
     let lastError: GatewayError | null = null;
     let emittedAny = false;
 
@@ -67,8 +69,8 @@ export class UpstreamRunner {
         lease = await this.pool.acquire({
           sessionKey: opts.sessionKey,
           requestedModel: opts.model,
-          country: opts.country,
-          allowQuotaFailover: !!opts.allowQuotaFailover && attempt === 0,
+          country,
+          allowQuotaFailover: this.cfg.quotaFailover,
           exclude,
         });
       } catch (err) {
@@ -77,6 +79,8 @@ export class UpstreamRunner {
       }
 
       const route = lease.route;
+      country = route.country ?? country;
+      const hadTraffic = this.pool.hadTrafficToday(route);
       meta.routeId = route.id;
       exclude.add(route.id);
 
@@ -98,6 +102,7 @@ export class UpstreamRunner {
       const totalTimer = setTimeout(() => ctrl.abort(new Error("upstream total timeout")), req.totalTimeoutMs);
 
       try {
+        const fetchStart = Date.now();
         const res = await fetch(`${req.baseUrl}/chat/completions`, {
           method: "POST",
           headers: {
@@ -110,6 +115,7 @@ export class UpstreamRunner {
           signal: ctrl.signal,
         } as any);
         headersReceived = true;
+        const headerLatencyMs = Math.max(1, Date.now() - fetchStart);
         clearTimeout(headerTimer);
         meta.status = res.status;
 
@@ -126,19 +132,49 @@ export class UpstreamRunner {
             error: parsed.message,
           });
           lastError = rateLimited(parsed.message, retryAfterMs);
-          if (parsed.quota && attempt < maxAttempts - 1 && this.pool.hasAlternative(opts.sessionKey, exclude)) {
-            // The IP bucket is exhausted. Even an established conversation
-            // must move: staying pinned guarantees a 429 for the rest of the
-            // UTC day. The local response store rehydrates previous turns, so
-            // the next egress sees the full context.
-            this.pool.clearSessionAffinity(opts.sessionKey);
-            this.log.warn("quota 429; failing over to another egress", {
-              route: route.id,
-              attempt: attempt + 1,
-              session: opts.sessionKey,
-              retryAfterMs,
-            });
-            continue;
+          if (parsed.quota) {
+            if (hadTraffic) {
+              const egressId = route.egressKey ?? route.id;
+              if (!activeQuotaHits.some((h) => h.egressId === egressId)) {
+                activeQuotaHits.push({ route, egressId });
+              }
+            }
+            // If two proven-active IPs both return FreeUsageLimitError for the
+            // same request, the upstream is almost certainly rejecting the
+            // request fingerprint/session rather than actual per-IP quotas.
+            // Revert both midnight blocks to short cooldowns and stop failing
+            // over so one bad request cannot poison the entire pool.
+            if (activeQuotaHits.length >= 2) {
+              for (const hit of activeQuotaHits) {
+                this.pool.revertQuotaBlockToCooldown(hit.route);
+              }
+              this.log.warn("consecutive quota 429s across active egress IPs; reverting midnight blocks to cooldown", {
+                routes: activeQuotaHits.map((h) => h.route.id),
+                session: opts.sessionKey,
+              });
+              throw lastError;
+            }
+            if (
+              this.cfg.quotaFailover &&
+              attempt < maxAttempts - 1 &&
+              this.pool.hasAlternative(opts.sessionKey, exclude)
+            ) {
+              // The IP bucket is exhausted. Even an established conversation
+              // must move: staying pinned guarantees a 429 for the rest of the
+              // UTC day. The local response store rehydrates previous turns, so
+              // the next egress sees the full context.
+              this.pool.clearSessionAffinity(opts.sessionKey);
+              if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+                country = null;
+              }
+              this.log.warn("quota 429; failing over to another egress", {
+                route: route.id,
+                attempt: attempt + 1,
+                session: opts.sessionKey,
+                retryAfterMs,
+              });
+              continue;
+            }
           }
           throw lastError;
         }
@@ -150,6 +186,9 @@ export class UpstreamRunner {
           if (res.status >= 500 && attempt < maxAttempts - 1) {
             lastError = upstreamError(parsed.message, 502);
             this.pool.clearSessionAffinity(opts.sessionKey);
+            if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+              country = null;
+            }
             continue;
           }
           if (res.status === 403 && /FreeTierError|only be used from within OpenCode/i.test(text)) {
@@ -206,7 +245,13 @@ export class UpstreamRunner {
           } else {
             // The upstream counts a 200 as soon as headers arrive, even if the
             // client disconnects or the stream is truncated.
-            release({ ok: true, status: 200, usage, error: streamError ?? undefined });
+            release({
+              ok: true,
+              status: 200,
+              usage,
+              latencyMs: headerLatencyMs,
+              error: streamError ?? undefined,
+            });
           }
         }
         return;
@@ -228,6 +273,9 @@ export class UpstreamRunner {
         );
         if (!emittedAny && attempt < maxAttempts - 1) {
           this.pool.clearSessionAffinity(opts.sessionKey);
+          if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+            country = null;
+          }
           this.log.warn("upstream attempt failed; trying another egress", {
             route: route.id,
             attempt: attempt + 1,

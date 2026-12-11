@@ -8,6 +8,7 @@ export interface ProxyConfig {
   url: string;
   label: string;
   country?: string;
+  tier?: number;
 }
 
 export interface Config {
@@ -56,6 +57,8 @@ export interface Config {
   dailyRequestCap: number;
   quotaFailover: boolean;
   lockCountry: boolean;
+  acquireWaitMs: number;
+  sessionIdleEvictMs: number;
 
   headerTimeoutMs: number;
   chunkTimeoutMs: number;
@@ -96,6 +99,7 @@ function parseProxyLine(line: string, index: number): ProxyConfig | null {
   let label = `proxy-${index}`;
   let url = "";
   let country: string | undefined;
+  let tier: number | undefined;
 
   if (parts.length === 1) {
     url = parts[0]!;
@@ -112,10 +116,16 @@ function parseProxyLine(line: string, index: number): ProxyConfig | null {
     label = parts[0]!;
     url = parts[1]!;
     country = parts[2]?.toUpperCase() || undefined;
+    if (parts.length >= 4 && parts[3]) {
+      const parsedTier = Number(parts[3]);
+      if (Number.isFinite(parsedTier) && parsedTier >= 1) {
+        tier = Math.floor(parsedTier);
+      }
+    }
   }
 
   if (!/^https?:\/\//i.test(url)) return null;
-  return { id: label, label, url, country };
+  return { id: label, label, url, country, ...(tier !== undefined ? { tier } : {}) };
 }
 
 function loadProxyFile(path: string | undefined, warnOnError = false): ProxyConfig[] {
@@ -142,12 +152,13 @@ export function loadConfig(): Config {
   const inline = list("PROXIES");
   const proxyFile = str("PROXY_FILE", "./proxies.txt");
   const file = loadProxyFile(proxyFile, !!process.env.PROXY_FILE);
+  const inlineParsed = inline
+    .map((line, i) => parseProxyLine(line, i))
+    .filter((p): p is ProxyConfig => p !== null);
   const seen = new Set<string>();
   const ids = new Set<string>();
   const proxies: ProxyConfig[] = [];
-  for (const [i, line] of [...inline, ...file.map((p) => `${p.label}|${p.url}|${p.country ?? ""}`)].entries()) {
-    const p = parseProxyLine(line, i);
-    if (!p) continue;
+  for (const p of [...inlineParsed, ...file]) {
     const key = p.url;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -223,6 +234,8 @@ export function loadConfig(): Config {
     dailyRequestCap: num("DAILY_REQUEST_CAP", 150),
     quotaFailover: bool("QUOTA_FAILOVER", true),
     lockCountry: bool("LOCK_COUNTRY", true),
+    acquireWaitMs: Math.max(0, num("ACQUIRE_WAIT_MS", 2500)),
+    sessionIdleEvictMs: num("SESSION_IDLE_EVICT_MS", 120_000),
 
     headerTimeoutMs: num("HEADER_TIMEOUT_MS", 120_000),
     chunkTimeoutMs: num("CHUNK_TIMEOUT_MS", 120_000),

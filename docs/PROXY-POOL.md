@@ -27,15 +27,16 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 
 ```ts
 {
-  id, url, label,
+  id, url, label, tier,
   egressIp, egressKey, country,
-  health, latencyMs, cooldownUntil, quotaUntil,
+  health, latencyMs, ewmaLatencyMs, cooldownUntil, quotaUntil,
   active, sessions, rpm[]
 }
 ```
 
 - `direct` 是 host 自己的 IP，永遠存在（除非 `EGRESS_MODE=proxy_only`）。
 - 每個 proxy 一個 route；URL 支援 `http://user:pass@host:port` 與 `https://...`。
+- `tier` 可於設定檔第 4 欄指定（`1` = 主力專用節點如 WireGuard、`2+` = 備援節點如共享 SOCKS5），每上升 1 級加 20 分懲罰。
 - `egressKey` 由 probe 得到的真實 IP 正規化：IPv4 直接、IPv6 `/64`。
 - 兩個 route 若 `egressKey` 相同，視為同一個 quota 桶；`verify-proxies` 會警告。
 
@@ -54,16 +55,18 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 
 ### 2.3 選擇
 
-`EgressPool.acquire()`：
+`EgressPool.acquire()` 與 `src/pool/strategy.ts`：
 
-1. **Affinity 優先**：從 SQLite 讀 `session_key → route_id`。若 route 仍可用、quota 未耗尽、國家相符，直接使用。
-2. **評分**：對其他 route 算
-   `sessions×20 + sameIpSessions×12 + active×25 + requestsToday×0.25 + latency/100 + unknownPenalty + jitter`。
-   取前 3 名隨機，避免所有 session 擠在同一台。
-3. **硬性條件**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`、同 IP session 上限、RPM。
-4. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown，或 pinned IP 的每日 quota 已耗尽，會清除 affinity、同國優先找替代，沒有才跨國；RPM/併發滿載仍回 429，不會為了繞過瞬時限流而跨國。
-5. **最小間隔**：同 route 的請求至少間隔 `MIN_REQUEST_GAP_MS`，避免瞬間 burst。
-6. **Direct fallback**：`auto` + `ALLOW_DIRECT=1` 時，只有在 proxy 全部因 quota／健康問題不可用時才用 host IP；單純 concurrency／RPM 滿載會回 429，避免用 host IP 吃流量。
+1. **Affinity 黏著優先（零跨 IP 跳動）**：從記憶體與 SQLite 讀 `session_key → route_id`。若 route 可用、quota 未耗盡且健康，直接使用；若遇瞬時 `concurrency` 或 `RPM` 上限，會在 `ACQUIRE_WAIT_MS`（預設 `2500ms`）視窗內短等該 route 釋放，**絕不把已綁定對話甩到另一個 IP**。只有 pinned IP 達每日配額或進入 `unhealthy` / `cooldown` 時才清除 affinity 並轉移。
+2. **多維評分 + 窄頻帶選路**：對候選 route 以 `scoreRoute()` 計算：
+   `tier×20 + active×30 + sessions×14 + sameIpSessions×10 + (rpm/routeRpm)×20 + (requests/cap)×35 + (remaining<=10% ? 25 : 0) + min(ewmaLatencyMs,5000)/250 + reliability`。
+   延遲採用 EWMA（`alpha=0.3`，含 probe 與上游 TTFB）平滑抖動；只從最佳分數 `+6` 分內的窄頻帶（最多前 3 名）隨機挑一，避免誤選高延遲或快耗盡的節點。
+3. **硬性條件與快速失敗**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`（僅檢查新 session）、同 IP session 上限、RPM。若只剩 `quota`、`unhealthy`、`sessions` 或長 RPM 等終端阻擋，立即失敗回報，不再空轉等待 2.5 秒。
+4. **Balanced 模式閒置 LRU 回收**：當 `ISOLATION_MODE=balanced` 且候選都滿 `MAX_SESSIONS_PER_ROUTE` 但仍有配額時，自動淘汰閒置超過 `SESSION_IDLE_EVICT_MS`（預設 120 秒、且無進行中請求）的最久未用 session affinity（`strict` 模式永遠不淘汰），避免舊 session 佔滿名額導致新對話鎖死；配額歸零或被 429 封鎖時也會主動清光該出口上的舊 affinity。
+5. **半開恢復（Half-open recovery）**：因連線／5xx 被執行期隔離（非連續 probe 失敗）的 route，在 `QUARANTINE_MS` 期滿後允許 1 筆 canary 請求試探，成功即恢復 `healthy`，不需苦等下一次 5 分鐘巡檢。
+6. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown，或 pinned IP 的每日 quota 已耗盡，會清除 affinity、同國優先找替代，沒有才跨國；RPM/併發滿載仍回 429，不會為了繞過瞬時限流而跨國。
+7. **最小間隔**：同 route 的請求至少間隔 `MIN_REQUEST_GAP_MS`，避免瞬間 burst。
+8. **Direct fallback**：`auto` + `ALLOW_DIRECT=1` 時，只有在 proxy 全部因 quota／健康問題不可用時才用 host IP；單純 concurrency／RPM 滿載會回 429，避免用 host IP 吃流量。
 
 ### 2.4 Quota ledger
 
@@ -87,7 +90,7 @@ requests, tokens_in, tokens_out, blocked_until
 |---|---|
 | 連線錯誤 / 5xx（尚未送 header） | 標記 route failure、短冷卻、換下一個 route，最多 `MAX_ATTEMPTS`。 |
 | Route 被 probe 判 unhealthy | 清除該 session 的 affinity，先找同國其他節點，沒有就跨國 failover；不再因單一 pinned route 直接回 503。 |
-| 429（新 session） | 停用該 IP 到重置；若有其他可用 route，換一次；沒有就回 429。 |
+| 429（新 session） | 停用該 IP 到重置；若有其他可用 route，換一次；沒有就回 429。若同一個請求連續打到 2 個「當日已有成功流量」的出口都回 `FreeUsageLimitError`，啟動防毒化斷路器：判定為請求指紋／gate 問題而非真正 IP 耗盡，將兩者退回短冷卻 `QUARANTINE_MS` 並立刻中止 failover，避免整池被誤鎖到 UTC 午夜。 |
 | 429（已綁定 session，IP 當日 quota 耗尽） | 清除 affinity，保留本地對話 context，換到還有額度的 route（同國優先，沒有才跨國）；回傳 `egress_quota_exhausted` 只會在全部 route 都沒額度時發生。 |
 | 429（已綁定 session，RPM/併發背壓） | **不換 IP**；回 429 並帶 `Retry-After`，避免把正常限流變成跨國輪換。 |
 | 403 `FreeTierError` | 不是 route 問題，是 fingerprint/gate；不隔離 route，回 403 並提示更新版本。 |
@@ -153,12 +156,12 @@ ISOLATION_MODE=strict
 PROXIES=tw-01|http://user:pass@203.0.113.10:8080|TW,jp-01|http://user:pass@198.51.100.20:8080|JP
 ```
 
-`proxies.txt`：
+`proxies.txt`（第 3 欄 `country` 與第 4 欄 `tier` 皆為選填）：
 
 ```text
-# label|url|country
-tw-01|http://user:pass@203.0.113.10:8080|TW
-jp-01|http://user:pass@198.51.100.20:8080|JP
+# label|url|country|tier
+tw-01|http://user:pass@203.0.113.10:8080|TW|1
+jp-01|http://user:pass@198.51.100.20:8080|JP|2
 ```
 
 - `country` 是 ISO-3166 alpha-2；probe 會用 Cloudflare `loc` 覆蓋。

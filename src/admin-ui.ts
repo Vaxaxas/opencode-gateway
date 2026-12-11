@@ -126,11 +126,13 @@ export function renderAdminConsoleHtml(): string {
             <thead>
               <tr>
                 <th>Route ID</th>
+                <th>Tier</th>
                 <th>國家</th>
                 <th>真實出口 IP</th>
                 <th>狀態</th>
                 <th>延遲</th>
                 <th>併發 / Session</th>
+                <th>RPM</th>
                 <th>今日已用 / 剩餘</th>
                 <th>冷卻 / 封鎖至</th>
                 <th>錯誤</th>
@@ -299,17 +301,21 @@ export function renderAdminConsoleHtml(): string {
       ].map(([k, v]) => '<div class="stat"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + "</div></div>").join("");
 
       $("routesBody").innerHTML = routes.map((r) => {
-        const cls = r.healthy === "healthy" && !r.blockedUntil && r.remainingToday > 0 ? "ok" : r.healthy === "unhealthy" ? "err" : "warn";
-        const statusText = r.blockedUntil ? "quota blocked" : (r.healthy || "unknown");
+        const cls = r.healthy === "healthy" && !r.blockedUntil && !r.cooldownUntil && r.remainingToday > 0 ? "ok" : r.healthy === "unhealthy" ? "err" : "warn";
+        const statusText = r.blockedUntil ? "quota blocked" : r.cooldownUntil ? "cooldown" : (r.healthy || "unknown");
+        const lat = r.ewmaLatencyMs ?? r.latencyMs;
+        const limitAt = r.blockedUntil || r.cooldownUntil;
         return "<tr>"
           + '<td class="mono">' + esc(r.id) + "</td>"
+          + '<td class="mono">T' + esc(r.tier ?? 1) + "</td>"
           + "<td>" + esc(r.country || "-") + "</td>"
           + '<td class="mono">' + esc(r.egressIp || "-") + "</td>"
           + '<td><span class="badge ' + cls + '">' + esc(statusText) + "</span></td>"
-          + '<td class="mono">' + (r.latencyMs != null ? esc(r.latencyMs + " ms") : "-") + "</td>"
+          + '<td class="mono">' + (lat != null ? esc(lat + " ms") : "-") + "</td>"
           + '<td class="mono">' + esc((r.active ?? 0) + " / " + (r.sessions ?? 0)) + "</td>"
+          + '<td class="mono">' + esc((r.rpm ?? 0) + " / " + (cfg.routeRpm ?? "-")) + "</td>"
           + '<td class="mono">' + esc((r.requestsToday ?? 0) + " / " + (r.remainingToday ?? 0)) + "</td>"
-          + '<td class="mono">' + esc(fmtIso(r.blockedUntil)) + "</td>"
+          + '<td class="mono">' + esc(fmtIso(limitAt)) + "</td>"
           + '<td class="err-text">' + esc(r.lastError || "") + "</td>"
           + "</tr>";
       }).join("");

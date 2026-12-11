@@ -126,11 +126,7 @@ async function execute(
     chunkTimeoutMs: ctx.cfg.chunkTimeoutMs,
     totalTimeoutMs: ctx.cfg.totalTimeoutMs,
   };
-  const allowQuotaFailover =
-    fixed?.allowQuotaFailover ??
-    (ctx.cfg.quotaFailover &&
-      !plan.previousResponseId &&
-      ctx.store.countResponsesForSession(plan.sessionKey) === 0);
+  const allowQuotaFailover = fixed?.allowQuotaFailover ?? ctx.cfg.quotaFailover;
   const events: UpstreamEvent[] = [];
   for await (const ev of ctx.runner.stream(req, {
     sessionKey: plan.sessionKey,
@@ -289,10 +285,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       chunkTimeoutMs: ctx.cfg.chunkTimeoutMs,
       totalTimeoutMs: ctx.cfg.totalTimeoutMs,
     };
-    const allowQuotaFailover =
-      ctx.cfg.quotaFailover &&
-      !plan.previousResponseId &&
-      ctx.store.countResponsesForSession(plan.sessionKey) === 0;
+    const allowQuotaFailover = ctx.cfg.quotaFailover;
     const gen = ctx.runner.stream(upstreamReq, {
       sessionKey: plan.sessionKey,
       model: plan.requestedModel,

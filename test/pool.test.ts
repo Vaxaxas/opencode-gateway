@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { loadConfig } from "../src/config.ts";
 import { EgressPool } from "../src/pool/pool.ts";
 import { Store } from "../src/store.ts";
+import { UpstreamRunner } from "../src/upstream/runner.ts";
 import { Logger } from "../src/util/log.ts";
 import { utcDay } from "../src/util/text.ts";
 
@@ -236,5 +240,325 @@ describe("egress pool", () => {
     expect(store.getAffinity("s1")?.routeId).toBe("p2");
     lease.release({ ok: false, status: 499 });
     store.close();
+  });
+
+  test("pinned session stays on its route and waits briefly on concurrency/RPM", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        maxConcurrentPerRoute: 1,
+        acquireWaitMs: 600,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19981", country: "US", tier: 1 },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19982", country: "US", tier: 1 },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    store.setAffinity("s1", "p1", 60_000);
+    const first = await pool.acquire({ sessionKey: "s1", country: "US", allowQuotaFailover: true });
+    expect(first.route.id).toBe("p1");
+
+    setTimeout(() => first.release({ ok: true, status: 200, latencyMs: 50 }), 80);
+    const second = await pool.acquire({ sessionKey: "s1", country: "US", allowQuotaFailover: true });
+    expect(second.route.id).toBe("p1");
+    second.release({ ok: false, status: 499 });
+    store.close();
+  });
+
+  test("fails fast on terminal quota exhaustion without spinning 2.5s", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        acquireWaitMs: 2500,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19983", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    store.blockQuota("route:p1", utcDay(), Date.now() + 3_600_000);
+
+    const started = Date.now();
+    await expect(pool.acquire({ sessionKey: "s1" })).rejects.toMatchObject({
+      status: 429,
+      code: "egress_quota_exhausted",
+    });
+    expect(Date.now() - started).toBeLessThan(300);
+    store.close();
+  });
+
+  test("evicts oldest idle session in balanced mode and never evicts active or strict sessions", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        isolationMode: "balanced",
+        maxSessionsPerRoute: 2,
+        maxConcurrentPerRoute: 2,
+        sessionIdleEvictMs: 100,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19984", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+
+    const a = await pool.acquire({ sessionKey: "s-active" });
+    const b = await pool.acquire({ sessionKey: "s-idle" });
+    b.release({ ok: true, status: 200 });
+    await Bun.sleep(130);
+
+    // s-active is still in-flight, s-idle is idle past threshold -> evicts s-idle
+    const c = await pool.acquire({ sessionKey: "s-new" });
+    expect(c.route.id).toBe("p1");
+    expect(store.getAffinity("s-idle")).toBeNull();
+    expect(store.getAffinity("s-active")).not.toBeNull();
+    a.release({ ok: false, status: 499 });
+    c.release({ ok: false, status: 499 });
+    store.close();
+
+    // strict mode never evicts
+    const strictStore = new Store(":memory:");
+    const strictPool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        isolationMode: "strict",
+        maxSessionsPerRoute: 1,
+        maxConcurrentPerRoute: 1,
+        sessionIdleEvictMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19985", country: "US" }],
+      } as any,
+      strictStore,
+      new Logger("none"),
+    );
+    const s1 = await strictPool.acquire({ sessionKey: "s1" });
+    s1.release({ ok: true, status: 200 });
+    await Bun.sleep(20);
+    await expect(strictPool.acquire({ sessionKey: "s2" })).rejects.toMatchObject({ status: 429 });
+    strictStore.close();
+  });
+
+  test("quota exhaustion clears affinities on the exhausted route", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        dailyRequestCap: 1,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19986", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    const lease = await pool.acquire({ sessionKey: "s1" });
+    expect(store.getAffinity("s1")?.routeId).toBe("p1");
+    lease.release({ ok: true, status: 200 });
+    expect(store.getAffinity("s1")).toBeNull();
+    store.close();
+  });
+
+  test("half-open recovery restores a runtime-quarantined route after cooldown", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        maxSessionsPerRoute: 10,
+        quarantineMs: 50,
+        probeFailureThreshold: 2,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19987", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    const l1 = await pool.acquire({ sessionKey: "s1" });
+    l1.release({ ok: false, status: 502, error: "bad gateway" });
+    const l2 = await pool.acquire({ sessionKey: "s2" });
+    l2.release({ ok: false, status: 502, error: "bad gateway" });
+    expect(pool.list()[0]!.health).toBe("unhealthy");
+
+    await Bun.sleep(70);
+    const canary = await pool.acquire({ sessionKey: "s3" });
+    expect(canary.route.id).toBe("p1");
+    // Concurrent second request cannot enter while half-open canary is in flight
+    await expect(pool.acquire({ sessionKey: "s4" })).rejects.toMatchObject({ status: 503 });
+    canary.release({ ok: true, status: 200, latencyMs: 120 });
+    expect(pool.list()[0]!.health).toBe("healthy");
+    store.close();
+  });
+
+  test("parses 4-field proxies with tier and updates tier on reload", () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-gw-pool-"));
+    const prevFile = process.env.PROXY_FILE;
+    try {
+      const filePath = join(dir, "proxies.txt");
+      writeFileSync(filePath, "wg-1|http://127.0.0.1:19988|RO|1\nsocks-1|http://127.0.0.1:19989|US|2\n");
+      process.env.PROXY_FILE = filePath;
+      const cfg = loadConfig();
+      expect(cfg.proxies.map((p) => [p.id, p.country, p.tier])).toEqual([
+        ["wg-1", "RO", 1],
+        ["socks-1", "US", 2],
+      ]);
+
+      const store = new Store(":memory:");
+      const pool = new EgressPool(
+        { ...cfg, egressMode: "proxy_only", allowDirect: false, probeIntervalMs: 0 },
+        store,
+        new Logger("none"),
+      );
+      expect(pool.list().map((r) => [r.id, r.tier])).toEqual([
+        ["wg-1", 1],
+        ["socks-1", 2],
+      ]);
+      pool.reload(
+        [{ id: "wg-1", label: "wg-1", url: "http://127.0.0.1:19988", country: "RO", tier: 3 }],
+        "proxy_only",
+        false,
+      );
+      expect(pool.list()[0]!.tier).toBe(3);
+      store.close();
+    } finally {
+      if (prevFile === undefined) delete process.env.PROXY_FILE;
+      else process.env.PROXY_FILE = prevFile;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("anti-poisoning circuit breaker reverts midnight blocks on consecutive active 429s", async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as any).fetch = async () => {
+      calls++;
+      return new Response(
+        JSON.stringify({
+          error: { type: "FreeUsageLimitError", message: "Free usage limit reached" },
+        }),
+        { status: 429, headers: { "retry-after": "36000" } },
+      );
+    };
+
+    const store = new Store(":memory:");
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        maxAttempts: 3,
+        quarantineMs: 30_000,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19971", country: "US", tier: 1 },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19972", country: "DE", tier: 1 },
+          { id: "p3", label: "p3", url: "http://127.0.0.1:19973", country: "RO", tier: 1 },
+        ],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const day = utcDay();
+      store.incrementQuota("route:p1", day);
+      store.incrementQuota("route:p2", day);
+      store.incrementQuota("route:p3", day);
+
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      const gen = runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-poison", model: "m", allowQuotaFailover: true },
+      );
+
+      await expect(gen.next()).rejects.toMatchObject({ status: 429 });
+      expect(calls).toBe(2);
+      const routes = (pool.stats() as any).routes as Array<any>;
+      expect(routes.filter((r) => r.blockedUntil === null).length).toBe(3);
+      expect(routes.filter((r) => r.cooldownUntil !== null).length).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
+
+  test("unproven routes hitting 429 remain blocked until UTC reset and fail over to 3rd route", async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as any).fetch = async () => {
+      calls++;
+      if (calls <= 2) {
+        return new Response(
+          JSON.stringify({
+            error: { type: "FreeUsageLimitError", message: "Free usage limit reached" },
+          }),
+          { status: 429, headers: { "retry-after": "36000" } },
+        );
+      }
+      return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const store = new Store(":memory:");
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        maxAttempts: 3,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19974", country: "US", tier: 1 },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19975", country: "DE", tier: 1 },
+          { id: "p3", label: "p3", url: "http://127.0.0.1:19976", country: "RO", tier: 1 },
+        ],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      const events: any[] = [];
+      for await (const ev of runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-unproven", model: "m", allowQuotaFailover: true },
+      )) {
+        events.push(ev);
+      }
+
+      expect(calls).toBe(3);
+      expect(events.some((e) => e.type === "text" && e.text === "ok")).toBe(true);
+      const routes = (pool.stats() as any).routes as Array<any>;
+      expect(routes.filter((r) => r.blockedUntil !== null).length).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
   });
 });

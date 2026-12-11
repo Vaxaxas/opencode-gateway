@@ -84,8 +84,7 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
 
   const session = sessionFor(ctx, plan);
   const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
-  const firstUse = session.lastUsedAt <= session.createdAt;
-  const allowQuotaFailover = ctx.cfg.quotaFailover && firstUse;
+  const allowQuotaFailover = ctx.cfg.quotaFailover;
 
   if (plan.stream) {
     const abort = new AbortController();

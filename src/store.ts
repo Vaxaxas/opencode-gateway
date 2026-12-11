@@ -410,6 +410,10 @@ export class Store {
     this.db.query("DELETE FROM affinity WHERE session_key = ?").run(sessionKey);
   }
 
+  clearAffinitiesForRoute(routeId: string): number {
+    return this.db.query("DELETE FROM affinity WHERE route_id = ?").run(routeId).changes;
+  }
+
   affinityCounts(): Record<string, number> {
     const rows = this.db
       .query("SELECT route_id, COUNT(*) AS n FROM affinity WHERE expires_at > ? GROUP BY route_id")
@@ -417,14 +421,15 @@ export class Store {
     return Object.fromEntries(rows.map((r) => [r.route_id, Number(r.n)]));
   }
 
-  listAffinities(): Array<{ sessionKey: string; routeId: string; expiresAt: number }> {
+  listAffinities(): Array<{ sessionKey: string; routeId: string; expiresAt: number; lastUsedAt: number }> {
     const rows = this.db
-      .query("SELECT session_key, route_id, expires_at FROM affinity WHERE expires_at > ?")
-      .all(Date.now()) as Array<{ session_key: string; route_id: string; expires_at: number }>;
+      .query("SELECT session_key, route_id, expires_at, created_at FROM affinity WHERE expires_at > ?")
+      .all(Date.now()) as Array<{ session_key: string; route_id: string; expires_at: number; created_at: number }>;
     return rows.map((r) => ({
       sessionKey: String(r.session_key),
       routeId: String(r.route_id),
       expiresAt: Number(r.expires_at),
+      lastUsedAt: Number(r.created_at),
     }));
   }
 
@@ -470,6 +475,12 @@ export class Store {
            updated_at = excluded.updated_at`,
       )
       .run(egressKey, day, until, Date.now());
+  }
+
+  unblockQuota(egressKey: string, day: string): void {
+    this.db
+      .query("UPDATE quotas SET blocked_until = 0, updated_at = ? WHERE egress_key = ? AND day = ?")
+      .run(Date.now(), egressKey, day);
   }
 
   /**
