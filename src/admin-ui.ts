@@ -133,7 +133,7 @@ export function renderAdminConsoleHtml(): string {
                 <th>延遲</th>
                 <th>併發 / Session</th>
                 <th>RPM</th>
-                <th>今日已用 / 剩餘</th>
+                <th>今日請求</th>
                 <th>冷卻 / 封鎖至</th>
                 <th>錯誤</th>
               </tr>
@@ -288,20 +288,21 @@ export function renderAdminConsoleHtml(): string {
       $("modeBadge").textContent = "mode=" + (pool.mode || "-") + " direct=" + (cfg.allowDirect ? "on" : "off");
       $("metaLine").textContent = "Upstream: " + (cfg.upstreamBaseUrl || "-") + " | Default model: " + (cfg.defaultModel || "-") + " | 更新於 " + new Date().toLocaleTimeString("zh-TW", { hour12: false });
 
-      const healthyCount = routes.filter((r) => r.healthy === "healthy" && r.remainingToday > 0 && !r.blockedUntil).length;
-      const totalRemaining = routes.reduce((acc, r) => acc + (r.remainingToday || 0), 0);
+      const healthyCount = routes.filter((r) => r.healthy === "healthy" && !r.blockedUntil && !r.cooldownUntil).length;
+      const totalRequestsToday = routes.reduce((acc, r) => acc + (r.requestsToday || 0), 0);
+      const blockedCount = routes.filter((r) => !!r.blockedUntil).length;
 
       $("summaryGrid").innerHTML = [
         ["可用出口 / 總出口", healthyCount + " / " + routes.length],
-        ["今日剩餘總配額", String(totalRemaining)],
+        ["今日請求 / 額度封鎖", totalRequestsToday + " / " + blockedCount],
         ["24h 總請求 / 錯誤", (usage.requests24h ?? 0) + " / " + (usage.errors24h ?? 0)],
         ["24h 平均延遲", usage.avgLatencyMs != null ? usage.avgLatencyMs + " ms" : "-"],
         ["單出口限速", (cfg.routeRpm ?? "-") + " RPM / " + (cfg.maxConcurrentPerRoute ?? "-") + " 併發"],
-        ["單出口上限", (cfg.dailyRequestCap ?? "-") + " / UTC 日"],
+        ["額度策略", "上游 429 動態切換（無本地上限）"],
       ].map(([k, v]) => '<div class="stat"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + "</div></div>").join("");
 
       $("routesBody").innerHTML = routes.map((r) => {
-        const cls = r.healthy === "healthy" && !r.blockedUntil && !r.cooldownUntil && r.remainingToday > 0 ? "ok" : r.healthy === "unhealthy" ? "err" : "warn";
+        const cls = r.healthy === "healthy" && !r.blockedUntil && !r.cooldownUntil ? "ok" : r.healthy === "unhealthy" ? "err" : "warn";
         const statusText = r.blockedUntil ? "quota blocked" : r.cooldownUntil ? "cooldown" : (r.healthy || "unknown");
         const lat = r.ewmaLatencyMs ?? r.latencyMs;
         const limitAt = r.blockedUntil || r.cooldownUntil;
@@ -314,7 +315,7 @@ export function renderAdminConsoleHtml(): string {
           + '<td class="mono">' + (lat != null ? esc(lat + " ms") : "-") + "</td>"
           + '<td class="mono">' + esc((r.active ?? 0) + " / " + (r.sessions ?? 0)) + "</td>"
           + '<td class="mono">' + esc((r.rpm ?? 0) + " / " + (cfg.routeRpm ?? "-")) + "</td>"
-          + '<td class="mono">' + esc((r.requestsToday ?? 0) + " / " + (r.remainingToday ?? 0)) + "</td>"
+          + '<td class="mono">' + esc(r.requestsToday ?? 0) + "</td>"
           + '<td class="mono">' + esc(fmtIso(limitAt)) + "</td>"
           + '<td class="err-text">' + esc(r.lastError || "") + "</td>"
           + "</tr>";

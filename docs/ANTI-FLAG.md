@@ -92,7 +92,7 @@ opencode --version
 
 - **一個 session 黏一個 IP**：gateway 的 affinity 已做；不要在 client 端每次 request 換 `x-gateway-session`。
 - **同一個 IP 不要同時跑太多 session**：`ISOLATION_MODE=strict`（1 session / 1 併發）最保守；`balanced` 最多 8 sessions / 2 併發。
-- **每日上限留餘裕**：`DAILY_REQUEST_CAP=150`，低於上游約 200 的動態值。撞線不代表被 flag，但會浪費一個 IP 到 UTC 重置。
+- **額度切換**：不設本地日上限；每個 IP 跑到上游實際回 `429 FreeUsageLimitError` 時才停用到 UTC 重置並自動切換下一個可用出口。
 - **RPM 與間隔**：`ROUTE_RPM=10`、`MIN_REQUEST_GAP_MS=150`。Coding agent 的 tool loop 可能短時間多發；如果經常撞 RPM，分散到更多 IP，而不是提高單 IP RPM。
 - **國家鎖**：`LOCK_COUNTRY=1`。同一個對話優先留在同一國；只有原本節點被判定 unhealthy、pinned IP 當日 quota 耗尽，且同國沒有替代時，才跨國 failover。不要在正常情況下為了繞 RPM 任意換國。
 - **429 不重試**：`Retry-After` 是給你的；重試只會增加失敗紀錄。Gateway 已把 IP 停到重置。唯一的例外是 pinned IP 的每日額度確定耗尽：Gateway 會把該對話移到還有額度的乾淨 IP 一次，並重放完整 context，而不是在原 IP 上重試。
@@ -135,7 +135,6 @@ MAX_CONCURRENT_PER_ROUTE=1
 MAX_SESSIONS_PER_ROUTE=1
 ROUTE_RPM=6
 MIN_REQUEST_GAP_MS=300
-DAILY_REQUEST_CAP=120
 QUOTA_FAILOVER=1
 LOCK_COUNTRY=1
 ```
@@ -148,7 +147,6 @@ MAX_CONCURRENT_PER_ROUTE=2
 MAX_SESSIONS_PER_ROUTE=4
 ROUTE_RPM=10
 MIN_REQUEST_GAP_MS=150
-DAILY_REQUEST_CAP=150
 ```
 
 ### 不建議
@@ -157,7 +155,6 @@ DAILY_REQUEST_CAP=150
 ROUTE_RPM=60
 MAX_CONCURRENT_PER_ROUTE=10
 MAX_SESSIONS_PER_ROUTE=100
-DAILY_REQUEST_CAP=500
 ```
 
 這組參數會讓單一 IP 看起來像共享代理/爬蟲，即使 protocol 完全正確，也容易被風控。

@@ -9,8 +9,6 @@ describe("routing strategy", () => {
     active: 0,
     rpm: 0,
     requestsToday: 0,
-    remainingToday: 150,
-    dailyRequestCap: 150,
     ewmaLatencyMs: 500,
     health: "healthy" as const,
     failures: 0,
@@ -18,7 +16,7 @@ describe("routing strategy", () => {
     isHalfOpen: false,
     needsEviction: false,
   };
-  const cfg = { routeRpm: 10, dailyRequestCap: 150 };
+  const cfg = { routeRpm: 10 };
 
   test("prioritizes lowest latency first and prefers tier 1 on equal latency", () => {
     const t1 = scoreRoute({ ...baseMetrics, tier: 1 }, cfg);
@@ -30,12 +28,14 @@ describe("routing strategy", () => {
     expect(fastT2).toBeLessThan(slowT1);
   });
 
-  test("applies quota drain pressure and near-exhaustion cliff", () => {
-    const fresh = scoreRoute({ ...baseMetrics, requestsToday: 0, remainingToday: 150 }, cfg);
-    const half = scoreRoute({ ...baseMetrics, requestsToday: 75, remainingToday: 75 }, cfg);
-    const cliff = scoreRoute({ ...baseMetrics, requestsToday: 145, remainingToday: 5 }, cfg);
-    expect(half).toBeGreaterThan(fresh);
-    expect(cliff).toBeGreaterThan(half + 600);
+  test("applies gentle usage spread on equal latency without overriding latency priority", () => {
+    const fresh = scoreRoute({ ...baseMetrics, requestsToday: 0 }, cfg);
+    const busy = scoreRoute({ ...baseMetrics, requestsToday: 100 }, cfg);
+    expect(busy).toBeGreaterThan(fresh);
+
+    const fastUsed = scoreRoute({ ...baseMetrics, ewmaLatencyMs: 500, requestsToday: 250 }, cfg);
+    const slowFresh = scoreRoute({ ...baseMetrics, ewmaLatencyMs: 1200, requestsToday: 0 }, cfg);
+    expect(fastUsed).toBeLessThan(slowFresh);
   });
 
   test("penalizes active concurrency, sessions, RPM, and failures", () => {

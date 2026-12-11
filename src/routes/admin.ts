@@ -9,7 +9,6 @@ export function applyReloadableConfig(target: Config, next: Config): void {
   target.egressMode = next.egressMode;
   target.allowDirect = next.allowDirect;
   target.routeRpm = next.routeRpm;
-  target.dailyRequestCap = next.dailyRequestCap;
   target.maxConcurrentPerRoute = next.maxConcurrentPerRoute;
   target.maxSessionsPerRoute = next.maxSessionsPerRoute;
   target.isolationMode = next.isolationMode;
@@ -43,7 +42,7 @@ export function handleMetrics(ctx: AppContext): Response {
   for (const route of stats.routes ?? []) {
     const labels = `route="${route.id}",country="${route.country ?? ""}"`;
     lines.push(`opencode_gateway_route_requests_today{${labels}} ${route.requestsToday}`);
-    lines.push(`opencode_gateway_route_remaining{${labels}} ${route.remainingToday}`);
+    lines.push(`opencode_gateway_route_blocked{${labels}} ${route.blockedUntil ? 1 : 0}`);
     lines.push(`opencode_gateway_route_active{${labels}} ${route.active}`);
   }
   return new Response(lines.join("\n") + "\n", {
@@ -61,7 +60,6 @@ export async function handleAdmin(req: Request, url: URL, ctx: AppContext): Prom
         defaultModel: cfg.defaultModel,
         egressMode: cfg.egressMode,
         allowDirect: cfg.allowDirect,
-        dailyRequestCap: cfg.dailyRequestCap,
         maxConcurrentPerRoute: cfg.maxConcurrentPerRoute,
         maxSessionsPerRoute: cfg.maxSessionsPerRoute,
         isolationMode: cfg.isolationMode,

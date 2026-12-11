@@ -457,14 +457,14 @@ describe("admin console", () => {
 
   test("POST /admin/reload updates tunable config fields in /admin/state", async () => {
     const prevRpm = process.env.ROUTE_RPM;
-    const prevCap = process.env.DAILY_REQUEST_CAP;
+    const prevConcurrent = process.env.MAX_CONCURRENT_PER_ROUTE;
     const prevProxyFile = process.env.PROXY_FILE;
     const prevMode = process.env.EGRESS_MODE;
     const prevDirect = process.env.ALLOW_DIRECT;
     const reloadApp = createApp(cfgFor(mock.url, mock.modelsUrl));
     try {
       process.env.ROUTE_RPM = "42";
-      process.env.DAILY_REQUEST_CAP = "321";
+      process.env.MAX_CONCURRENT_PER_ROUTE = "5";
       process.env.PROXY_FILE = join(tmpdir(), "nonexistent-proxies-reload.txt");
       process.env.EGRESS_MODE = "direct";
       process.env.ALLOW_DIRECT = "1";
@@ -482,13 +482,14 @@ describe("admin console", () => {
       );
       const state = (await stateRes.json()) as any;
       expect(state.config.routeRpm).toBe(42);
-      expect(state.config.dailyRequestCap).toBe(321);
+      expect(state.config.maxConcurrentPerRoute).toBe(5);
+      expect(state.config.dailyRequestCap).toBeUndefined();
     } finally {
       reloadApp.close();
       if (prevRpm === undefined) delete process.env.ROUTE_RPM;
       else process.env.ROUTE_RPM = prevRpm;
-      if (prevCap === undefined) delete process.env.DAILY_REQUEST_CAP;
-      else process.env.DAILY_REQUEST_CAP = prevCap;
+      if (prevConcurrent === undefined) delete process.env.MAX_CONCURRENT_PER_ROUTE;
+      else process.env.MAX_CONCURRENT_PER_ROUTE = prevConcurrent;
       if (prevProxyFile === undefined) delete process.env.PROXY_FILE;
       else process.env.PROXY_FILE = prevProxyFile;
       if (prevMode === undefined) delete process.env.EGRESS_MODE;

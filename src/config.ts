@@ -54,7 +54,6 @@ export interface Config {
   sessionTtlMs: number;
   routeRpm: number;
   minRequestGapMs: number;
-  dailyRequestCap: number;
   quotaFailover: boolean;
   lockCountry: boolean;
   acquireWaitMs: number;
@@ -231,7 +230,6 @@ export function loadConfig(): Config {
     sessionTtlMs: num("SESSION_TTL_MS", 12 * 60 * 60 * 1000),
     routeRpm: num("ROUTE_RPM", 10),
     minRequestGapMs: num("MIN_REQUEST_GAP_MS", 150),
-    dailyRequestCap: num("DAILY_REQUEST_CAP", 150),
     quotaFailover: bool("QUOTA_FAILOVER", true),
     lockCountry: bool("LOCK_COUNTRY", true),
     acquireWaitMs: Math.max(0, num("ACQUIRE_WAIT_MS", 2500)),

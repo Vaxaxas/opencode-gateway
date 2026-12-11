@@ -19,6 +19,8 @@ export type RouteHealth = "unknown" | "healthy" | "unhealthy";
 /** Distinguishes an exhausted IP bucket from RPM/concurrency backpressure. */
 export const QUOTA_EXHAUSTED_CODE = "egress_quota_exhausted";
 
+const LOW_USAGE_ACTIVE_THRESHOLD = 30;
+
 export interface Route {
   id: string;
   url: string | null;
@@ -171,8 +173,8 @@ export class EgressPool {
     const byId = new Map(next.map((r) => [r.id, r]));
     for (const a of this.store.listAffinities()) {
       const target = byId.get(a.routeId);
-      if (!target || this.quotaRemaining(target) <= 0) {
-        // Drop affinities pointing to removed or already-exhausted routes so
+      if (!target || this.isQuotaBlocked(target)) {
+        // Drop affinities pointing to removed or already-blocked routes so
         // restart state starts clean and routes are not artificially pinned.
         this.store.clearAffinity(a.sessionKey);
         continue;
@@ -482,16 +484,15 @@ export class EgressPool {
     return route.egressKey ?? `route:${route.id}`;
   }
 
-  private quotaRemaining(route: Route): number {
-    const row = this.store.getQuota(this.quotaKey(route), utcDay());
-    if (!row) return this.cfg.dailyRequestCap;
-    if (row.blockedUntil > Date.now()) return 0;
-    return Math.max(0, this.cfg.dailyRequestCap - row.requests);
+  private quotaBlockedUntil(route: Route, now = Date.now()): number {
+    const row = this.store.getQuota(this.quotaKey(route), utcDay(now));
+    const stored = row?.blockedUntil && row.blockedUntil > now ? row.blockedUntil : 0;
+    const mem = route.quotaUntil > now ? route.quotaUntil : 0;
+    return Math.max(stored, mem);
   }
 
-  private quotaBlockedUntil(route: Route): number {
-    const row = this.store.getQuota(this.quotaKey(route), utcDay());
-    return row?.blockedUntil && row.blockedUntil > Date.now() ? row.blockedUntil : 0;
+  private isQuotaBlocked(route: Route, now = Date.now()): boolean {
+    return this.quotaBlockedUntil(route, now) > now;
   }
 
   private sessionCountFor(route: Route, excludeSession?: string): number {
@@ -573,12 +574,12 @@ export class EgressPool {
     if (route.cooldownUntil > now) {
       return { ok: false, reason: "cooldown", waitMs: route.cooldownUntil - now };
     }
-    if (this.quotaRemaining(route) <= 0) {
-      const blockedUntil = this.quotaBlockedUntil(route);
+    const blockedUntil = this.quotaBlockedUntil(route, now);
+    if (blockedUntil > now) {
       return {
         ok: false,
         reason: "quota",
-        waitMs: blockedUntil > now ? blockedUntil - now : Math.max(1000, nextUtcMidnight(now) - now),
+        waitMs: blockedUntil - now,
       };
     }
     if (route.active >= this.cfg.maxConcurrentPerRoute) {
@@ -640,7 +641,6 @@ export class EgressPool {
     extra: { isHalfOpen: boolean; needsEviction: boolean; oldestIdleMs?: number },
   ): number {
     const requestsToday = this.store.getQuota(this.quotaKey(route), utcDay(now))?.requests ?? 0;
-    const remainingToday = this.quotaRemaining(route);
     return scoreRoute(
       {
         tier: route.tier,
@@ -649,8 +649,6 @@ export class EgressPool {
         active: route.active,
         rpm: this.rpmCount(route, now),
         requestsToday,
-        remainingToday,
-        dailyRequestCap: this.cfg.dailyRequestCap,
         ewmaLatencyMs: route.ewmaLatencyMs ?? route.latencyMs,
         health: route.health,
         failures: route.failures,
@@ -661,7 +659,6 @@ export class EgressPool {
       },
       {
         routeRpm: this.cfg.routeRpm,
-        dailyRequestCap: this.cfg.dailyRequestCap,
       },
     );
   }
@@ -990,7 +987,7 @@ export class EgressPool {
 
     const quotaBlocked =
       candidates.length > 0
-        ? candidates.every((r) => this.quotaRemaining(r) <= 0 || this.quotaBlockedUntil(r) > 0)
+        ? candidates.every((r) => this.isQuotaBlocked(r))
         : quotaPinned;
     if (quotaBlocked) {
       const quotaWait =
@@ -1055,19 +1052,6 @@ export class EgressPool {
     const key = route.egressKey ?? `route:${route.id}`;
     const day = utcDay(now);
     this.store.incrementQuota(key, day, usage?.inputTokens ?? 0, usage?.outputTokens ?? 0);
-    const row = this.store.getQuota(key, day);
-    if (row && row.requests >= this.cfg.dailyRequestCap) {
-      const until = nextUtcMidnight(now);
-      route.quotaUntil = Math.max(route.quotaUntil, until);
-      this.store.blockQuota(key, day, until);
-      this.clearAffinitiesForEgress(route);
-      this.log.warn("daily request cap reached; egress parked until UTC reset", {
-        route: route.id,
-        egress: route.egressIp,
-        requests: row.requests,
-        cap: this.cfg.dailyRequestCap,
-      });
-    }
   }
 
   release(route: Route, result: LeaseResult, sessionKey?: string, halfOpen = false): void {
@@ -1153,14 +1137,12 @@ export class EgressPool {
 
   isLowUsageActive(route: Route): boolean {
     const reqs = this.store.getQuota(this.quotaKey(route), utcDay())?.requests ?? 0;
-    return (reqs > 0 || route.lastSuccessAt > 0) && reqs < Math.floor(this.cfg.dailyRequestCap * 0.6);
+    return (reqs > 0 || route.lastSuccessAt > 0) && reqs < LOW_USAGE_ACTIVE_THRESHOLD;
   }
 
   revertQuotaBlockToCooldown(route: Route, cooldownMs = this.cfg.quarantineMs): void {
     const key = this.quotaKey(route);
     const day = utcDay();
-    const row = this.store.getQuota(key, day);
-    if ((row?.requests ?? 0) >= this.cfg.dailyRequestCap) return;
     route.quotaUntil = 0;
     this.store.unblockQuota(key, day);
     route.cooldownUntil = Math.max(route.cooldownUntil, Date.now() + cooldownMs);
@@ -1221,7 +1203,6 @@ export class EgressPool {
           probeFailures: r.probeFailures,
           sessions: this.sessionCountFor(r),
           requestsToday: row?.requests ?? 0,
-          remainingToday: blocked ? 0 : this.quotaRemaining(r),
           blockedUntil: blocked ? new Date(row!.blockedUntil).toISOString() : null,
           cooldownUntil: cooldown ? new Date(r.cooldownUntil).toISOString() : null,
           lastProbeAt: r.lastProbeAt || null,

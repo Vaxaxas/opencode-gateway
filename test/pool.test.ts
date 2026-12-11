@@ -22,7 +22,6 @@ function testConfig() {
     maxSessionsPerRoute: 2,
     routeRpm: 1000,
     minRequestGapMs: 50,
-    dailyRequestCap: 1000,
   };
 }
 
@@ -358,7 +357,6 @@ describe("egress pool", () => {
         ...testConfig(),
         egressMode: "proxy_only",
         allowDirect: false,
-        dailyRequestCap: 1,
         proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19986", country: "US" }],
       } as any,
       store,
@@ -366,8 +364,36 @@ describe("egress pool", () => {
     );
     const lease = await pool.acquire({ sessionKey: "s1" });
     expect(store.getAffinity("s1")?.routeId).toBe("p1");
-    lease.release({ ok: true, status: 200 });
+    lease.release({ ok: false, status: 429, quotaExhausted: true, retryAfterMs: 60_000 });
     expect(store.getAffinity("s1")).toBeNull();
+    await expect(pool.acquire({ sessionKey: "s2" })).rejects.toMatchObject({ status: 429 });
+    store.close();
+  });
+
+  test("routes have no local daily request cap and stay usable past 200 requests", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19985", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    for (let i = 0; i < 200; i++) {
+      const lease = await pool.acquire({ sessionKey: "s-nocap" });
+      lease.release({ ok: true, status: 200, latencyMs: 300 });
+    }
+    const routeStats = (pool.stats() as any).routes[0];
+    expect(routeStats.requestsToday).toBe(200);
+    expect(routeStats.blockedUntil).toBeNull();
+    expect("remainingToday" in routeStats).toBe(false);
+    const nextLease = await pool.acquire({ sessionKey: "s-nocap-2" });
+    expect(nextLease.route.id).toBe("p1");
+    nextLease.release({ ok: true, status: 200 });
     store.close();
   });
 

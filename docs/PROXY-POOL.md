@@ -8,8 +8,8 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 - 視窗：UTC 日曆日；`Retry-After` 通常就是距離下一個 `00:00 UTC` 的秒數。
 - 429 類型：`FreeUsageLimitError`（免費額度用完）或 `GoUsageLimitError`（Go 額度）；兩者都不該重試。
 - 200 才計數：上游在 provider 回應成功後 `track()`；429 在 provider 呼叫前就丟出，所以 429 不消耗 token，但會把該 IP 標記為耗尽。
-- 新 IP 可能有一段「lifetime count < 7 × daily limit」的加倍期；這是上游動態行為，**不要依賴**。本 gateway 用保守的 `DAILY_REQUEST_CAP=150`。
-- 數字不是公開合約：社群量測從 ~168 到 ~939 都有；文件只說每日上限、動態調整。把 150 當安全線，不是保證。
+- 新 IP 可能有一段「lifetime count < 7 × daily limit」的加倍期；這是上游動態行為，**不要依賴**。本 gateway 不設本地日上限，完全由上游 `429 FreeUsageLimitError` 判定何時耗盡。
+- 數字不是公開合約：社群量測從 ~168 到 ~939 都有；文件只說每日上限、動態調整。每個出口會跑到上游實際回 `429` 後再停放並切換下一條出口。
 
 因此：
 
@@ -59,7 +59,7 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 
 1. **Affinity 黏著＋滿池備援**：從記憶體與 SQLite 讀 `session_key → route_id`。若 route 可用、quota 未耗盡且健康，直接使用；若遇短暫 `concurrency` 會先短等（最多 300ms），但只要該 route 撞到 `RPM`、持續忙碌、配額耗盡或進入冷卻／不健康，且池中仍有其他未冷卻出口，**會立刻清理 affinity 並改派到下一個最低延遲的可用出口（包括跨國備援）**。只有全部出口都已冷卻、限流或額度耗盡時才回 `429`。
 2. **延遲優先評分 + 窄頻帶選路**：對候選 route 以 `scoreRoute()` 計算（單位為毫秒等效分數）：
-   `min(ewmaLatencyMs,15000) + active×400 + (rpm/routeRpm)×300 + sessions×40 + sameIpSessions×20 + (requests/cap)×250 + (remaining<=10% ? 600 : 0) + tier×250 + reliability`。
+   `min(ewmaLatencyMs,15000) + active×400 + (rpm/routeRpm)×300 + sessions×40 + sameIpSessions×20 + min(250, requestsToday) + tier×250 + reliability`。
    延遲採用 EWMA（`alpha=0.3`，含 probe 與上游 TTFB）平滑抖動並作為第一優先排序；只在最佳分數 `+100` ms 內的窄頻帶（最多前 2 名）隨機破平手，確保低延遲出口優先承接流量。
 3. **硬性條件與快速失敗**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`（僅檢查新 session）、同 IP session 上限、RPM。若只剩 `quota`、`unhealthy`、`sessions` 或長 RPM 等終端阻擋，立即失敗回報，不再空轉等待 2.5 秒。
 4. **Balanced 模式閒置 LRU 回收**：當 `ISOLATION_MODE=balanced` 且候選都滿 `MAX_SESSIONS_PER_ROUTE` 但仍有配額時，自動淘汰閒置超過 `SESSION_IDLE_EVICT_MS`（預設 120 秒、且無進行中請求）的最久未用 session affinity（`strict` 模式永遠不淘汰），避免舊 session 佔滿名額導致新對話鎖死；配額歸零或被 429 封鎖時也會主動清光該出口上的舊 affinity。
@@ -79,8 +79,7 @@ requests, tokens_in, tokens_out, blocked_until
 
 - 每次上游 200 且串流有效：`requests += 1`（不管 client 是否中斷；上游已計數）。
 - 200 但 body 不是 SSE（例如代理登入頁）不計；200 但串流截斷會計入（上游可能已計），同時隔離該 route。
-- 收到 429 `FreeUsageLimitError`：`blocked_until = now + Retry-After`。
-- `requests >= DAILY_REQUEST_CAP`：主動 `blocked_until = next UTC midnight`，避免撞上游的線。
+- 收到 429 `FreeUsageLimitError`：`blocked_until = now + Retry-After`（不設本地硬性每日請求上限）。
 - `Retry-After` 解析成 duration，再存 absolute timestamp；重啟後仍有效。
 - 若 429 發生在第一次 probe 成功之前，會先記在 `route:<id>`；probe 取得真實 IP 後會把該 bucket 合併到 `v4:`／`v6:` key，避免 block 遺失。
 
@@ -180,14 +179,12 @@ bun run verify-proxies
 
 ## 4. 容量規劃
 
-以 `DAILY_REQUEST_CAP=150`、`ROUTE_RPM=10`、`MAX_CONCURRENT_PER_ROUTE=2` 估算：
+以 `ROUTE_RPM=10`、`MAX_CONCURRENT_PER_ROUTE=2` 估算：
 
-- 一個乾淨 IP：每天最多 150 個 gateway 請求。
-- 10 個獨立 IP：理論 1,500 請求/日，但實際受上游動態限額、模型、token 影響。
-- 一個 coding agent 的一次「任務」可能包含多個 tool step；請用「請求數」而不是「對話數」估算。
+- 每個乾淨 IP 每日通常可承載約 160–200+ 次請求（依上游動態限額而定，撞到 `429` 後自動切換下一個出口）。
 - 若你同時在本機跑 OpenCode，它也會吃同一個 IP 的桶；把 gateway 與日常 OpenCode 分開 IP，或直接用 Console key。
 
-`/admin/state` 的 `remainingToday` 是 gateway 自己的記帳；不是上游的即時剩餘。若同一 IP 有外部使用者，實際會更低。
+`/admin/state` 的 `requestsToday` 與 `blockedUntil` 是 gateway 自己的記帳；沒有本地上限，實際剩餘額度以上游是否回 `429` 為準。
 
 ---
 
@@ -215,7 +212,7 @@ A: 四種情況：原本 route 連線失敗/被隔離/被移除、pinned IP 的�
 A: 不建議。Rotating gateway 每次連線可能換 IP，session affinity 與 quota 記帳都會失準；除非 provider 保證 sticky session，且你能用 `verify-proxies` 驗證同一 session 的出口穩定。
 
 **Q: 為什麼 direct 模式也會被限？**
-A: 你的 host IP 就是一個桶；本機 OpenCode、其他工具、瀏覽器都可能共用。Gateway 的 `DAILY_REQUEST_CAP` 只記自己的請求。
+A: 你的 host IP 就是一個桶；本機 OpenCode、其他工具、瀏覽器都可能共用。Gateway 只統計經由自己轉發的 `requestsToday`。
 
 ---
 

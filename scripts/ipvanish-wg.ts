@@ -252,7 +252,7 @@ async function provision(): Promise<void> {
       { mode: 0o600 },
     );
 
-    proxyLines.push(`${label}|http://127.0.0.1:${port}|${srv.country.toUpperCase()}`);
+    proxyLines.push(`${label}|http://127.0.0.1:${port}|${srv.country.toUpperCase()}|1`);
     console.log(
       `[ipvanish-wg] ${label} -> 127.0.0.1:${port} (${srv.country}/${srv.city}, cap=${srv.capacity}, endpoint=${peer.Endpoint})`,
     );

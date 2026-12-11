@@ -183,8 +183,7 @@ Docker 容器以 non-root 執行，只有 `/data` 可寫；`HOST=0.0.0.0` 時如
 | `MAX_CONCURRENT_PER_ROUTE` | `2` | 每個出口的同時請求數。 |
 | `ROUTE_RPM` | `10` | 每個出口每分鐘請求上限。 |
 | `MIN_REQUEST_GAP_MS` | `150` | 同出口請求最小間隔（含 jitter 效果）。 |
-| `DAILY_REQUEST_CAP` | `150` | 每個 exit IP 每日主動上限；低於上游約 200 的動態值。 |
-| `QUOTA_FAILOVER` | `1` | 新 session 遇到 429，或 pinned IP 已達每日上限時是否換出口；RPM/併發背壓不換。 |
+| `QUOTA_FAILOVER` | `1` | 出口遇 `429` 或限流時自動切換至下一個最低延遲可用出口。 |
 | `LOCK_COUNTRY` | `1` | session 優先留在同國出口；該國沒有健康節點時才跨國 failover。 |
 | `PROBE_INTERVAL_MS` | `300000` | 出口健康檢查間隔；`0` = 關閉。 |
 | `PROBE_FAILURE_THRESHOLD` | `2` | 連續幾次 probe 失敗才把出口標為 unhealthy；單次失敗不移除。 |
@@ -273,9 +272,8 @@ OpenCode 免費層的計數器是 **exit IP + UTC 日期**（IPv6 取 `/64`）�
 
 - **一個 session 綁一個 route**：`affinity` 表保存 `session → route`，重啟後仍在；除非出口故障，不在會話中途換 IP。
 - **同 IP 去重**：兩個 proxy 若實際出口相同，quota 共用；`verify-proxies` 會警告。
-- **Quota ledger**：每個 `egressKey`（v4 或 v6 `/64`）記錄當日請求數、token、`blockedUntil`。
-- **主動上限**：`DAILY_REQUEST_CAP=150`，低於上游動態的 ~200，避免撞線與觸發風控。
-- **429 停用**：收到 `FreeUsageLimitError` 後依 `Retry-After` 停到 UTC 重置；不會重試同一 IP。
+- **Quota ledger**：每個 `egressKey`（v4 或 v6 `/64`）記錄當日請求數、token、`blockedUntil`；不設本地硬性日上限，讓每個出口跑到上游真正回 `429` 為止。
+- **429 停用與切換**：收到 `FreeUsageLimitError` 後依 `Retry-After` 停到 UTC 重置並自動切換至下一個最低延遲出口；全部出口都冷卻/封鎖時才回 429。
 - **隔離模式**：`strict` 下一個出口同時只服務一個 session、一個併發；`balanced` 放寬到 8/2，適合有多個乾淨 IP。
 - **國家鎖定**：session 優先留在同國出口（`LOCK_COUNTRY=1`）；若該國唯一節點被判定 unhealthy，會清除 affinity、改選其他國家的健康節點，避免整個會話卡在 503。
 - **健康檢查**：透過 proxy 打 Cloudflare trace 取得真實 IP/國家/延遲，再打 upstream models 確認可達。連續 `PROBE_FAILURE_THRESHOLD` 次失敗才隔離；probe 進行中有真實請求成功，則丟棄該次過期結果。
@@ -342,7 +340,7 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/admin
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/admin/probe
 ```
 
-`/admin/state` 的 `remainingToday` 是 gateway 自己記的；若同一個 IP 也被你本機的 OpenCode 使用，實際上游會更少。這種情況下請把 gateway 與日常 OpenCode 分開 IP，或直接用 Console key。
+`/admin/state` 的 `requestsToday` 與 `blockedUntil` 是 gateway 自己追蹤的記帳；若同一個 IP 也被你本機的 OpenCode 使用，上游可能會更早回 `429`。這種情況下請把 gateway 與日常 OpenCode 分開 IP，或直接用 Console key。
 
 ---
 

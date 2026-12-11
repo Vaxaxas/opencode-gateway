@@ -5,8 +5,6 @@ export interface RouteMetrics {
   active: number;
   rpm: number;
   requestsToday: number;
-  remainingToday: number;
-  dailyRequestCap: number;
   ewmaLatencyMs: number | null;
   health: "unknown" | "healthy" | "unhealthy";
   failures: number;
@@ -18,7 +16,6 @@ export interface RouteMetrics {
 
 export interface ScoringConfig {
   routeRpm: number;
-  dailyRequestCap: number;
 }
 
 export interface BlockInfo {
@@ -39,10 +36,7 @@ export function scoreRoute(m: RouteMetrics, cfg: ScoringConfig): number {
   const activePenalty = m.active * 400;
   const rpmPenalty = (m.rpm / Math.max(1, cfg.routeRpm)) * 300;
   const sessionPenalty = m.sessions * 40 + m.sameIpSessions * 20;
-  const cap = Math.max(1, cfg.dailyRequestCap);
-  const quotaRatio = Math.min(1, m.requestsToday / cap);
-  const nearExhaustionThreshold = Math.max(5, Math.floor(cap * 0.1));
-  const quotaPenalty = quotaRatio * 250 + (m.remainingToday <= nearExhaustionThreshold ? 600 : 0);
+  const usageSpreadPenalty = Math.min(250, Math.max(0, m.requestsToday));
   const tierPenalty = Math.max(0, m.tier - 1) * 250;
   const reliabilityPenalty =
     m.failures * 1000 +
@@ -58,7 +52,7 @@ export function scoreRoute(m: RouteMetrics, cfg: ScoringConfig): number {
     activePenalty +
     rpmPenalty +
     sessionPenalty +
-    quotaPenalty +
+    usageSpreadPenalty +
     tierPenalty +
     reliabilityPenalty +
     evictionPenalty
