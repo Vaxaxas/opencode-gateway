@@ -116,7 +116,7 @@ export function buildOutputItems(input: ResponseBuildInput): unknown[] {
         type: "function_call",
         call_id: call.id,
         name: call.name,
-        arguments: call.arguments || "{}",
+        arguments: call.arguments.trim() || "{}",
         status: "completed",
       });
     }
@@ -132,17 +132,20 @@ export function buildResponse(input: ResponseBuildInput): Record<string, unknown
     .filter((item: any) => item.type === "message")
     .flatMap((item: any) => item.content.map((c: any) => c.text))
     .join("");
+  const acceptedCalls = input.toolCalls
+    .filter((call) => !input.plan.injectedTools.has(call.name))
+    .slice(0, input.plan.maxToolCalls ?? undefined);
+  const toolTokens = acceptedCalls.reduce((n, c) => n + estimateTokens(c.arguments), 0);
+  const estInput = estimateChatTokens(input.plan.messages, input.plan.clientTools);
+  const estOutput = estimateTokens(input.text) + estimateTokens(input.reasoning) + toolTokens;
   const usage =
     input.usage.inputTokens || input.usage.outputTokens
       ? input.usage
       : {
           ...EMPTY_USAGE,
-          inputTokens: estimateChatTokens(input.plan.messages, input.plan.clientTools),
-          outputTokens: estimateTokens(input.text) + estimateTokens(input.reasoning),
-          totalTokens:
-            estimateChatTokens(input.plan.messages, input.plan.clientTools) +
-            estimateTokens(input.text) +
-            estimateTokens(input.reasoning),
+          inputTokens: estInput,
+          outputTokens: estOutput,
+          totalTokens: estInput + estOutput,
         };
 
   const response = baseResponse(input.plan, input.id, input.createdAt, status);
@@ -183,6 +186,7 @@ export class ResponsesStream {
   private openTools = new Map<number, ItemState>();
   private started = false;
   private failed = false;
+  private errorMessage: string | null = null;
 
   constructor(
     private readonly plan: ResponsesPlan,
@@ -275,10 +279,11 @@ export class ResponsesStream {
     if (!item || item.closed) return;
     item.closed = true;
     if (item.kind === "function") {
+      const normalizedArgs = item.text.trim() || "{}";
       this.emit("response.function_call_arguments.done", {
         item_id: item.itemId,
         output_index: item.index,
-        arguments: item.text,
+        arguments: normalizedArgs,
       });
       this.emit("response.output_item.done", {
         output_index: item.index,
@@ -287,7 +292,7 @@ export class ResponsesStream {
           type: "function_call",
           call_id: item.callId,
           name: item.name,
-          arguments: item.text || "{}",
+          arguments: normalizedArgs,
           status: "completed",
         },
       });
@@ -465,6 +470,7 @@ export class ResponsesStream {
   fail(message: string): void {
     if (this.failed) return;
     this.failed = true;
+    this.errorMessage = message;
     this.closeReasoning();
     this.closeMessage();
     for (const index of [...this.openTools.keys()]) this.closeTool(index);
@@ -474,7 +480,12 @@ export class ResponsesStream {
   }
 
   finish(): Record<string, unknown> {
-    if (this.failed) return this.snapshot("failed");
+    if (this.failed) {
+      return {
+        ...this.snapshot("failed"),
+        error: this.errorMessage ? { code: "upstream_error", message: this.errorMessage } : null,
+      };
+    }
     this.closeReasoning();
     this.closeMessage();
     for (const index of [...this.openTools.keys()]) this.closeTool(index);
@@ -544,7 +555,7 @@ export class ResponsesStream {
           type: "function_call",
           call_id: item.callId,
           name: item.name,
-          arguments: item.text || "{}",
+          arguments: item.text.trim() || "{}",
           status: "completed",
         });
       } else {

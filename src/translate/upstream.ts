@@ -5,6 +5,7 @@ import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { ensureEnvBlock, mergeCoreTools } from "../identity.ts";
 import { applyTruncation } from "./responses.ts";
 import { estimateChatTokens, trimMessages } from "./common.ts";
+import { estimateJsonTokens } from "../util/text.ts";
 
 interface FinalizeOptions {
   plan: {
@@ -90,10 +91,12 @@ export function buildAnthropicChat(plan: AnthropicPlan, cfg: Config): Record<str
   }
   const budget = plan.wantThinking ? (plan.thinkingBudget ?? 0) : 0;
   const maxTokens = budget > 0 ? Math.min(plan.modelInfo.output, Math.max(plan.maxTokens, budget + 1024)) : plan.maxTokens;
+  const mergedTools = mergeCoreTools(plan.clientTools, cfg).tools;
+  const toolTokens = mergedTools.length > 0 ? estimateJsonTokens(mergedTools) + 8 : 0;
   // Anthropic clients usually send a context-sized history; trim only when it
   // clearly exceeds the upstream window.
-  if (estimateChatTokens(messages) > plan.modelInfo.context - maxTokens) {
-    messages = trimMessages(messages, Math.max(1024, plan.modelInfo.context - maxTokens));
+  if (estimateChatTokens(messages, mergedTools) > plan.modelInfo.context - maxTokens) {
+    messages = trimMessages(messages, Math.max(1024, plan.modelInfo.context - maxTokens - toolTokens));
   }
   return finalize({
     plan: {

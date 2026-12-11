@@ -20,7 +20,7 @@ import { join, resolve } from "node:path";
 const IPVANISH_API_KEY = "185f600f32cee535b0bef41ad77c1acd";
 const IPVANISH_BASE = "https://api.ipvanish.com/api/v3";
 
-interface ServerEntry {
+export interface ServerEntry {
   name: string;
   city: string;
   country: string;
@@ -40,6 +40,65 @@ function hasFlag(name: string): boolean {
   return process.argv.includes(`--${name}`);
 }
 
+/** Validate an integer CLI flag value against inclusive bounds. */
+export function parseIntFlag(
+  raw: string | undefined,
+  name: string,
+  min: number,
+  max?: number,
+): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || (max !== undefined && n > max)) {
+    const bound = max !== undefined ? `between ${min} and ${max}` : `>= ${min}`;
+    throw new Error(`--${name} must be an integer ${bound} (got ${String(raw)})`);
+  }
+  return n;
+}
+
+/** Compute next restart delay with exponential backoff, resetting after >30s uptime. */
+export function nextRestartDelayMs(currentDelayMs: number, uptimeMs: number): {
+  waitMs: number;
+  nextDelayMs: number;
+} {
+  const base = 3_000;
+  const waitMs = uptimeMs > 30_000 ? base : Math.max(base, currentDelayMs);
+  return { waitMs, nextDelayMs: Math.min(60_000, waitMs * 2) };
+}
+
+/** Extract existing proxy lines, highest loopback port, and existing host exclusions for --append. */
+export function parseAppendLines(text: string): {
+  existing: string[];
+  maxPort: number | null;
+  existingHosts: string[];
+} {
+  const existing = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  let maxPort: number | null = null;
+  const existingHosts: string[] = [];
+
+  for (const line of existing) {
+    const parts = line.split("|").map((s) => s.trim());
+    const label = parts.length >= 2 ? parts[0]! : "";
+    const urlStr = parts.length >= 2 ? parts[1]! : parts[0]!;
+    try {
+      const u = new URL(urlStr);
+      const p = Number(u.port);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+        maxPort = maxPort === null ? p : Math.max(maxPort, p);
+      }
+    } catch {
+      // ignore unparseable lines
+    }
+    if (label.startsWith("wg-") && label.length > 3) {
+      const shortName = label.slice(3);
+      existingHosts.push(shortName, `${shortName}.ipvanish.com`);
+    }
+  }
+  return { existing, maxPort, existingHosts };
+}
+
 function generateWgKeypair(): { privateKey: string; publicKey: string } {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
   const priv = (privateKey.export({ format: "der", type: "pkcs8" }) as Buffer).subarray(-32).toString("base64");
@@ -47,7 +106,7 @@ function generateWgKeypair(): { privateKey: string; publicKey: string } {
   return { privateKey: priv, publicKey: pub };
 }
 
-function pickServers(
+export function pickServers(
   servers: ServerEntry[],
   opts: {
     count: number;
@@ -61,7 +120,8 @@ function pickServers(
   const eligible = servers
     .filter((s) => {
       if (s.maintenance || !s.name || !s.ip_address) return false;
-      if (opts.excludeHosts.has(s.name)) return false;
+      const shortName = s.name.replace(/\.ipvanish\.com$/i, "");
+      if (opts.excludeHosts.has(s.name) || opts.excludeHosts.has(shortName)) return false;
       const subnet24 = s.ip_address.split(".").slice(0, 3).join(".");
       if (opts.excludeSubnets.has(subnet24)) return false;
       if (countrySet && !countrySet.has(s.country.toUpperCase())) return false;
@@ -117,10 +177,20 @@ async function provision(): Promise<void> {
     process.exit(1);
   }
 
-  const count = Number(flag("count", "6"));
-  const basePort = Number(flag("base-port", "25501"));
-  const maxCapacity = Number(flag("max-capacity", "18"));
-  const delayMs = Number(flag("delay-ms", "2000"));
+  let count: number;
+  let basePort: number;
+  let maxCapacity: number;
+  let delayMs: number;
+  try {
+    count = parseIntFlag(flag("count", "6"), "count", 1);
+    basePort = parseIntFlag(flag("base-port", "25501"), "base-port", 1, 65535);
+    maxCapacity = parseIntFlag(flag("max-capacity", "18"), "max-capacity", 0, 100);
+    delayMs = parseIntFlag(flag("delay-ms", "2000"), "delay-ms", 0);
+  } catch (err) {
+    console.error(`[ipvanish-wg] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
   const outDir = resolve(flag("out-dir", "wg-nodes")!);
   const proxiesFile = resolve(flag("proxies", "proxies.txt")!);
   const countries = flag("countries")
@@ -140,6 +210,15 @@ async function provision(): Promise<void> {
       .filter(Boolean),
   );
   const append = hasFlag("append");
+
+  const proxyLines: string[] = [];
+  let nextPort = basePort;
+  if (append && existsSync(proxiesFile)) {
+    const parsed = parseAppendLines(readFileSync(proxiesFile, "utf8"));
+    proxyLines.push(...parsed.existing);
+    if (parsed.maxPort !== null) nextPort = Math.max(basePort, parsed.maxPort + 1);
+    for (const h of parsed.existingHosts) excludeHosts.add(h);
+  }
 
   const loginRes = await fetch(`${IPVANISH_BASE}/login`, {
     method: "POST",
@@ -174,17 +253,14 @@ async function provision(): Promise<void> {
   }
 
   mkdirSync(outDir, { recursive: true });
-  const proxyLines: string[] = [];
-  if (append && existsSync(proxiesFile)) {
-    const existing = readFileSync(proxiesFile, "utf8")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("#"));
-    proxyLines.push(...existing);
-  }
+  let added = 0;
 
   for (const [i, srv] of chosen.entries()) {
-    const port = basePort + i;
+    const port = nextPort + added;
+    if (port > 65535) {
+      console.error(`[ipvanish-wg] port ${port} exceeds 65535; stopping`);
+      break;
+    }
     const shortName = srv.name.replace(/\.ipvanish\.com$/i, "");
     const label = `wg-${shortName}`;
     const keys = generateWgKeypair();
@@ -206,12 +282,19 @@ async function provision(): Promise<void> {
       continue;
     }
 
-    const parsed = JSON.parse(text) as {
+    let parsed: {
       config?: {
         Interface?: { Address?: string; DNS?: string | string[] };
         Peer?: { PublicKey?: string; Endpoint?: string };
       };
     };
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      console.error(`[ipvanish-wg] ${srv.name} returned non-JSON payload: ${text.slice(0, 200)}`);
+      continue;
+    }
+
     const iface = parsed.config?.Interface;
     const peer = parsed.config?.Peer;
     if (!iface?.Address || !peer?.PublicKey || !peer?.Endpoint) {
@@ -253,6 +336,7 @@ async function provision(): Promise<void> {
     );
 
     proxyLines.push(`${label}|http://127.0.0.1:${port}|${srv.country.toUpperCase()}|1`);
+    added++;
     console.log(
       `[ipvanish-wg] ${label} -> 127.0.0.1:${port} (${srv.country}/${srv.city}, cap=${srv.capacity}, endpoint=${peer.Endpoint})`,
     );
@@ -260,6 +344,11 @@ async function provision(): Promise<void> {
     if (i < chosen.length - 1 && delayMs > 0) {
       await Bun.sleep(delayMs);
     }
+  }
+
+  if (added === 0 || proxyLines.length === 0) {
+    console.error("[ipvanish-wg] no WireGuard routes provisioned; leaving proxies file untouched");
+    process.exit(1);
   }
 
   writeFileSync(proxiesFile, `# Managed by scripts/ipvanish-wg.ts\n${proxyLines.join("\n")}\n`);
@@ -284,19 +373,28 @@ async function serve(): Promise<void> {
 
   let stopping = false;
   const procs = new Set<Bun.Subprocess>();
-  const startOne = (conf: string) => {
+  const restartTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const startOne = (conf: string, currentDelayMs = 3_000) => {
     if (stopping) return;
+    const startedAt = Date.now();
     const proc = Bun.spawn([bin, "-c", conf], {
       stdout: "ignore",
-      stderr: "pipe",
+      stderr: "inherit",
     });
     procs.add(proc);
     void proc.exited.then((code) => {
       procs.delete(proc);
-      if (!stopping) {
-        console.error(`[ipvanish-wg] wireproxy ${conf} exited (${code}); restarting in 3s`);
-        setTimeout(() => startOne(conf), 3000);
-      }
+      if (stopping) return;
+      const { waitMs, nextDelayMs } = nextRestartDelayMs(currentDelayMs, Date.now() - startedAt);
+      console.error(
+        `[ipvanish-wg] wireproxy ${conf} exited (${code}); restarting in ${Math.round(waitMs / 1000)}s`,
+      );
+      const timer = setTimeout(() => {
+        restartTimers.delete(timer);
+        startOne(conf, nextDelayMs);
+      }, waitMs);
+      restartTimers.add(timer);
     });
   };
 
@@ -307,6 +405,8 @@ async function serve(): Promise<void> {
     if (stopping) return;
     stopping = true;
     console.log(`[ipvanish-wg] stopping ${procs.size} wireproxy tunnels (${sig})`);
+    for (const timer of restartTimers) clearTimeout(timer);
+    restartTimers.clear();
     for (const proc of procs) proc.kill();
     setTimeout(() => process.exit(0), 200);
   };
@@ -315,6 +415,8 @@ async function serve(): Promise<void> {
   await new Promise(() => {});
 }
 
-const cmd = process.argv[2] ?? "provision";
-if (cmd === "serve") await serve();
-else await provision();
+if (import.meta.main) {
+  const cmd = process.argv[2] ?? "provision";
+  if (cmd === "serve") await serve();
+  else await provision();
+}

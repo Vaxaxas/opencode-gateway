@@ -13,7 +13,17 @@ export interface AppContext {
   runner: UpstreamRunner;
   log: Logger;
   background: Map<string, AbortController>;
+  inflight: Set<Promise<unknown>>;
   startedAt: number;
+}
+
+export function trackInflight<T>(ctx: AppContext, promise: Promise<T>): Promise<T> {
+  ctx.inflight.add(promise);
+  const remove = () => {
+    ctx.inflight.delete(promise);
+  };
+  promise.then(remove, remove);
+  return promise;
 }
 
 export function requestId(): string {

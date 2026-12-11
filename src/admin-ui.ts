@@ -389,7 +389,11 @@ export function renderAdminConsoleHtml(): string {
 
     $("logoutBtn").addEventListener("click", () => {
       setToken("");
+      sessionStorage.removeItem(APIKEY_KEY);
       $("tokenInput").value = "";
+      $("apiKeyInput").value = "";
+      $("testOut").textContent = "";
+      $("testOut").classList.add("hidden");
       showLogin();
     });
     $("autoRefresh").addEventListener("change", syncTimer);

@@ -2,8 +2,9 @@ import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 
 const base = process.env.GATEWAY_URL ?? "http://127.0.0.1:8787";
-const openai = new OpenAI({ baseURL: `${base}/v1`, apiKey: "test" });
-const anthropic = new Anthropic({ baseURL: base, apiKey: "test" });
+const apiKey = process.env.GATEWAY_API_KEY ?? "test";
+const openai = new OpenAI({ baseURL: `${base}/v1`, apiKey });
+const anthropic = new Anthropic({ baseURL: base, apiKey });
 
 const model = process.env.SMOKE_MODEL ?? "deepseek-v4.1-flash-free";
 const claudeModel = process.env.SMOKE_CLAUDE_MODEL ?? "claude-sonnet-4-5";

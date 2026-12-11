@@ -36,7 +36,7 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 
 - `direct` 是 host 自己的 IP，永遠存在（除非 `EGRESS_MODE=proxy_only`）。
 - 每個 proxy 一個 route；URL 支援 `http://user:pass@host:port` 與 `https://...`。
-- `tier` 可於設定檔第 4 欄指定（`1` = 主力專用節點如 WireGuard、`2+` = 備援節點如共享 SOCKS5），每上升 1 級加 20 分懲罰。
+- `tier` 可於設定檔第 4 欄指定（`1` = 主力專用節點如 WireGuard、`2+` = 備援節點如共享 SOCKS5），`tier = 1` 不加罰，`tier >= 2` 依 `(tier - 1) × 250` ms 計入評分懲罰。
 - `egressKey` 由 probe 得到的真實 IP 正規化：IPv4 直接、IPv6 `/64`。
 - 兩個 route 若 `egressKey` 相同，視為同一個 quota 桶；`verify-proxies` 會警告。
 
@@ -59,12 +59,13 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 
 1. **Affinity 黏著＋滿池備援**：從記憶體與 SQLite 讀 `session_key → route_id`。若 route 可用、quota 未耗盡且健康，直接使用；若遇短暫 `concurrency` 會先短等（最多 300ms），但只要該 route 撞到 `RPM`、持續忙碌、配額耗盡或進入冷卻／不健康，且池中仍有其他未冷卻出口，**會立刻清理 affinity 並改派到下一個最低延遲的可用出口（包括跨國備援）**。只有全部出口都已冷卻、限流或額度耗盡時才回 `429`。
 2. **延遲優先評分 + 窄頻帶選路**：對候選 route 以 `scoreRoute()` 計算（單位為毫秒等效分數）：
-   `min(ewmaLatencyMs,15000) + active×400 + (rpm/routeRpm)×300 + sessions×40 + sameIpSessions×20 + min(250, requestsToday) + tier×250 + reliability`。
+   `min(ewmaLatencyMs ?? 1500, 15000) + active×400 + (rpm/routeRpm)×300 + sessions×40 + sameIpSessions×20 + min(250, requestsToday) + max(0, tier - 1)×250 + reliability + evictionPenalty`
+   （`evictionPenalty` 在需要淘汰閒置 session 時為 `1200 - min(300, oldestIdleMs / 300000)`，否則為 `0`）。
    延遲採用 EWMA（`alpha=0.3`，含 probe 與上游 TTFB）平滑抖動並作為第一優先排序；只在最佳分數 `+100` ms 內的窄頻帶（最多前 2 名）隨機破平手，確保低延遲出口優先承接流量。
 3. **硬性條件與快速失敗**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`（僅檢查新 session）、同 IP session 上限、RPM。若只剩 `quota`、`unhealthy`、`sessions` 或長 RPM 等終端阻擋，立即失敗回報，不再空轉等待 2.5 秒。
 4. **Balanced 模式閒置 LRU 回收**：當 `ISOLATION_MODE=balanced` 且候選都滿 `MAX_SESSIONS_PER_ROUTE` 但仍有配額時，自動淘汰閒置超過 `SESSION_IDLE_EVICT_MS`（預設 120 秒、且無進行中請求）的最久未用 session affinity（`strict` 模式永遠不淘汰），避免舊 session 佔滿名額導致新對話鎖死；配額歸零或被 429 封鎖時也會主動清光該出口上的舊 affinity。
 5. **半開恢復（Half-open recovery）**：因連線／5xx 被執行期隔離（非連續 probe 失敗）的 route，在 `QUARANTINE_MS` 期滿後允許 1 筆 canary 請求試探，成功即恢復 `healthy`，不需苦等下一次 5 分鐘巡檢。
-6. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown，或 pinned IP 的每日 quota 已耗盡，會清除 affinity、同國優先找替代，沒有才跨國；RPM/併發滿載仍回 429，不會為了繞過瞬時限流而跨國。
+6. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown、RPM/併發滿載，或 pinned IP 的每日 quota 已耗盡，且其他國家仍有健康可用節點時，會清除 affinity、同國優先找替代，沒有才跨國；只有所有可用節點都在冷卻、滿載或耗盡時才回 429。
 7. **最小間隔**：同 route 的請求至少間隔 `MIN_REQUEST_GAP_MS`，避免瞬間 burst。
 8. **Direct fallback**：`auto` + `ALLOW_DIRECT=1` 時，只有在 proxy 全部因 quota／健康問題不可用時才用 host IP；單純 concurrency／RPM 滿載會回 429，避免用 host IP 吃流量。
 
@@ -119,7 +120,7 @@ ISOLATION_MODE=strict
 - Prompt cache / session 連續性沒有意義（雖然免費層 cache 本來就有限）。
 - 429 時輪換 IP 會被視為規避；新 IP 也可能立刻被標記。
 
-正確做法：**session 預設黏 IP；只有 pinned IP 的當日 quota 確定耗尽，或 tunnel 被隔離時才移動，並由本地 response store 重放完整對話 context。不是 per-request 輪換，也不是遇到 RPM 429 就換。**
+正確做法：**session 預設黏 IP；只有在 pinned IP 的當日 quota 耗盡、tunnel 被隔離，或遇到 RPM/併發背壓且池中仍有其他可用節點時才轉移並由本地 response store 重放完整對話 context，而不是無條件 per-request 輪換 IP。**
 
 ---
 

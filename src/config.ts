@@ -91,6 +91,37 @@ function list(env: Record<string, string | undefined>, name: string): string[] {
     .filter(Boolean);
 }
 
+const ENV_UNESCAPE: Record<string, string> = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\" };
+
+function parseEnvValue(raw: string): string {
+  const val = raw.trim();
+  if (val.startsWith('"')) {
+    for (let i = 1; i < val.length; i++) {
+      if (val[i] === "\\") {
+        i++;
+        continue;
+      }
+      if (val[i] === '"') {
+        const rest = val.slice(i + 1).trim();
+        if (rest === "" || rest.startsWith("#")) {
+          return val.slice(1, i).replace(/\\([nrt"\\])/g, (_, ch: string) => ENV_UNESCAPE[ch] ?? ch);
+        }
+        break;
+      }
+    }
+  } else if (val.startsWith("'")) {
+    const end = val.indexOf("'", 1);
+    if (end !== -1) {
+      const rest = val.slice(end + 1).trim();
+      if (rest === "" || rest.startsWith("#")) {
+        return val.slice(1, end);
+      }
+    }
+  }
+  const commentIdx = val.search(/\s+#/);
+  return commentIdx !== -1 ? val.slice(0, commentIdx).trimEnd() : val;
+}
+
 /** Parse a `.env` file into key/value pairs without mutating `process.env`. */
 export function parseEnvFile(text: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -102,22 +133,7 @@ export function parseEnvFile(text: string): Record<string, string> {
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
     if (!key) continue;
-    let val = line.slice(eq + 1).trim();
-    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
-      val = val
-        .slice(1, -1)
-        .replace(/\\n/g, "\n")
-        .replace(/\\r/g, "\r")
-        .replace(/\\t/g, "\t")
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, "\\");
-    } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
-      val = val.slice(1, -1);
-    } else {
-      const commentIdx = val.search(/\s+#/);
-      if (commentIdx !== -1) val = val.slice(0, commentIdx).trimEnd();
-    }
-    out[key] = val;
+    out[key] = parseEnvValue(line.slice(eq + 1));
   }
   return out;
 }
@@ -134,7 +150,7 @@ export function readEnvFile(path: string): Record<string, string> {
 const startupEnvPath = process.env.ENV_FILE ?? ".env";
 const initialDiskEnv = startupEnvPath ? readEnvFile(startupEnvPath) : {};
 const shellPinnedKeys = new Set<string>(
-  Object.keys(initialDiskEnv).filter(
+  Object.keys(process.env).filter(
     (k) => process.env[k] !== undefined && process.env[k] !== initialDiskEnv[k],
   ),
 );
@@ -142,8 +158,6 @@ let lastDiskEnv: Record<string, string> = { ...initialDiskEnv };
 const managedDiskKeys = new Set<string>(
   Object.keys(initialDiskEnv).filter((k) => !shellPinnedKeys.has(k)),
 );
-let prevExplicitPath: string | null = null;
-let prevExplicitKeys = new Set<string>();
 
 function parseProxyLine(line: string, index: number): ProxyConfig | null {
   const raw = line.trim();
@@ -203,8 +217,9 @@ function loadProxyFile(path: string | undefined, warnOnError = false): ProxyConf
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const inline = list(env, "PROXIES");
-  const proxyFile = str(env, "PROXY_FILE", "./proxies.txt");
-  const file = loadProxyFile(proxyFile, !!env.PROXY_FILE);
+  const rawProxyFile = env.PROXY_FILE !== undefined ? env.PROXY_FILE.trim() : "./proxies.txt";
+  const proxyFile = rawProxyFile || undefined;
+  const file = loadProxyFile(proxyFile, !!proxyFile && env.PROXY_FILE !== undefined);
   const inlineParsed = inline
     .map((line, i) => parseProxyLine(line, i))
     .filter((p): p is ProxyConfig => p !== null);
@@ -241,6 +256,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const version = str(env, "OPENCODE_VERSION", "2.4.3");
   const isolationMode = str(env, "ISOLATION_MODE", "balanced") === "strict" ? "strict" : "balanced";
+  const rawEgressMode = str(env, "EGRESS_MODE", "auto");
+  if (rawEgressMode !== "auto" && rawEgressMode !== "proxy_only" && rawEgressMode !== "direct") {
+    throw new Error(`Invalid EGRESS_MODE '${rawEgressMode}'; expected 'auto', 'proxy_only', or 'direct'`);
+  }
+  const egressMode: EgressMode = rawEgressMode;
   return {
     host: str(env, "HOST", "127.0.0.1"),
     port: num(env, "PORT", 8787),
@@ -249,7 +269,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     adminToken: str(env, "ADMIN_TOKEN"),
     allowNoAuth: bool(env, "ALLOW_NO_AUTH", true),
     maxBodyBytes: num(env, "MAX_BODY_BYTES", 20 * 1024 * 1024),
-    corsOrigin: str(env, "CORS_ORIGIN", "*"),
+    corsOrigin: env.CORS_ORIGIN !== undefined ? env.CORS_ORIGIN.trim() : "*",
     logLevel: str(env, "LOG_LEVEL", "info") as LogLevel,
 
     upstreamBaseUrl: str(env, "UPSTREAM_BASE_URL", "https://opencode.ai/inference/openai/v1").replace(/\/+$/, ""),
@@ -269,8 +289,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     freeModelsOnly: bool(env, "FREE_MODELS_ONLY", true),
 
     proxies,
-    proxyFile: proxyFile || undefined,
-    egressMode: (str(env, "EGRESS_MODE", "auto") as EgressMode) ?? "auto",
+    proxyFile,
+    egressMode,
     allowDirect: bool(env, "ALLOW_DIRECT", true),
     probeIntervalMs: num(env, "PROBE_INTERVAL_MS", 300_000),
     probeTimeoutMs: num(env, "PROBE_TIMEOUT_MS", 10_000),
@@ -307,16 +327,10 @@ export function reloadConfig(envFilePath?: string): Config {
   const merged: Record<string, string | undefined> = { ...process.env };
 
   if (path !== startupEnvPath) {
-    if (prevExplicitPath === path) {
-      for (const k of prevExplicitKeys) {
-        if (!(k in diskEnv)) delete merged[k];
-      }
-    }
     for (const [k, v] of Object.entries(diskEnv)) {
+      if (shellPinnedKeys.has(k)) continue;
       merged[k] = v;
     }
-    prevExplicitPath = path;
-    prevExplicitKeys = new Set(Object.keys(diskEnv));
   } else {
     for (const k of managedDiskKeys) {
       if (!(k in diskEnv) && (merged[k] === lastDiskEnv[k] || merged[k] === initialDiskEnv[k])) {

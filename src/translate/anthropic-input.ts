@@ -140,9 +140,14 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
         case "image":
           parts.push(imageBlock(asRecord(block.source) ?? {}, i));
           break;
-        case "document":
-          text += documentText(block, i);
+        case "document": {
+          const doc = documentText(block, i);
+          if (doc) {
+            text += doc;
+            parts.push({ type: "text", text: doc });
+          }
           break;
+        }
         case "tool_use": {
           const id = String(block.id ?? mintToolUseId());
           const name = String(block.name ?? "");

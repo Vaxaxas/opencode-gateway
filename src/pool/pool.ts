@@ -110,6 +110,7 @@ export class EgressPool {
   private probeTimer?: ReturnType<typeof setInterval>;
   private lastProbePass = 0;
   private probing = false;
+  private pendingProbe = false;
 
   constructor(
     private readonly cfg: Config,
@@ -321,23 +322,29 @@ export class EgressPool {
   }
 
   async probeAll(): Promise<void> {
-    if (this.probing) return;
+    if (this.probing) {
+      this.pendingProbe = true;
+      return;
+    }
     this.probing = true;
     try {
-      const queue = this.routes.filter((r) => r.url);
-      // Direct is probed once as well; it is the baseline for the host IP.
-      const direct = this.routes.find((r) => !r.url);
-      if (direct) queue.unshift(direct);
+      do {
+        this.pendingProbe = false;
+        const queue = this.routes.filter((r) => r.url);
+        // Direct is probed once as well; it is the baseline for the host IP.
+        const direct = this.routes.find((r) => !r.url);
+        if (direct) queue.unshift(direct);
 
-      let cursor = 0;
-      const workers = Array.from({ length: Math.max(1, this.cfg.probeConcurrency) }, async () => {
-        while (cursor < queue.length) {
-          const route = queue[cursor++]!;
-          await this.probe(route);
-        }
-      });
-      await Promise.allSettled(workers);
-      this.lastProbePass = Date.now();
+        let cursor = 0;
+        const workers = Array.from({ length: Math.max(1, this.cfg.probeConcurrency) }, async () => {
+          while (cursor < queue.length) {
+            const route = queue[cursor++]!;
+            await this.probe(route);
+          }
+        });
+        await Promise.allSettled(workers);
+        this.lastProbePass = Date.now();
+      } while (this.pendingProbe);
     } finally {
       this.probing = false;
     }
@@ -371,8 +378,10 @@ export class EgressPool {
       route.failures = 0;
       route.probeFailures = 0;
       route.halfOpenInFlight = false;
-      route.cooldownUntil = 0;
-      route.cooldownReason = null;
+      if (route.cooldownReason !== "rate_limit") {
+        route.cooldownUntil = 0;
+        route.cooldownReason = null;
+      }
       route.ewmaLatencyMs = updateEwmaLatency(route.ewmaLatencyMs, result.latencyMs);
       if (result.ip) {
         route.egressIp = result.ip;
@@ -707,14 +716,16 @@ export class EgressPool {
   }
 
   async acquire(opts: AcquireOptions): Promise<RouteLease> {
+    const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
     try {
       return await this.acquireFrom(opts);
     } catch (err) {
       // Never return 429 or 503 for a pinned country while another healthy,
-      // uncooled route exists in another country.
+      // uncooled route exists in another country (unless quota failover is off).
       if (
         err instanceof GatewayError &&
         (err.status === 503 || err.status === 429) &&
+        !(err.code === QUOTA_EXHAUSTED_CODE && !allowQuotaFailover) &&
         this.cfg.lockCountry &&
         opts.country &&
         !opts.ignoreCountry
@@ -745,6 +756,7 @@ export class EgressPool {
 
   private async acquireFrom(opts: AcquireOptions): Promise<RouteLease> {
     this.expireAssignments();
+    const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
     const storedAffinity = this.assignments.get(opts.sessionKey) ?? this.store.getAffinity(opts.sessionKey);
     let candidates = this.candidatePool(opts);
     let quotaPinned = false;
@@ -766,7 +778,7 @@ export class EgressPool {
           }
           const altExclude = new Set([...(opts.exclude ?? []), route.id]);
           if (usable.reason === "quota") {
-            if (!this.cfg.quotaFailover) {
+            if (!allowQuotaFailover) {
               throw rateLimited(
                 "The egress route for this session has exhausted its daily free-tier quota",
                 usable.waitMs ?? Math.max(1000, nextUtcMidnight() - Date.now()),
@@ -851,7 +863,7 @@ export class EgressPool {
           // The affinity points at an excluded route (retry) or a different
           // country after failover. Clear it and let selection choose cleanly.
           this.clearSessionAffinity(opts.sessionKey);
-        } else if (!opts.allowQuotaFailover) {
+        } else if (!allowQuotaFailover) {
           throw upstreamError("The egress route pinned to this session is no longer configured", 503);
         } else {
           this.clearSessionAffinity(opts.sessionKey);
@@ -1110,13 +1122,14 @@ export class EgressPool {
           retryAfterMs: result.retryAfterMs,
         });
       } else {
-        route.cooldownUntil = Math.max(route.cooldownUntil, now + 15_000);
+        const cooldownMs = Math.max(15_000, result.retryAfterMs ?? 0);
+        route.cooldownUntil = Math.max(route.cooldownUntil, now + cooldownMs);
         route.cooldownReason = "rate_limit";
       }
       return;
     }
 
-    if (status >= 500 || status === 0 || result.error) {
+    if (status >= 500 || status === 0) {
       route.failures++;
       route.lastError = result.error ?? `upstream status ${status}`;
       route.cooldownUntil = Math.max(route.cooldownUntil, now + this.cfg.quarantineMs);
@@ -1169,7 +1182,9 @@ export class EgressPool {
   hasAlternative(sessionKey: string, exclude: Set<string>, country?: string | null): boolean {
     const opts: AcquireOptions = { sessionKey, exclude, country };
     const now = Date.now();
+    const hasProxy = this.cfg.egressMode === "auto" && this.routes.some((r) => !!r.url);
     return this.candidatePool(opts).some((r) => {
+      if (hasProxy && !r.url) return false;
       const u = this.isUsable(r, opts, false);
       if (u.ok) return true;
       if (u.reason === "sessions" || u.reason === "ip-sessions") {

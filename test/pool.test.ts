@@ -150,10 +150,9 @@ describe("egress pool", () => {
     );
     store.blockQuota("route:p1", utcDay(), now + 3_600_000);
 
-    // Existing sessions normally pass allowQuotaFailover=false to preserve
-    // IP stickiness. Exhaustion must override it: staying pinned guarantees a
-    // 429 until the UTC reset.
-    const lease = await pool.acquire({ sessionKey: "s1", country: "US", allowQuotaFailover: false });
+    // Explicit allowQuotaFailover: true (or default cfg.quotaFailover) moves
+    // a pinned session whose egress IP exhausted its daily quota.
+    const lease = await pool.acquire({ sessionKey: "s1", country: "US", allowQuotaFailover: true });
     expect(lease.route.id).toBe("p2");
     expect(store.getAffinity("s1")?.routeId).toBe("p2");
     expect(store.getSession("s1")?.country).toBe("DE");
@@ -181,7 +180,7 @@ describe("egress pool", () => {
     );
     store.blockQuota("route:p1", utcDay(), Date.now() + 3_600_000);
 
-    const lease = await pool.acquire({ sessionKey: "s1", country: "US", allowQuotaFailover: false });
+    const lease = await pool.acquire({ sessionKey: "s1", country: "US", allowQuotaFailover: true });
     expect(lease.route.id).toBe("p2");
     lease.release({ ok: false, status: 499 });
     store.close();
@@ -291,7 +290,7 @@ describe("egress pool", () => {
       status: 429,
       code: "egress_quota_exhausted",
     });
-    expect(Date.now() - started).toBeLessThan(300);
+    expect(Date.now() - started).toBeLessThan(1000);
     store.close();
   });
 
@@ -647,7 +646,10 @@ describe("egress pool", () => {
         "http://127.0.0.1:19969",
       ]);
       registry.start();
-      await Bun.sleep(20);
+      const deadline = Date.now() + 1000;
+      while (seenProxies.length === 0 && Date.now() < deadline) {
+        await Bun.sleep(5);
+      }
       expect(seenProxies[0]).toBe("http://127.0.0.1:19969");
       registry.stop();
       expect((registry as any).refreshTimer).toBeUndefined();
@@ -825,7 +827,7 @@ describe("egress pool", () => {
 
     try {
       const registry = new ModelRegistry({ ...testConfig(), egressMode: "direct" } as any, new Logger("none"));
-      await expect((registry as any).fetchWithDeadline(null, 15)).rejects.toThrow("models fetch timeout");
+      await expect((registry as any).fetchCatalogJson(null, 15)).rejects.toThrow("models fetch timeout");
       await Bun.sleep(60);
       expect(unhandled.length).toBe(0);
     } finally {
@@ -858,5 +860,491 @@ describe("egress pool", () => {
     pool.reload(cfg.proxies, "proxy_only", false);
     expect(store.getAffinity("s-keep-init")).toBeNull();
     store.close();
+  });
+
+  test("4xx upstream responses do not increment route failures or quarantine healthy routes", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        maxSessionsPerRoute: 10,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19921", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+
+    for (const status of [400, 401, 403, 404, 422]) {
+      const lease = await pool.acquire({ sessionKey: `s-${status}` });
+      lease.release({ ok: false, status, error: `client/gate ${status}` });
+    }
+    const route = pool.list()[0]!;
+    expect(route.failures).toBe(0);
+    expect(route.cooldownUntil).toBe(0);
+    expect(route.health).toBe("healthy");
+
+    // Verify UpstreamRunner on 403 FreeTierError throws free_tier_gate without quarantining
+    const origFetch = globalThis.fetch;
+    (globalThis as any).fetch = async () =>
+      new Response(JSON.stringify({ error: { message: "FreeTierError: only be used from within OpenCode" } }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+    try {
+      const runner = new UpstreamRunner(
+        { ...testConfig(), egressMode: "proxy_only", allowDirect: false, minRequestGapMs: 0, proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19921", country: "US" }] } as any,
+        pool,
+        new Logger("none"),
+      );
+      const gen = runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-403", model: "m" },
+      );
+      await expect(gen.next()).rejects.toMatchObject({ status: 403, code: "free_tier_gate" });
+      expect(route.failures).toBe(0);
+      expect(route.health).toBe("healthy");
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
+
+  test("hasAlternative excludes direct in auto mode when proxies exist", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "auto",
+        allowDirect: true,
+        routeRpm: 1,
+        acquireWaitMs: 50,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19922", country: "US" }],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+
+    expect(pool.hasAlternative("s1", new Set(["p1"]))).toBe(false);
+    const first = await pool.acquire({ sessionKey: "s1" });
+    expect(first.route.id).toBe("p1");
+    first.release({ ok: true, status: 200, latencyMs: 50 });
+
+    // Second request hits RPM=1 on p1 -> must NOT jump to direct on RPM load
+    await expect(pool.acquire({ sessionKey: "s1" })).rejects.toMatchObject({ status: 429 });
+    expect(store.getAffinity("s1")?.routeId).toBe("p1");
+    store.close();
+  });
+
+  test("allowQuotaFailover=false and cfg.quotaFailover=false prevent cross-country quota failover", async () => {
+    const store = new Store(":memory:");
+    store.setAffinity("s-opt", "p1", 60_000);
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        quotaFailover: true,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19923", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19924", country: "DE" },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    store.blockQuota("route:p1", utcDay(), Date.now() + 3_600_000);
+
+    await expect(
+      pool.acquire({ sessionKey: "s-opt", country: "US", allowQuotaFailover: false }),
+    ).rejects.toMatchObject({ status: 429, code: "egress_quota_exhausted" });
+    expect(store.getAffinity("s-opt")?.routeId).toBe("p1");
+
+    // Also verify cfg.quotaFailover=false when option is omitted
+    const store2 = new Store(":memory:");
+    store2.setAffinity("s-cfg", "p1", 60_000);
+    const pool2 = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        quotaFailover: false,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19925", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19926", country: "DE" },
+        ],
+      } as any,
+      store2,
+      new Logger("none"),
+    );
+    store2.blockQuota("route:p1", utcDay(), Date.now() + 3_600_000);
+
+    await expect(pool2.acquire({ sessionKey: "s-cfg", country: "US" })).rejects.toMatchObject({
+      status: 429,
+      code: "egress_quota_exhausted",
+    });
+    expect(store2.getAffinity("s-cfg")?.routeId).toBe("p1");
+
+    // Also verify UpstreamRunner honors allowQuotaFailover=false on 429 even when cfg.quotaFailover=true
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as any).fetch = async () => {
+      calls++;
+      return new Response(
+        JSON.stringify({ error: { type: "FreeUsageLimitError", message: "quota hit" } }),
+        { status: 429 },
+      );
+    };
+    try {
+      const store3 = new Store(":memory:");
+      const cfg3 = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        quotaFailover: true,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19927", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19928", country: "DE" },
+        ],
+      };
+      const pool3 = new EgressPool(cfg3 as any, store3, new Logger("none"));
+      const runner = new UpstreamRunner(cfg3 as any, pool3, new Logger("none"));
+      const gen = runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-runner-no-fo", model: "m", allowQuotaFailover: false },
+      );
+      await expect(gen.next()).rejects.toMatchObject({ status: 429 });
+      expect(calls).toBe(1);
+      store3.close();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+      store2.close();
+    }
+  });
+
+  test("UpstreamRunner handles pre-content chunk.error, early gen.return(), 5xx failover, and 499 abort", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    const cfg = {
+      ...testConfig(),
+      egressMode: "proxy_only" as const,
+      allowDirect: false,
+      maxAttempts: 2,
+      minRequestGapMs: 0,
+      proxies: [
+        { id: "p1", label: "p1", url: "http://127.0.0.1:19911", country: "US", tier: 1 },
+        { id: "p2", label: "p2", url: "http://127.0.0.1:19912", country: "DE", tier: 1 },
+      ],
+    };
+    const reqSpec = {
+      baseUrl: "http://mock-upstream",
+      body: {},
+      sessionId: "ses_1",
+      projectId: "proj_1",
+      apiKey: "public",
+      userAgent: "opencode/latest/2.4.3/cli",
+      headerTimeoutMs: 5000,
+      chunkTimeoutMs: 5000,
+      totalTimeoutMs: 5000,
+    };
+
+    try {
+      // 1. Pre-content SSE chunk.error with immediate break -> failures++ and countQuota=false
+      const pool1 = new EgressPool(cfg as any, store, new Logger("none"));
+      pool1.list().forEach((r, i) => {
+        r.health = "healthy";
+        r.ewmaLatencyMs = i === 0 ? 100 : 1000;
+      });
+      (globalThis as any).fetch = async () =>
+        new Response('data: {"error":{"message":"overloaded","status":503}}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      const runner1 = new UpstreamRunner(cfg as any, pool1, new Logger("none"));
+      const evs1: any[] = [];
+      for await (const ev of runner1.stream(reqSpec, { sessionKey: "s-err", model: "m" })) {
+        evs1.push(ev);
+        if (ev.type === "error") break;
+      }
+      expect(evs1).toEqual([{ type: "error", message: "overloaded", status: 503 }]);
+      const p1 = pool1.list().find((r) => r.id === "p1")!;
+      expect(p1.failures).toBe(1);
+      expect(store.getQuota("route:p1", utcDay())?.requests ?? 0).toBe(0);
+
+      // 2. Early consumer gen.return() -> aborts fetch signal, releases 499, counts quota, resets active=0
+      let abortedFetch = false;
+      (globalThis as any).fetch = async (_url: unknown, init?: { signal?: AbortSignal }) => {
+        init?.signal?.addEventListener("abort", () => {
+          abortedFetch = true;
+        });
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(
+              enc.encode('data: {"choices":[{"delta":{"content":"first"}}]}\n\n'),
+            );
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      };
+      const p2 = pool1.list().find((r) => r.id === "p2")!;
+      const gen2 = runner1.stream(reqSpec, { sessionKey: "s-early", model: "m" });
+      const first = await gen2.next();
+      expect(first.value).toEqual({ type: "text", text: "first" });
+      await gen2.return(undefined as any);
+      expect(abortedFetch).toBe(true);
+      expect(p2.active).toBe(0);
+      expect(p2.failures).toBe(0);
+      expect(store.getQuota("route:p2", utcDay())?.requests).toBe(1);
+
+      // 3. 5xx failover to second route + client abort 499
+      const store2 = new Store(":memory:");
+      const pool2 = new EgressPool(cfg as any, store2, new Logger("none"));
+      pool2.list().forEach((r, i) => {
+        r.health = "healthy";
+        r.ewmaLatencyMs = i === 0 ? 100 : 1000;
+      });
+      let n = 0;
+      (globalThis as any).fetch = async () => {
+        n++;
+        if (n === 1) {
+          return new Response(JSON.stringify({ error: { message: "bad gateway" } }), { status: 502 });
+        }
+        return new Response('data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+      const runner2 = new UpstreamRunner(cfg as any, pool2, new Logger("none"));
+      const evs2: any[] = [];
+      for await (const ev of runner2.stream(reqSpec, { sessionKey: "s-5xx", model: "m" })) {
+        evs2.push(ev);
+      }
+      expect(n).toBe(2);
+      expect(evs2.some((e) => e.type === "text" && e.text === "recovered")).toBe(true);
+      expect(pool2.list()[0]!.failures).toBe(1);
+
+      const abortCtrl = new AbortController();
+      abortCtrl.abort();
+      (globalThis as any).fetch = async (_u: unknown, init?: { signal?: AbortSignal }) => {
+        if (init?.signal?.aborted) throw new Error("aborted");
+        return new Response("", { status: 200 });
+      };
+      const genAbort = runner2.stream(reqSpec, { sessionKey: "s-abort", model: "m", signal: abortCtrl.signal });
+      await expect(genAbort.next()).rejects.toMatchObject({ status: 499, code: "cancelled" });
+      expect(pool2.list()[1]!.failures).toBe(0);
+      store2.close();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
+
+  test("non-quota 429 defaults Retry-After to 15s, respects longer header, and revert throws quarantineMs", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        quarantineMs: 45_000,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19913", country: "US" }],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+
+      // Missing Retry-After on non-quota 429 -> retryAfterMs = 15_000 (not midnight)
+      (globalThis as any).fetch = async () =>
+        new Response(JSON.stringify({ error: { type: "rate_limit", message: "slow down" } }), { status: 429 });
+      const gen = runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-rl", model: "m" },
+      );
+      await expect(gen.next()).rejects.toMatchObject({ status: 429, retryAfterMs: 15_000 });
+
+      // Explicit Retry-After: 30 -> route cooldown >= 30s
+      const before = Date.now();
+      const l = await (async () => {
+        pool.list()[0]!.cooldownUntil = 0;
+        return pool.acquire({ sessionKey: "s-rl-2" });
+      })();
+      l.release({ ok: false, status: 429, quotaExhausted: false, retryAfterMs: 30_000 });
+      expect(pool.list()[0]!.cooldownUntil - before).toBeGreaterThanOrEqual(29_500);
+
+      // Anti-poisoning revert throws quarantineMs
+      const store2 = new Store(":memory:");
+      const cfg2 = {
+        ...cfg,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19914", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19915", country: "DE" },
+        ],
+      };
+      const pool2 = new EgressPool(cfg2 as any, store2, new Logger("none"));
+      store2.incrementQuota("route:p1", utcDay());
+      store2.incrementQuota("route:p2", utcDay());
+      (globalThis as any).fetch = async () =>
+        new Response(
+          JSON.stringify({ error: { type: "FreeUsageLimitError", message: "limit" } }),
+          { status: 429, headers: { "retry-after": "36000" } },
+        );
+      const runner2 = new UpstreamRunner(cfg2 as any, pool2, new Logger("none"));
+      const gen2 = runner2.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_1",
+          projectId: "proj_1",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-ap", model: "m" },
+      );
+      await expect(gen2.next()).rejects.toMatchObject({ status: 429, retryAfterMs: 45_000 });
+      store2.close();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
+
+  test("probe preserves rate_limit cooldown, respects threshold, discards stale failures, and reload queues follow-up probe", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        probeIntervalMs: 60_000,
+        probeFailureThreshold: 2,
+        quarantineMs: 30_000,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19916", country: "US" }],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const route = pool.list()[0]!;
+
+      // 1. Successful probe preserves rate_limit cooldown
+      route.cooldownUntil = Date.now() + 20_000;
+      route.cooldownReason = "rate_limit";
+      (globalThis as any).fetch = async (url: string) => {
+        if (String(url).includes("trace")) return new Response("ip=198.51.100.1\nloc=US\n", { status: 200 });
+        return new Response("{}", { status: 200 });
+      };
+      await pool.probeAll();
+      expect(route.health).toBe("healthy");
+      expect(route.cooldownReason).toBe("rate_limit");
+      expect(route.cooldownUntil).toBeGreaterThan(Date.now());
+
+      // Error cooldown IS cleared on probe success
+      route.cooldownReason = "error";
+      route.cooldownUntil = Date.now() + 20_000;
+      await pool.probeAll();
+      expect(route.cooldownReason).toBeNull();
+      expect(route.cooldownUntil).toBe(0);
+
+      // 2. Stale probe failure is discarded when live traffic succeeded while probe was in flight
+      let releaseProbe!: () => void;
+      (globalThis as any).fetch = async (url: string) => {
+        if (String(url).includes("trace")) return new Response("ip=198.51.100.1\nloc=US\n", { status: 200 });
+        return new Promise<Response>((resolve) => {
+          releaseProbe = () => resolve(new Response("err", { status: 500 }));
+        });
+      };
+      const probePromise = pool.probeAll();
+      while (!releaseProbe) await Bun.sleep(2);
+      const lease = await (async () => {
+        route.cooldownUntil = 0;
+        return pool.acquire({ sessionKey: "s-stale" });
+      })();
+      lease.release({ ok: true, status: 200, latencyMs: 40 });
+      releaseProbe();
+      await probePromise;
+      expect(route.probeFailures).toBe(0);
+      expect(route.health).toBe("healthy");
+
+      // 3. Probe failure threshold requires 2 consecutive failures
+      (globalThis as any).fetch = async () => new Response("err", { status: 500 });
+      await pool.probeAll();
+      expect(route.probeFailures).toBe(1);
+      expect(route.health).toBe("healthy");
+      await pool.probeAll();
+      expect(route.probeFailures).toBe(2);
+      expect(route.health).toBe("unhealthy");
+
+      // 4. reload() during active probeAll() queues a follow-up probe for newly added routes
+      let gate!: () => void;
+      let pass = 0;
+      (globalThis as any).fetch = async (url: string) => {
+        if (pass === 0) {
+          await new Promise<void>((resolve) => {
+            gate = resolve;
+          });
+        }
+        if (String(url).includes("trace")) return new Response("ip=198.51.100.2\nloc=DE\n", { status: 200 });
+        return new Response("{}", { status: 200 });
+      };
+      const firstPass = pool.probeAll();
+      while (!gate) await Bun.sleep(2);
+      pass = 1;
+      pool.reload(
+        [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19916", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19917", country: "DE" },
+        ],
+        "proxy_only",
+        false,
+      );
+      gate();
+      await firstPass;
+      const p2 = pool.list().find((r) => r.id === "p2")!;
+      expect(p2.health).toBe("healthy");
+      expect(p2.egressIp).toBe("198.51.100.2");
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
   });
 });

@@ -1,5 +1,5 @@
 import type { AppContext } from "../context.ts";
-import { explicitSession, requestId } from "../context.ts";
+import { explicitSession, requestId, trackInflight } from "../context.ts";
 import { toGatewayError, upstreamError } from "../util/errors.ts";
 import { estimateChatTokens } from "../translate/common.ts";
 import { collectEvents } from "../upstream/stream.ts";
@@ -54,6 +54,7 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
     const abort = new AbortController();
     const onReqAbort = () => abort.abort();
     req.signal.addEventListener("abort", onReqAbort, { once: true });
+    if (req.signal.aborted) abort.abort();
     const gen = ctx.runner.stream(upstreamReq, {
       sessionKey: plan.sessionKey,
       model: plan.requestedModel,
@@ -81,34 +82,63 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
     }
 
     const base = sseResponse(
-      async (writer) => {
-        const adapter = new AnthropicStream(plan, writer);
-        let streamError: string | null = null;
-        let streamUsage: TokenUsage | null = null;
-        adapter.start();
-        try {
-          if (!first.done) adapter.onEvent(first.value);
-          for await (const ev of gen) adapter.onEvent(ev);
-          adapter.finish();
-          streamUsage = adapter.getUsage();
-        } catch (err) {
-          streamError = err instanceof Error ? err.message : String(err);
-          if (!abort.signal.aborted) adapter.fail(streamError);
-        } finally {
-          ctx.store.touchSession(plan.sessionKey);
-          ctx.store.logRequest({
-            endpoint: "messages.stream",
-            model: plan.requestedModel,
-            routeId: meta.routeId ?? undefined,
-            status: abort.signal.aborted ? 499 : streamError ? 502 : (meta.status ?? 200),
-            latencyMs: Date.now() - started,
-            tokensIn: streamUsage?.inputTokens,
-            tokensOut: streamUsage?.outputTokens,
-            error: streamError ?? undefined,
-          });
-          req.signal.removeEventListener("abort", onReqAbort);
-        }
-      },
+      (writer) =>
+        trackInflight(
+          ctx,
+          (async () => {
+            const adapter = new AnthropicStream(plan, writer);
+            let streamError: string | null = null;
+            let streamStatus: number | null = null;
+            let streamUsage: TokenUsage | null = null;
+            try {
+              adapter.start();
+              const handleEvent = (ev: UpstreamEvent): boolean => {
+                adapter.onEvent(ev);
+                if (ev.type === "error") {
+                  streamError = ev.message;
+                  streamStatus = 502;
+                  return false;
+                }
+                return true;
+              };
+              const ok = first.done ? true : handleEvent(first.value);
+              if (ok) {
+                for await (const ev of gen) {
+                  if (!handleEvent(ev)) break;
+                }
+              }
+              adapter.finish();
+              if (!streamError) streamUsage = adapter.getUsage();
+            } catch (err) {
+              const e = toGatewayError(err);
+              streamError = e.message;
+              streamStatus = e.status;
+              if (!abort.signal.aborted) {
+                adapter.fail(e.expose ? e.message : "Internal server error");
+              }
+            } finally {
+              await gen.return?.(undefined).catch(() => {});
+              ctx.store.touchSession(plan.sessionKey);
+              ctx.store.logRequest({
+                endpoint: "messages.stream",
+                model: plan.requestedModel,
+                routeId: meta.routeId ?? undefined,
+                status: abort.signal.aborted
+                  ? 499
+                  : streamError
+                    ? streamStatus && streamStatus >= 400
+                      ? streamStatus
+                      : 502
+                    : (meta.status ?? 200),
+                latencyMs: Date.now() - started,
+                tokensIn: streamUsage?.inputTokens,
+                tokensOut: streamUsage?.outputTokens,
+                error: streamError ?? undefined,
+              });
+              req.signal.removeEventListener("abort", onReqAbort);
+            }
+          })(),
+        ),
       { onCancel: () => abort.abort() },
     );
     const headers = applyGatewayHeaders(new Headers(base.headers), ctx, meta, {

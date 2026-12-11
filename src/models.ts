@@ -56,12 +56,17 @@ export class ModelRegistry {
   private models = new Map<string, ModelInfo>();
   private lastRefresh = 0;
   private refreshing: Promise<void> | null = null;
+  private pendingRefresh = false;
+  private activeCtrl: AbortController | null = null;
+  private stopReject: ((err: Error) => void) | null = null;
+  private stopped = false;
   private refreshTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     private readonly cfg: Config,
     private readonly log: Logger,
     private readonly getProxyUrls?: () => string[],
+    private readonly fetchTimeoutMs = 10_000,
   ) {
     for (const id of FALLBACK_FREE_MODELS) {
       this.models.set(id, toModelInfo({ id, name: id, limit: { context: 128_000, output: 32_000 } }));
@@ -73,43 +78,69 @@ export class ModelRegistry {
   }
 
   async refresh(): Promise<void> {
-    if (this.refreshing) return this.refreshing;
-    this.refreshing = this.doRefresh().finally(() => {
+    if (this.refreshing) {
+      this.pendingRefresh = true;
+      return this.refreshing;
+    }
+    this.stopped = false;
+    this.refreshing = (async () => {
+      do {
+        this.pendingRefresh = false;
+        await this.doRefresh();
+      } while (this.pendingRefresh && !this.stopped);
+    })().finally(() => {
       this.refreshing = null;
+      this.pendingRefresh = false;
     });
     return this.refreshing;
   }
 
-  private async fetchWithDeadline(proxyUrl: string | null, timeoutMs = 10_000): Promise<Response> {
+  private async fetchCatalogJson(
+    proxyUrl: string | null,
+    timeoutMs = 10_000,
+  ): Promise<{ ok: true; body: { data?: Array<Record<string, any>> } } | { ok: false; status: number }> {
     const ctrl = new AbortController();
+    this.activeCtrl = ctrl;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
+      this.stopReject = reject;
       timer = setTimeout(() => {
-        ctrl.abort();
+        ctrl.abort(new Error("models fetch timeout"));
         reject(new Error("models fetch timeout"));
       }, timeoutMs);
     });
     try {
-      const req = fetch(this.cfg.upstreamModelsUrl, {
-        headers: {
-          accept: "application/json",
-          authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
-          "user-agent": this.cfg.userAgent,
-          "x-opencode-client": "cli",
-        },
-        ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
-        signal: ctrl.signal,
-      } as any);
-      // Prevent unhandled rejections if the deadline wins and ctrl.abort() rejects req later.
-      req.catch(() => {});
-      return await Promise.race([req, deadline]);
+      const work = (async () => {
+        const res = await fetch(this.cfg.upstreamModelsUrl, {
+          headers: {
+            accept: "application/json",
+            authorization: `Bearer ${this.cfg.upstreamApiKey || "public"}`,
+            "user-agent": this.cfg.userAgent,
+            "x-opencode-client": "cli",
+          },
+          ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
+          signal: ctrl.signal,
+        } as any);
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          return { ok: false as const, status: res.status };
+        }
+        const body = (await res.json()) as { data?: Array<Record<string, any>> };
+        return { ok: true as const, body };
+      })();
+      // Prevent unhandled rejections if the deadline/stop wins and ctrl.abort() rejects work later.
+      work.catch(() => {});
+      return await Promise.race([work, deadline]);
     } finally {
       if (timer) clearTimeout(timer);
+      if (this.activeCtrl === ctrl) this.activeCtrl = null;
+      this.stopReject = null;
     }
   }
 
   private async doRefresh(): Promise<void> {
     try {
+      if (this.stopped) return;
       if (this.cfg.egressMode === "proxy_only" && this.cfg.proxies.length === 0) {
         throw new Error("proxy_only mode has no proxies for model refresh");
       }
@@ -118,27 +149,31 @@ export class ModelRegistry {
       // until one succeeds; `direct` mode deliberately stays direct.
       const configuredProxies =
         this.getProxyUrls?.() ?? this.cfg.proxies.map((p) => p.url);
+      if (this.cfg.egressMode !== "direct" && !this.cfg.allowDirect && configuredProxies.length === 0) {
+        throw new Error("no proxies available and allowDirect is disabled for model refresh");
+      }
       const proxyUrls =
         this.cfg.egressMode !== "direct" && configuredProxies.length > 0
           ? configuredProxies.slice(0, 6)
           : [null];
-      let res: Response | null = null;
+      let body: { data?: Array<Record<string, any>> } | null = null;
       let lastErr: unknown = null;
       for (const proxyUrl of proxyUrls) {
+        if (this.stopped) return;
         try {
-          const attempt = await this.fetchWithDeadline(proxyUrl, 10_000);
+          const attempt = await this.fetchCatalogJson(proxyUrl, this.fetchTimeoutMs);
           if (!attempt.ok) {
             lastErr = new Error(`models endpoint returned ${attempt.status}`);
             continue;
           }
-          res = attempt;
+          body = attempt.body;
           break;
         } catch (err) {
           lastErr = err;
+          if (this.stopped) return;
         }
       }
-      if (!res) throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? "models refresh failed"));
-      const body = (await res.json()) as { data?: Array<Record<string, any>> };
+      if (!body) throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? "models refresh failed"));
       const data = Array.isArray(body.data) ? body.data : [];
       if (data.length === 0) throw new Error("empty model catalog");
       const next = new Map<string, ModelInfo>();
@@ -162,14 +197,19 @@ export class ModelRegistry {
 
   start(): void {
     if (this.refreshTimer) return;
+    this.stopped = false;
     void this.refresh();
     this.refreshTimer = setInterval(() => void this.refresh(), 10 * 60_000);
     this.refreshTimer.unref?.();
   }
 
   stop(): void {
+    this.stopped = true;
+    this.pendingRefresh = false;
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = undefined;
+    this.activeCtrl?.abort(new Error("registry stopped"));
+    this.stopReject?.(new Error("registry stopped"));
   }
 
   all(): ModelInfo[] {
@@ -204,7 +244,6 @@ export class ModelRegistry {
     if (this.cfg.modelFallback && (looksForeign || mapped)) {
       return { requested, upstream: fallback!.id, info: fallback! };
     }
-    if (mapped && fallback) return { requested, upstream: fallback.id, info: fallback };
 
     throw new GatewayError({
       status: 404,

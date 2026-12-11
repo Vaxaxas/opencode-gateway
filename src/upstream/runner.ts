@@ -55,6 +55,7 @@ export class UpstreamRunner {
   ): AsyncGenerator<UpstreamEvent> {
     const meta: UpstreamMeta =
       opts.meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
+    const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
     const maxAttempts = Math.max(1, opts.attempts ?? this.cfg.maxAttempts);
     const maxTotalAttempts = Math.max(maxAttempts, this.pool.routeCount);
     const exclude = new Set<string>();
@@ -72,7 +73,7 @@ export class UpstreamRunner {
           sessionKey: opts.sessionKey,
           requestedModel: opts.model,
           country,
-          allowQuotaFailover: this.cfg.quotaFailover,
+          allowQuotaFailover,
           exclude,
         });
       } catch (err) {
@@ -124,7 +125,9 @@ export class UpstreamRunner {
         if (res.status === 429) {
           const text = await res.text().catch(() => "");
           const parsed = parseErrorBody(text);
-          const retryAfterMs = retryAfterFromHeader(res.headers.get("retry-after"));
+          const rawRetryAfter = res.headers.get("retry-after");
+          const retryAfterMs =
+            !parsed.quota && !rawRetryAfter ? 15_000 : retryAfterFromHeader(rawRetryAfter);
           meta.quotaExhausted = parsed.quota;
           release({
             ok: false,
@@ -154,11 +157,11 @@ export class UpstreamRunner {
                 routes: activeQuotaHits.map((h) => h.route.id),
                 session: opts.sessionKey,
               });
-              throw lastError;
+              throw rateLimited(parsed.message, this.cfg.quarantineMs);
             }
           }
           if (
-            this.cfg.quotaFailover &&
+            allowQuotaFailover &&
             attempt < maxTotalAttempts - 1 &&
             this.pool.hasAlternative(opts.sessionKey, exclude)
           ) {
@@ -221,7 +224,9 @@ export class UpstreamRunner {
 
         let streamError: string | null = null;
         let streamFailed = false;
+        let streamCompleted = false;
         let streamCountQuota = false;
+        let emittedContent = false;
         try {
           for await (const ev of parseChatStream(res, {
             signal: ctrl.signal,
@@ -231,9 +236,13 @@ export class UpstreamRunner {
           })) {
             if (ev.type === "usage") usage = ev.usage;
             if (ev.type === "error") streamError = ev.message;
+            if (ev.type === "text" || ev.type === "reasoning" || ev.type === "tool_start") {
+              emittedContent = true;
+            }
             emittedAny = true;
             yield ev;
           }
+          streamCompleted = true;
         } catch (err) {
           // A 200 followed by HTML, a truncated SSE body, or a broken transport
           // is not a successful completion. Quarantine the egress so the next
@@ -250,7 +259,24 @@ export class UpstreamRunner {
               countQuota: streamCountQuota,
               error: "upstream stream failed",
             });
+          } else if (streamError && !emittedContent) {
+            if (!streamCompleted) ctrl.abort();
+            release({
+              ok: false,
+              status: 502,
+              countQuota: false,
+              error: streamError,
+            });
+          } else if (!streamCompleted && !streamError) {
+            ctrl.abort();
+            release({
+              ok: false,
+              status: 499,
+              countQuota: headersReceived,
+              error: "stream aborted by consumer",
+            });
           } else {
+            if (!streamCompleted) ctrl.abort();
             // The upstream counts a 200 as soon as headers arrive, even if the
             // client disconnects or the stream is truncated.
             release({

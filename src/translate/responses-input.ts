@@ -4,14 +4,16 @@ import type { Store, StoredResponse } from "../store.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, notFound, unsupported } from "../util/errors.ts";
 import { mintResponseItemId } from "../util/ids.ts";
-import { CORE_TOOL_NAMES } from "../identity.ts";
+import { CORE_TOOLS, CORE_TOOL_NAMES } from "../identity.ts";
 import {
   decodeBase64Text,
   deriveSessionKey,
+  ensureJsonArguments,
   firstUserText,
   toolOutputText,
   trimMessages,
 } from "./common.ts";
+import { estimateJsonTokens } from "../util/text.ts";
 
 export interface ResponsesPlan {
   requestedModel: string;
@@ -80,26 +82,40 @@ function imagePart(url: string, detail?: string): Record<string, unknown> {
   };
 }
 
+function parseDataUrl(raw: string): { mime: string; isBase64: boolean; payload: string } | null {
+  if (!/^data:/i.test(raw)) return null;
+  const comma = raw.indexOf(",", 5);
+  if (comma === -1) return null;
+  const meta = raw.slice(5, comma);
+  const payload = raw.slice(comma + 1);
+  const tokens = meta ? meta.split(";").map((t) => t.trim()).filter(Boolean) : [];
+  const first = tokens[0] ?? "";
+  const mime = first && !first.includes("=") && first.toLowerCase() !== "base64"
+    ? first.toLowerCase()
+    : "application/octet-stream";
+  const isBase64 = tokens.some((t) => t.toLowerCase() === "base64");
+  return { mime, isBase64, payload };
+}
+
 function convertFile(part: Record<string, any>, index: number): Record<string, unknown> {
   if (typeof part.file_url === "string" && part.file_url) {
     return { type: "text", text: `[Attached file: ${part.filename ?? part.file_url}]` };
   }
   if (typeof part.file_data === "string") {
-    const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(part.file_data);
-    if (!match) {
+    const parsed = parseDataUrl(part.file_data);
+    if (!parsed) {
       return { type: "text", text: `[Attached file: ${part.filename ?? "file"}]` };
     }
-    const mime = match[1] ?? "application/octet-stream";
-    const isBase64 = !!match[2];
+    const { mime, isBase64, payload } = parsed;
     if (/^text\//.test(mime) || mime === "application/json") {
       let text = "";
       if (isBase64) {
-        text = decodeBase64Text(match[3] ?? "");
+        text = decodeBase64Text(payload);
       } else {
         try {
-          text = decodeURIComponent(match[3] ?? "");
+          text = decodeURIComponent(payload);
         } catch {
-          text = match[3] ?? "";
+          text = payload;
         }
       }
       return { type: "text", text: `[File: ${part.filename ?? "file"}]\n${text}` };
@@ -165,6 +181,7 @@ function convertInput(
     customTools: Set<string>;
     resolveItem: (id: string) => unknown | null;
     baseMessages?: ChatMessage[];
+    visited?: Set<string>;
   },
 ): ConvertResult {
   const messages: ChatMessage[] = [...(opts.baseMessages ?? [])];
@@ -205,11 +222,17 @@ function convertInput(
     items.push(item);
 
     if (item.type === "item_reference") {
-      const resolved = opts.resolveItem(String(item.id ?? ""));
+      const refId = String(item.id ?? "");
+      if (opts.visited?.has(refId)) {
+        throw badRequest(`Circular item_reference '${item.id}'`, `input[${index}]`);
+      }
+      const resolved = opts.resolveItem(refId);
       if (!resolved) {
         throw badRequest(`Unknown item_reference '${item.id}'`, `input[${index}]`);
       }
-      const nested = convertInput([resolved], opts);
+      const nextVisited = new Set(opts.visited);
+      nextVisited.add(refId);
+      const nested = convertInput([resolved], { ...opts, baseMessages: undefined, visited: nextVisited });
       messages.push(...nested.messages);
       continue;
     }
@@ -226,10 +249,16 @@ function convertInput(
     }
 
     if (item.type === "function_call") {
+      const rawArgs =
+        typeof item.arguments === "string"
+          ? item.arguments
+          : item.arguments != null
+            ? JSON.stringify(item.arguments)
+            : "";
       pushAssistantCall({
         id: String(item.call_id ?? item.id ?? mintResponseItemId("call")),
         name: String(item.name ?? ""),
-        arguments: String(item.arguments ?? "{}"),
+        arguments: ensureJsonArguments(rawArgs),
       });
       continue;
     }
@@ -424,10 +453,11 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
   }
 
   const customTools = new Set<string>();
+  const priorInput = prior?.inputItems ?? [];
   const priorOutput = prior?.outputItems ?? [];
   const conversationItems = conversationId ? opts.store.getConversationItems(conversationId) : [];
   const itemIndex = new Map<string, unknown>();
-  for (const item of [...priorOutput, ...conversationItems]) {
+  for (const item of [...priorInput, ...priorOutput, ...conversationItems]) {
     const rec = asRecord(item);
     if (rec && typeof rec.id === "string") itemIndex.set(rec.id, rec);
   }
@@ -457,10 +487,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
 
   const messages: ChatMessage[] = [];
   if (instructions) messages.push({ role: "system", content: instructions });
-  for (const msg of converted.messages) {
-    if (msg.role === "system" && body.previous_response_id) continue;
-    messages.push(msg);
-  }
+  messages.push(...converted.messages);
 
   if (messages.length === 0) {
     throw badRequest("input must contain at least one message", "input");
@@ -493,6 +520,21 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     clientSeed: body.prompt_cache_key ?? body.user ?? body.safety_identifier ?? "",
   });
 
+  let maxToolCalls: number | null = null;
+  if (body.max_tool_calls != null) {
+    const rawMaxToolCalls = body.max_tool_calls;
+    const parsedMaxToolCalls =
+      typeof rawMaxToolCalls === "number"
+        ? rawMaxToolCalls
+        : typeof rawMaxToolCalls === "string" && rawMaxToolCalls.trim() !== ""
+          ? Number(rawMaxToolCalls)
+          : NaN;
+    if (!Number.isInteger(parsedMaxToolCalls) || parsedMaxToolCalls < 0) {
+      throw badRequest("max_tool_calls must be a non-negative integer", "max_tool_calls");
+    }
+    maxToolCalls = parsedMaxToolCalls;
+  }
+
   return {
     requestedModel,
     upstreamModel: resolved.upstream,
@@ -522,7 +564,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     instructions,
     metadata: body.metadata ?? null,
     truncation: body.truncation === "auto" ? "auto" : "disabled",
-    maxToolCalls: body.max_tool_calls == null ? null : Number(body.max_tool_calls),
+    maxToolCalls,
     text,
     raw: body,
     prior,
@@ -531,6 +573,11 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
 
 export function applyTruncation(plan: ResponsesPlan): ChatMessage[] {
   if (plan.truncation !== "auto") return plan.messages;
-  const budget = Math.max(1024, plan.modelInfo.context - plan.maxTokens);
+  const tools =
+    plan.injectedTools.size === 0
+      ? plan.clientTools
+      : [...plan.clientTools, ...CORE_TOOLS.filter((t) => plan.injectedTools.has(t.function.name))];
+  const toolTokens = tools.length > 0 ? estimateJsonTokens(tools) + 8 : 0;
+  const budget = Math.max(1024, plan.modelInfo.context - plan.maxTokens - toolTokens);
   return trimMessages(plan.messages, budget);
 }

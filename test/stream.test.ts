@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseChatStream } from "../src/upstream/stream.ts";
+import { collectEvents, parseChatStream } from "../src/upstream/stream.ts";
 import { readSse } from "../src/util/sse.ts";
 
 function bodyFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
@@ -63,5 +63,31 @@ describe("Chat Completions stream validation", () => {
     const events = await collect(parseChatStream(res, opts));
     expect(events.some((e) => e.type === "text" && e.text === "ok")).toBe(true);
     expect(events.at(-1)).toEqual({ type: "finish", reason: "stop" });
+  });
+
+  test("buffers tool_args until tool_start and adopts late real tool id", async () => {
+    const res = sseResponse([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"a":' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_real", function: { name: "lookup", arguments: "1}" } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    const events = await collect(parseChatStream(res, opts));
+    const startIdx = events.findIndex((e) => e.type === "tool_start");
+    const firstArgIdx = events.findIndex((e) => e.type === "tool_args");
+    expect(startIdx).toBeGreaterThanOrEqual(0);
+    expect(firstArgIdx).toBeGreaterThan(startIdx);
+
+    const collected = collectEvents(events);
+    expect(collected.toolCalls).toEqual([{ id: "call_real", name: "lookup", arguments: '{"a":1}' }]);
+    expect(collected.finishReason).toBe("tool_calls");
+  });
+
+  test("flushes buffered tool_args on stream end even if tool name never arrived", async () => {
+    const res = sseResponse([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", function: { arguments: '{"x":2}' } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    const collected = collectEvents(await collect(parseChatStream(res, opts)));
+    expect(collected.toolCalls).toEqual([{ id: "call_1", name: "", arguments: '{"x":2}' }]);
   });
 });

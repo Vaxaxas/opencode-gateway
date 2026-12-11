@@ -6,7 +6,7 @@ const app = createApp(cfg);
 
 let server: {
   requestIP(req: Request): { address: string } | null;
-  stop(closeActiveConnections?: boolean): void;
+  stop(closeActiveConnections?: boolean): Promise<void> | void;
 };
 server = Bun.serve({
   hostname: cfg.host,
@@ -35,14 +35,19 @@ app.ctx.log.info("listening", {
 });
 
 let closing = false;
-function shutdown(signal: string): void {
+async function shutdown(signal: string): Promise<void> {
   if (closing) return;
   closing = true;
   app.ctx.log.info("shutting down", { signal });
-  server.stop(true);
-  app.close();
-  setTimeout(() => process.exit(0), 50);
+  const drainTimer = setTimeout(() => {
+    void server.stop(true);
+  }, 5000);
+  drainTimer.unref?.();
+  await server.stop(false);
+  clearTimeout(drainTimer);
+  await app.shutdown(5000);
+  process.exit(0);
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));

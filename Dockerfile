@@ -2,8 +2,9 @@ FROM oven/bun:1.3.14
 
 WORKDIR /app
 
-# The gateway has no runtime npm dependencies; Bun's built-ins are enough.
-COPY package.json ./
+# Install runtime dependencies (e.g. socks for scripts/socks5-bridge.ts) without devDependencies.
+COPY package.json bun.lock ./
+RUN bun install --production --frozen-lockfile
 COPY src ./src
 COPY scripts ./scripts
 COPY docs ./docs

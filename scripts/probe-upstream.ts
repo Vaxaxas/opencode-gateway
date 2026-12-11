@@ -1,6 +1,6 @@
 import { loadConfig, maskedProxy } from "../src/config.ts";
 import { probeEgress } from "../src/pool/probe.ts";
-import { buildEnvBlock, buildUpstreamHeaders, CORE_TOOLS } from "../src/identity.ts";
+import { buildEnvBlock, buildUpstreamHeaders, mergeCoreTools } from "../src/identity.ts";
 import { mintProjectId, mintSessionId } from "../src/util/ids.ts";
 
 const cfg = loadConfig();
@@ -47,7 +47,7 @@ if (infer) {
   const body = {
     model: cfg.defaultModel,
     messages,
-    tools: CORE_TOOLS,
+    tools: mergeCoreTools([], cfg).tools,
     tool_choice: "none",
     stream: true,
     stream_options: { include_usage: true },

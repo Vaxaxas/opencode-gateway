@@ -55,7 +55,7 @@ GET /admin/logs?limit=200
 
 ## 修正
 
-- **軟性國家鎖**：先嘗試同國；若同國全部 unhealthy/cooldown，或 pinned IP 的每日 quota 已耗尽，清除 affinity、同國優先找替代，沒有才跨國。RPM/併發滿載仍回 429，不會為了繞瞬時限流而跨國。
+- **軟性國家鎖**：先嘗試同國；若同國全部 unhealthy/cooldown、RPM/併發滿載，或 pinned IP 的每日 quota 已耗盡，且其他國家仍有健康可用節點時，清除 affinity、同國優先找替代，沒有才跨國；只有全部可用出口都在冷卻、滿載或耗盡時才回 429。
 - **Pinned quota failover**：affinity route 的 `quota` 不再直接回 429；立即清除 affinity、排除該 route，改選還有額度的出口。本地 response store 會重放完整 context，所以 `previous_response_id` 跨 IP 仍可解析。
 - **Quota 錯誤碼**：只有在所有候選 route 都沒額度時才回 `429 egress_quota_exhausted`；單一 route 耗尽會先嘗試替代。
 - **Runner quota retry**：上游回 `FreeUsageLimitError` 且池中還有其他可用 route 時，換一次出口；沒有替代才把 429 回給 client。

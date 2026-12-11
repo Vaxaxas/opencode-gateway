@@ -10,12 +10,15 @@ services:
     environment:
       HOST: 0.0.0.0
       DB_PATH: /data/gateway.db
-      PROXY_FILE: /app/proxies.txt
+      PROXY_FILE: /config/proxies.txt
+      ENV_FILE: /config/.env
       OPENCODE_WORKDIR: /workspace
       OPENCODE_PLATFORM: linux
     volumes:
       - ./data:/data
-      - ./proxies.txt:/app/proxies.txt:ro
+      # Mount a config directory instead of single files so a missing proxies.txt
+      # is not created as a host directory and /admin/reload sees .env/proxies.txt edits.
+      - ./config:/config:ro
     security_opt:
       - no-new-privileges:true
     cap_drop:

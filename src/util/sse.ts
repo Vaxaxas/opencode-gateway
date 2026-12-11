@@ -133,28 +133,23 @@ export async function* readSse(
 
       let sep: number;
       while ((sep = buffer.indexOf("\n\n")) !== -1) {
-        const block = buffer.slice(0, sep);
+        const parsed = parseSseBlock(buffer.slice(0, sep));
         buffer = buffer.slice(sep + 2);
-        if (!block.trim()) continue;
-        let event: string | undefined;
-        const dataLines: string[] = [];
-        for (const line of block.split("\n")) {
-          if (line.startsWith(":")) continue;
-          if (line.startsWith("event:")) event = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-        }
-        if (dataLines.length > 0) yield { event, data: dataLines.join("\n") };
+        if (parsed) yield parsed;
       }
     }
 
     buffer += decoder.decode();
     buffer = normalizeSseBuffer(buffer, true);
+    let sep: number;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const parsed = parseSseBlock(buffer.slice(0, sep));
+      buffer = buffer.slice(sep + 2);
+      if (parsed) yield parsed;
+    }
     if (buffer.trim()) {
-      const dataLines = buffer
-        .split("\n")
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trimStart());
-      if (dataLines.length > 0) yield { data: dataLines.join("\n") };
+      const parsed = parseSseBlock(buffer);
+      if (parsed) yield parsed;
     }
   } finally {
     try {
@@ -163,6 +158,18 @@ export async function* readSse(
       // ignore
     }
   }
+}
+
+function parseSseBlock(block: string): WireEvent | null {
+  if (!block.trim()) return null;
+  let event: string | undefined;
+  const dataLines: string[] = [];
+  for (const line of block.split("\n")) {
+    if (line.startsWith(":")) continue;
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  }
+  return dataLines.length > 0 ? { event, data: dataLines.join("\n") } : null;
 }
 
 /**

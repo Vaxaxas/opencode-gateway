@@ -1,4 +1,4 @@
-# One route per line. Format: label|proxy-url|country(optional)
+# One route per line. Format: label|proxy-url|country(optional)|tier(optional, 1=primary, 2+=fallback)
 # The proxy must speak HTTP CONNECT (http:// or https://). Bun does not
 # natively support SOCKS5; front it with a local HTTP CONNECT bridge if needed.
 #

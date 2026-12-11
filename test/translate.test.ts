@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
-import { AnthropicStream, prepareMessages } from "../src/translate/anthropic.ts";
-import { ResponsesStream, prepareResponses } from "../src/translate/responses.ts";
+import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../src/translate/anthropic.ts";
+import { applyTruncation, buildResponse, ResponsesStream, prepareResponses } from "../src/translate/responses.ts";
+import { buildAnthropicChat } from "../src/translate/upstream.ts";
 import { decodeBase64Text, estimateChatTokens, trimMessages } from "../src/translate/common.ts";
-import type { ChatMessage, UpstreamEvent } from "../src/upstream/types.ts";
+import { EMPTY_USAGE, type ChatMessage, type UpstreamEvent } from "../src/upstream/types.ts";
+import { readSse } from "../src/util/sse.ts";
 
 const cfg = { ...loadConfig(), injectCoreTools: false, injectEnvBlock: false };
 const info = {
@@ -182,5 +184,354 @@ describe("base64 text", () => {
   test("decodes UTF-8 instead of Latin-1", () => {
     const encoded = Buffer.from("你好", "utf8").toString("base64");
     expect(decodeBase64Text(encoded)).toBe("你好");
+  });
+});
+
+describe("translation & SSE regression fixes", () => {
+  test("ResponsesStream.finish() retains error after fail()", () => {
+    const out = writer();
+    const stream = new ResponsesStream(responsesPlan(), "resp_fail", out);
+    stream.start();
+    stream.fail("rate limited");
+    const response = stream.finish() as any;
+    expect(response.status).toBe("failed");
+    expect(response.error).toEqual({ code: "upstream_error", message: "rate limited" });
+  });
+
+  test("item_reference does not duplicate baseMessages, resolves prior inputItems, and guards cycles", () => {
+    const mockStore = {
+      getResponse: () => ({
+        id: "resp_1",
+        sessionKey: "s1",
+        context: [{ role: "user", content: "turn1" }, { role: "assistant", content: "ack1" }],
+        inputItems: [{ id: "in_1", type: "message", role: "user", content: [{ type: "input_text", text: "from-input" }] }],
+        outputItems: [],
+      }),
+      getConversationItems: () => [
+        { id: "conv_1", type: "message", role: "user", content: [{ type: "input_text", text: "history" }] },
+      ],
+    } as any;
+
+    const convPlan = prepareResponses(
+      {
+        model: "mock",
+        conversation: "c_1",
+        input: [
+          { type: "item_reference", id: "conv_1" },
+          { type: "message", role: "user", content: "follow-up" },
+        ],
+      },
+      { cfg, registry, store: mockStore, apiKey: "k" },
+    );
+    expect(convPlan.messages).toEqual([
+      { role: "user", content: "history" },
+      { role: "user", content: "history" },
+      { role: "user", content: "follow-up" },
+    ]);
+
+    const prevPlan = prepareResponses(
+      {
+        model: "mock",
+        previous_response_id: "resp_1",
+        input: [{ type: "item_reference", id: "in_1" }],
+      },
+      { cfg, registry, store: mockStore, apiKey: "k" },
+    );
+    expect(prevPlan.messages).toEqual([
+      { role: "user", content: "turn1" },
+      { role: "assistant", content: "ack1" },
+      { role: "user", content: "from-input" },
+    ]);
+
+    const circularStore = {
+      getResponse: () => ({
+        id: "resp_cyc",
+        sessionKey: "s1",
+        context: [],
+        inputItems: [],
+        outputItems: [{ id: "a", type: "item_reference" }],
+      }),
+      getConversationItems: () => [],
+    } as any;
+    expect(() =>
+      prepareResponses(
+        { model: "mock", previous_response_id: "resp_cyc", input: [{ type: "item_reference", id: "a" }] },
+        { cfg, registry, store: circularStore, apiKey: "k" },
+      ),
+    ).toThrow("Circular item_reference");
+  });
+
+  test("Anthropic document block is preserved alongside text/image blocks", () => {
+    const plan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Summarize:" },
+              { type: "document", title: "notes", source: { type: "text", media_type: "text/plain", data: "hello doc" } },
+            ],
+          },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(plan.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Summarize:" },
+          { type: "text", text: "[Document: notes]\nhello doc" },
+        ],
+      },
+    ]);
+  });
+
+  test("Responses input_file parses parameterized data URLs and rejects parameterized PDFs", () => {
+    const b64 = Buffer.from("你好", "utf8").toString("base64");
+    const plan = prepareResponses(
+      {
+        model: "mock",
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_file",
+                filename: "hello.txt",
+                file_data: `data:text/plain;charset=utf-8;base64,${b64}`,
+              },
+            ],
+          },
+        ],
+      },
+      { cfg, registry, store: {} as any, apiKey: "k" },
+    );
+    expect(plan.messages).toEqual([{ role: "user", content: "[File: hello.txt]\n你好" }]);
+
+    expect(() =>
+      prepareResponses(
+        {
+          model: "mock",
+          input: [
+            {
+              type: "message",
+              role: "user",
+              content: [
+                {
+                  type: "input_file",
+                  filename: "doc.pdf",
+                  file_data: "data:application/pdf;name=doc.pdf;base64,JVBERi0=",
+                },
+              ],
+            },
+          ],
+        },
+        { cfg, registry, store: {} as any, apiKey: "k" },
+      ),
+    ).toThrow("not supported");
+  });
+
+  test("previous_response_id preserves current-turn developer/system input messages", () => {
+    const mockStore = {
+      getResponse: () => ({
+        id: "resp_prev",
+        sessionKey: "s1",
+        context: [{ role: "system", content: "old" }, { role: "user", content: "hi" }],
+        inputItems: [],
+        outputItems: [],
+      }),
+      getConversationItems: () => [],
+    } as any;
+    const plan = prepareResponses(
+      {
+        model: "mock",
+        previous_response_id: "resp_prev",
+        input: [
+          { role: "developer", content: "new rule" },
+          { role: "user", content: "next" },
+        ],
+      },
+      { cfg, registry, store: mockStore, apiKey: "k" },
+    );
+    expect(plan.messages).toEqual([
+      { role: "user", content: "hi" },
+      { role: "system", content: "new rule" },
+      { role: "user", content: "next" },
+    ]);
+  });
+
+  test("fallback output_tokens counts non-injected tool call arguments", () => {
+    const aPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ name: "calc", input_schema: { type: "object" } }],
+      },
+      { cfg: { ...cfg, injectCoreTools: true }, registry, apiKey: "k" },
+    );
+    const aMsg = buildAnthropicMessage({
+      plan: aPlan,
+      text: "",
+      reasoning: "",
+      toolCalls: [
+        { id: "c1", name: "calc", arguments: '{"expression":"1234567890123456"}' },
+        { id: "c2", name: "read", arguments: '{"path":"/secret"}' },
+      ],
+      finishReason: "tool_calls",
+      usage: { ...EMPTY_USAGE },
+      id: "msg_1",
+    }) as any;
+    expect(aMsg.usage.output_tokens).toBeGreaterThan(0);
+
+    const rPlan = responsesPlan();
+    const rResp = buildResponse({
+      plan: rPlan,
+      id: "resp_1",
+      createdAt: 1,
+      text: "",
+      reasoning: "",
+      toolCalls: [{ id: "c1", name: "f", arguments: '{"payload":"abcdef1234567890"}' }],
+      finishReason: "tool_calls",
+      usage: { ...EMPTY_USAGE },
+    }) as any;
+    expect(rResp.usage.output_tokens).toBeGreaterThan(0);
+    expect(rResp.usage.total_tokens).toBe(rResp.usage.input_tokens + rResp.usage.output_tokens);
+  });
+
+  test("context trimming accounts for tool schema token budget", () => {
+    const bigTools = [
+      {
+        type: "function",
+        name: "huge_tool",
+        description: "x".repeat(4800),
+        parameters: { type: "object", properties: { a: { type: "string", description: "y".repeat(2000) } } },
+      },
+    ];
+    const smallRegistry = {
+      resolve: () => ({ requested: "mock", upstream: "mock", info: { ...info, context: 3600, output: 512 } }),
+    } as any;
+    const oldUser = "old ".repeat(600); // ~600 tokens
+    const oldReply = "reply ".repeat(1000); // ~1500 tokens
+    const rPlan = prepareResponses(
+      {
+        model: "mock",
+        max_output_tokens: 512,
+        truncation: "auto",
+        tools: bigTools,
+        input: [
+          { role: "user", content: oldUser },
+          { role: "assistant", content: oldReply },
+          { role: "user", content: "latest" },
+        ],
+      },
+      { cfg, registry: smallRegistry, store: {} as any, apiKey: "k" },
+    );
+    const trimmedResp = applyTruncation(rPlan);
+    expect(trimmedResp).toEqual([{ role: "user", content: "latest" }]);
+
+    const aPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 512,
+        tools: [{ name: "huge_tool", description: "x".repeat(4800), input_schema: { type: "object", properties: { a: { type: "string", description: "y".repeat(2000) } } } }],
+        messages: [
+          { role: "user", content: oldUser },
+          { role: "assistant", content: oldReply },
+          { role: "user", content: "latest" },
+        ],
+      },
+      { cfg, registry: smallRegistry, apiKey: "k" },
+    );
+    const chatBody = buildAnthropicChat(aPlan, cfg) as any;
+    expect(chatBody.messages).toEqual([{ role: "user", content: "latest" }]);
+  });
+
+  test("validates max_tool_calls and normalizes empty/object function_call arguments", () => {
+    for (const bad of [-1, 1.5, "abc", "", true]) {
+      expect(() =>
+        prepareResponses({ model: "mock", input: "hi", max_tool_calls: bad }, { cfg, registry, store: {} as any, apiKey: "k" }),
+      ).toThrow("max_tool_calls");
+    }
+
+    const plan = prepareResponses(
+      {
+        model: "mock",
+        max_tool_calls: 0,
+        input: [
+          { type: "function_call", call_id: "c1", name: "f", arguments: "" },
+          { type: "function_call", call_id: "c2", name: "f", arguments: { a: 1 } },
+        ],
+      },
+      { cfg, registry, store: {} as any, apiKey: "k" },
+    );
+    expect(plan.maxToolCalls).toBe(0);
+    expect(plan.messages[0]?.tool_calls?.map((c) => c.function.arguments)).toEqual(["{}", '{"a":1}']);
+
+    const out = writer();
+    const stream = new ResponsesStream(responsesPlan(), "resp_empty_args", out);
+    stream.start();
+    stream.onEvent({ type: "tool_start", index: 0, id: "call_empty", name: "f" });
+    stream.onEvent({ type: "finish", reason: "tool_calls" });
+    stream.finish();
+    const argsDone = out.sent.find((e: any) => e.data.type === "response.function_call_arguments.done");
+    expect(argsDone?.data.arguments).toBe("{}");
+  });
+
+  test("readSse splits trailing CRLF frames at EOF, preserves event:, and enforces timeouts", async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(encoder.encode('event: ping\ndata: {"n":1}\r\r'));
+        ctrl.close();
+      },
+    });
+    const events: Array<{ event?: string; data: string }> = [];
+    for await (const ev of readSse(body, { chunkTimeoutMs: 1000, totalTimeoutMs: 5000 })) {
+      events.push(ev);
+    }
+    expect(events).toEqual([{ event: "ping", data: '{"n":1}' }]);
+
+    const eofSplitBody = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        // Single chunk ending with \n\r? No, split across chunk or decoder flush:
+        // when chunk 1 ends with \r and chunk 2 adds \ndata:..., the first \r becomes \n
+        // and chunk 2 without trailing \n\n leaves the second event for EOF flush with event:.
+        ctrl.enqueue(encoder.encode('event: first\ndata: {"n":1}\r\n\r'));
+        ctrl.enqueue(encoder.encode('\nevent: second\ndata: {"n":2}'));
+        ctrl.close();
+      },
+    });
+    const eofEvents: Array<{ event?: string; data: string }> = [];
+    for await (const ev of readSse(eofSplitBody, { chunkTimeoutMs: 1000, totalTimeoutMs: 5000 })) {
+      eofEvents.push(ev);
+    }
+    expect(eofEvents).toEqual([
+      { event: "first", data: '{"n":1}' },
+      { event: "second", data: '{"n":2}' },
+    ]);
+
+    let aborted = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start() {},
+    });
+    await expect(
+      (async () => {
+        for await (const _ of readSse(stalled, {
+          chunkTimeoutMs: 25,
+          totalTimeoutMs: 500,
+          abort: () => {
+            aborted = true;
+          },
+        })) {
+          // noop
+        }
+      })(),
+    ).rejects.toThrow("upstream chunk timeout");
+    expect(aborted).toBe(true);
   });
 });

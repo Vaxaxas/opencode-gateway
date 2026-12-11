@@ -94,8 +94,8 @@ opencode --version
 - **同一個 IP 不要同時跑太多 session**：`ISOLATION_MODE=strict`（1 session / 1 併發）最保守；`balanced` 最多 8 sessions / 2 併發。
 - **額度切換**：不設本地日上限；每個 IP 跑到上游實際回 `429 FreeUsageLimitError` 時才停用到 UTC 重置並自動切換下一個可用出口。
 - **RPM 與間隔**：`ROUTE_RPM=10`、`MIN_REQUEST_GAP_MS=150`。Coding agent 的 tool loop 可能短時間多發；如果經常撞 RPM，分散到更多 IP，而不是提高單 IP RPM。
-- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話優先留在同一國；只有原本節點被判定 unhealthy、pinned IP 當日 quota 耗尽，且同國沒有替代時，才跨國 failover。不要在正常情況下為了繞 RPM 任意換國。
-- **429 不重試**：`Retry-After` 是給你的；重試只會增加失敗紀錄。Gateway 已把 IP 停到重置。唯一的例外是 pinned IP 的每日額度確定耗尽：Gateway 會把該對話移到還有額度的乾淨 IP 一次，並重放完整 context，而不是在原 IP 上重試。
+- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話優先留在同一國；若原本節點 unhealthy、pinned IP 當日 quota 耗盡，或遇到瞬時 RPM/併發背壓且同國沒有替代時，會清除 affinity 並跨國 failover，避免卡在單一擁擠節點。
+- **429 不重試原 IP**：`Retry-After` 是給你的；在原 IP 硬試只會增加失敗紀錄。Gateway 會依 `Retry-After` 停用該 IP（quota 429 停到重置；rate-limit 429 短冷卻 15 秒），並在 `QUOTA_FAILOVER=1` 且仍有可用出口時清除 affinity、改派到下一個最低延遲可用節點（必要時跨國，並以本地 context 重放對話）。
 - **新 IP 暖機**：第一個請求用小一點的 prompt / 少量 output；不要一上線就打 32k 輸出或平行 10 個 session。
 - **Proxy 去重**：用 `verify-proxies` 確認 `egressKey` 不重複；同一個 `/64` 的多個 address 共用 quota。
 - **不要公開 gateway**：沒有 API key 的公開端點會被人打到爆，你的 IP 會先被 flag。
@@ -103,7 +103,7 @@ opencode --version
 ### 3.2 不要做
 
 - 不要用公開 proxy 清單、免費 proxy、已被大量掃描的 datacenter IP。
-- 不要在每次 429（尤其是 RPM/併發）時立刻換一個新 IP 重試同一個 session；那是最像濫用的模式之一。只有 pinned IP 的每日 quota 確定耗尽時，才允許移動一次並重放完整 context。
+- 不要在每次 429 時對同一個被限流的 IP 連續硬試；Gateway 會先將該 IP 冷卻或停用，再視可用池情況轉移至下一個低延遲乾淨出口。
 - 不要在同一個 IP 上開幾十個 session 平行跑。
 - 不要每次 request 都換 `x-opencode-session`；session ID 應該跟著對話。
 - 不要用 Node/curl 直接打上游來「測試」；用 gateway 的 `scripts/probe-upstream.ts`，它會帶完整 fingerprint。
@@ -169,7 +169,7 @@ MAX_SESSIONS_PER_ROUTE=100
 2. 確認 gateway 是用 Bun 跑，不是 Node。
 3. 確認 `INJECT_ENV_BLOCK=1`、`INJECT_CORE_TOOLS=1`。
 4. 用 `bun run probe -- --infer` 看上游回應；它會帶完整 fingerprint。
-5. 若版本已最新仍 403，可能是上游 gate 改了；需要重新 capture OpenCode 的請求（見 `docs/CAPTURE.md` 如果你之後補上）並更新 identity。
+5. 若版本已最新仍 403，可能是上游 gate 改了；需要重新 capture OpenCode 的請求（見 [docs/CAPTURE.md](CAPTURE.md)）並更新 identity。
 
 ### 429 `FreeUsageLimitError`
 
@@ -180,7 +180,7 @@ MAX_SESSIONS_PER_ROUTE=100
 
 ### 429 但沒有 quota 字樣
 
-1. 可能是 per-minute/provider rate limit；gateway 會短冷卻 15 秒。
+1. 可能是 per-minute/provider rate limit；gateway 會短冷卻 15 秒，並在有其他可用出口時自動轉移（只有全部可用出口都在冷卻或滿載時才回 429）。
 2. 降低 `ROUTE_RPM` 或增加 route。
 3. 看上游 body 的 `error.type`；若是 `FreeUsageLimitError`，走上面的流程。
 

@@ -1,5 +1,5 @@
 import type { AppContext } from "../context.ts";
-import { explicitSession, requestId } from "../context.ts";
+import { explicitSession, requestId, trackInflight } from "../context.ts";
 import { mintResponseId } from "../util/ids.ts";
 import { badRequest, notFound, toGatewayError, upstreamError } from "../util/errors.ts";
 import { estimateChatTokens } from "../translate/common.ts";
@@ -138,7 +138,7 @@ function responseHeaders(
 export async function handleResponses(req: Request, ctx: AppContext, body: Record<string, any>): Promise<Response> {
   const rid = requestId();
   const started = Date.now();
-  const apiKey = extractApiKey(req) || "anonymous";
+  const apiKey = extractApiKey(req, true) || "anonymous";
   let plan: ResponsesPlan;
   try {
     plan = prepareResponses(body, {
@@ -148,14 +148,13 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       apiKey,
       explicitSession: explicitSession(req),
     });
+    if (plan.background && !plan.store) {
+      throw badRequest("background responses require store=true", "store");
+    }
   } catch (err) {
     const e = toGatewayError(err);
     ctx.store.logRequest({ endpoint: "responses", status: e.status, error: e.message });
     throw e;
-  }
-
-  if (plan.background && !plan.store) {
-    throw badRequest("background responses require store=true", "store");
   }
 
   if (plan.background) {
@@ -183,54 +182,59 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     });
     const ctrl = new AbortController();
     ctx.background.set(id, ctrl);
-    void (async () => {
-      const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
-      let logError: string | undefined;
-      let bgUsage: TokenUsage | null = null;
-      try {
-        ctx.store.patchResponse(id, { status: "in_progress", response: { ...envelope, status: "in_progress" } });
-        const result = await execute(ctx, plan, ctrl.signal, meta, {
-          id,
-          createdAt,
-          allowQuotaFailover: ctx.cfg.quotaFailover,
-          skipPersist: true,
-        });
-        const current = ctx.store.getResponse(id);
-        if (!ctrl.signal.aborted && current?.status !== "cancelled") {
-          bgUsage = result.result.usage;
-          persist(ctx, plan, result.response, result.result, createdAt, String(result.response.status));
-        }
-      } catch (err) {
-        const e = toGatewayError(err);
-        logError = e.message;
-        const current = ctx.store.getResponse(id);
-        if (!ctrl.signal.aborted && current?.status !== "cancelled") {
-          const failed = {
-            ...(current?.response ?? envelope),
-            status: "failed",
-            error: { code: e.code ?? "internal_error", message: e.message },
-          };
-          ctx.store.patchResponse(id, {
-            status: "failed",
-            response: failed,
-            completedAt: Math.floor(Date.now() / 1000),
+    void trackInflight(
+      ctx,
+      (async () => {
+        const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
+        let logError: string | undefined;
+        let logStatus: number | null = null;
+        let bgUsage: TokenUsage | null = null;
+        try {
+          ctx.store.patchResponse(id, { status: "in_progress", response: { ...envelope, status: "in_progress" } });
+          const result = await execute(ctx, plan, ctrl.signal, meta, {
+            id,
+            createdAt,
+            allowQuotaFailover: ctx.cfg.quotaFailover,
+            skipPersist: true,
           });
-          ctx.log.warn("background response failed", { id, error: e.message });
+          const current = ctx.store.getResponse(id);
+          if (!ctrl.signal.aborted && current?.status !== "cancelled") {
+            bgUsage = result.result.usage;
+            persist(ctx, plan, result.response, result.result, createdAt, String(result.response.status));
+          }
+        } catch (err) {
+          const e = toGatewayError(err);
+          logError = e.message;
+          logStatus = e.status;
+          const current = ctx.store.getResponse(id);
+          if (!ctrl.signal.aborted && current?.status !== "cancelled") {
+            const failed = {
+              ...(current?.response ?? envelope),
+              status: "failed",
+              error: { code: e.code ?? "internal_error", message: e.message },
+            };
+            ctx.store.patchResponse(id, {
+              status: "failed",
+              response: failed,
+              completedAt: Math.floor(Date.now() / 1000),
+            });
+            ctx.log.warn("background response failed", { id, error: e.message });
+          }
+        } finally {
+          ctx.background.delete(id);
+          ctx.store.logRequest({
+            endpoint: "responses.background",
+            model: plan.requestedModel,
+            routeId: meta.routeId ?? undefined,
+            status: ctrl.signal.aborted ? 499 : logStatus ?? (meta.status ?? 200),
+            latencyMs: Date.now() - started,
+            tokensIn: bgUsage?.inputTokens ?? 0,
+            tokensOut: bgUsage?.outputTokens ?? 0,
+            error: ctrl.signal.aborted ? "cancelled" : logError,
+          });
         }
-      } finally {
-        ctx.background.delete(id);
-        ctx.store.logRequest({
-          endpoint: "responses.background",
-          model: plan.requestedModel,
-          routeId: meta.routeId ?? undefined,
-          status: ctrl.signal.aborted ? 499 : logError ? (meta.status && meta.status >= 400 ? meta.status : 500) : (meta.status ?? 200),
-          latencyMs: Date.now() - started,
-          tokensIn: bgUsage?.inputTokens ?? 0,
-          tokensOut: bgUsage?.outputTokens ?? 0,
-          error: ctrl.signal.aborted ? "cancelled" : logError,
-        });
-      }
-    })();
+      })(),
+    );
     return new Response(JSON.stringify(envelope), {
       status: 200,
       headers: responseHeaders(ctx, { routeId: null, status: 200, attempts: 0, quotaExhausted: false }, rid),
@@ -245,6 +249,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     const abort = new AbortController();
     const onReqAbort = () => abort.abort();
     req.signal.addEventListener("abort", onReqAbort, { once: true });
+    if (req.signal.aborted) abort.abort();
 
     const upstreamReq = buildUpstreamRequest(ctx, session, buildResponsesChat(plan, ctx.cfg));
     const gen = ctx.runner.stream(upstreamReq, {
@@ -276,43 +281,72 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     }
 
     const base = sseResponse(
-      async (writer) => {
-        const adapter = new ResponsesStream(plan, id, writer);
-        let streamError: string | null = null;
-        let streamUsage: { inputTokens: number; outputTokens: number } | null = null;
-        adapter.start();
-        try {
-          if (!first.done) adapter.onEvent(first.value);
-          for await (const ev of gen) adapter.onEvent(ev);
-          const response = adapter.finish();
-          const result = adapter.getResult();
-          const respUsage = response.usage as Record<string, number> | undefined;
-          streamUsage = {
-            inputTokens: result.usage.inputTokens || Number(respUsage?.input_tokens ?? 0),
-            outputTokens: result.usage.outputTokens || Number(respUsage?.output_tokens ?? 0),
-          };
-          persist(ctx, plan, response, {
-            text: result.text,
-            toolCalls: result.toolCalls,
-            usage: result.usage,
-          }, createdAt, String(response.status));
-        } catch (err) {
-          streamError = err instanceof Error ? err.message : String(err);
-          if (!abort.signal.aborted) adapter.fail(streamError);
-        } finally {
-          ctx.store.logRequest({
-            endpoint: "responses.stream",
-            model: plan.requestedModel,
-            routeId: meta.routeId ?? undefined,
-            status: abort.signal.aborted ? 499 : streamError ? 502 : (meta.status ?? 200),
-            latencyMs: Date.now() - started,
-            tokensIn: streamUsage?.inputTokens,
-            tokensOut: streamUsage?.outputTokens,
-            error: streamError ?? undefined,
-          });
-          req.signal.removeEventListener("abort", onReqAbort);
-        }
-      },
+      (writer) =>
+        trackInflight(
+          ctx,
+          (async () => {
+            const adapter = new ResponsesStream(plan, id, writer);
+            let streamError: string | null = null;
+            let streamStatus: number | null = null;
+            let streamUsage: { inputTokens: number; outputTokens: number } | null = null;
+            try {
+              adapter.start();
+              const handleEvent = (ev: UpstreamEvent): boolean => {
+                adapter.onEvent(ev);
+                if (ev.type === "error") {
+                  streamError = ev.message;
+                  streamStatus = 502;
+                  return false;
+                }
+                return true;
+              };
+              const ok = first.done ? true : handleEvent(first.value);
+              if (ok) {
+                for await (const ev of gen) {
+                  if (!handleEvent(ev)) break;
+                }
+              }
+              const response = adapter.finish();
+              const result = adapter.getResult();
+              const respUsage = response.usage as Record<string, number> | undefined;
+              streamUsage = {
+                inputTokens: result.usage.inputTokens || Number(respUsage?.input_tokens ?? 0),
+                outputTokens: result.usage.outputTokens || Number(respUsage?.output_tokens ?? 0),
+              };
+              persist(ctx, plan, response, {
+                text: result.text,
+                toolCalls: result.toolCalls,
+                usage: result.usage,
+              }, createdAt, String(response.status));
+            } catch (err) {
+              const e = toGatewayError(err);
+              streamError = e.message;
+              streamStatus = e.status;
+              if (!abort.signal.aborted) {
+                adapter.fail(e.expose ? e.message : "Internal server error");
+              }
+            } finally {
+              await gen.return?.(undefined).catch(() => {});
+              ctx.store.logRequest({
+                endpoint: "responses.stream",
+                model: plan.requestedModel,
+                routeId: meta.routeId ?? undefined,
+                status: abort.signal.aborted
+                  ? 499
+                  : streamError
+                    ? streamStatus && streamStatus >= 400
+                      ? streamStatus
+                      : 502
+                    : (meta.status ?? 200),
+                latencyMs: Date.now() - started,
+                tokensIn: streamUsage?.inputTokens,
+                tokensOut: streamUsage?.outputTokens,
+                error: streamError ?? undefined,
+              });
+              req.signal.removeEventListener("abort", onReqAbort);
+            }
+          })(),
+        ),
       { onCancel: () => abort.abort() },
     );
     const headers = applyGatewayHeaders(new Headers(base.headers), ctx, meta, {
@@ -371,6 +405,14 @@ export async function handleDeleteResponse(id: string, ctx: AppContext): Promise
 export async function handleCancelResponse(id: string, ctx: AppContext): Promise<Response> {
   const stored = ctx.store.getResponse(id);
   if (!stored || !stored.response) throw notFound(`Response '${id}' not found`);
+  if (stored.status === "cancelled") {
+    return new Response(JSON.stringify(stored.response), {
+      headers: { "content-type": "application/json; charset=utf-8", "x-request-id": requestId() },
+    });
+  }
+  if (stored.status !== "queued" && stored.status !== "in_progress") {
+    throw badRequest(`Cannot cancel response with status '${stored.status}'`);
+  }
   const response = { ...stored.response, status: "cancelled" };
   ctx.store.patchResponse(id, { status: "cancelled", response, completedAt: Math.floor(Date.now() / 1000) });
   ctx.background.get(id)?.abort();
@@ -393,7 +435,7 @@ export async function handleInputItems(id: string, ctx: AppContext): Promise<Res
 }
 
 export async function handleInputTokens(req: Request, ctx: AppContext, body: Record<string, any>): Promise<Response> {
-  const apiKey = extractApiKey(req) || "anonymous";
+  const apiKey = extractApiKey(req, true) || "anonymous";
   const plan = prepareResponses({ ...body, stream: false, background: false, store: false }, {
     cfg: ctx.cfg,
     registry: ctx.registry,

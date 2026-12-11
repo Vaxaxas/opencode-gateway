@@ -1,4 +1,4 @@
-import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import type { Config } from "./config.ts";
 import { loadConfig } from "./config.ts";
 import { Logger } from "./util/log.ts";
@@ -7,7 +7,7 @@ import { EgressPool } from "./pool/pool.ts";
 import { ModelRegistry } from "./models.ts";
 import { UpstreamRunner } from "./upstream/runner.ts";
 import type { AppContext } from "./context.ts";
-import { requestId } from "./context.ts";
+import { requestId, trackInflight } from "./context.ts";
 import { GatewayError, errorResponse, toGatewayError, unauthorized } from "./util/errors.ts";
 import {
   handleCancelResponse,
@@ -23,9 +23,8 @@ import { extractApiKey } from "./routes/shared.ts";
 import { renderAdminConsoleHtml } from "./admin-ui.ts";
 
 function timingSafeEqual(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  if (left.length !== right.length) return false;
+  const left = createHash("sha256").update(a).digest();
+  const right = createHash("sha256").update(b).digest();
   return nodeTimingSafeEqual(left, right);
 }
 
@@ -106,6 +105,7 @@ export class App {
       runner,
       log,
       background: new Map(),
+      inflight: new Set(),
       startedAt: Date.now(),
     };
     pool.start();
@@ -140,6 +140,28 @@ export class App {
     this.ctx.store.close();
   }
 
+  async shutdown(drainMs = 5000): Promise<void> {
+    clearInterval(this.cleanupTimer);
+    this.ctx.registry.stop();
+    this.ctx.pool.stop();
+    for (const ctrl of this.ctx.background.values()) {
+      ctrl.abort();
+    }
+    this.ctx.background.clear();
+    const pending = [...this.ctx.inflight];
+    if (pending.length > 0 && drainMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, drainMs);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    this.ctx.store.close();
+  }
+
   private authenticate(req: Request): void {
     const { cfg } = this.ctx;
     const key = extractApiKey(req, true);
@@ -165,11 +187,21 @@ export class App {
     if (!timingSafeEqual(token, supplied)) throw unauthorized("Invalid admin token");
   }
 
-  private corsHeaders(req: Request): Record<string, string> {
+  private corsHeaders(req: Request, path = new URL(req.url).pathname): Record<string, string> {
     const cfg = this.ctx.cfg;
+    if (!cfg.corsOrigin) return {};
+    const isAdminPath =
+      path === "/admin" || path === "/console" || path.startsWith("/admin/") || path.startsWith("/console/");
+    const disallowWildcard =
+      isAdminPath || (path.startsWith("/v1/") && cfg.apiKeys.length === 0 && cfg.allowNoAuth);
     const origin = req.headers.get("origin") ?? "";
-    const allow =
-      cfg.corsOrigin === "*" ? "*" : cfg.corsOrigin.split(",").map((s) => s.trim()).includes(origin) ? origin : "";
+    let allow = "";
+    if (cfg.corsOrigin === "*") {
+      allow = disallowWildcard ? "" : "*";
+    } else {
+      const allowed = cfg.corsOrigin.split(",").map((s) => s.trim()).filter(Boolean);
+      if (origin && allowed.includes(origin)) allow = origin;
+    }
     if (!allow) return {};
     return {
       "access-control-allow-origin": allow,
@@ -183,9 +215,9 @@ export class App {
     };
   }
 
-  private withCors(req: Request, res: Response): Response {
+  private withCors(req: Request, res: Response, path?: string): Response {
     const headers = new Headers(res.headers);
-    for (const [k, v] of Object.entries(this.corsHeaders(req))) headers.set(k, v);
+    for (const [k, v] of Object.entries(this.corsHeaders(req, path))) headers.set(k, v);
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   }
 
@@ -194,7 +226,11 @@ export class App {
     return req.headers.get("anthropic-version") ? "anthropic" : "openai";
   }
 
-  async fetch(req: Request, remoteIp?: string): Promise<Response> {
+  fetch(req: Request, remoteIp?: string): Promise<Response> {
+    return trackInflight(this.ctx, this.handleFetch(req, remoteIp));
+  }
+
+  private async handleFetch(req: Request, remoteIp?: string): Promise<Response> {
     const rid = requestId();
     const url = new URL(req.url);
     const path = url.pathname;

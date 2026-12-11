@@ -33,7 +33,8 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
     });
   }
   if (input.text) content.push({ type: "text", text: input.text });
-  for (const call of input.toolCalls.filter((c) => !input.plan.injectedTools.has(c.name))) {
+  const acceptedCalls = input.toolCalls.filter((c) => !input.plan.injectedTools.has(c.name));
+  for (const call of acceptedCalls) {
     let parsed: unknown = {};
     try {
       parsed = JSON.parse(call.arguments || "{}");
@@ -45,13 +46,14 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
   }
   if (content.length === 0) content.push({ type: "text", text: "" });
 
+  const toolTokens = acceptedCalls.reduce((n, c) => n + estimateTokens(c.arguments), 0);
   const usage =
     input.usage.inputTokens || input.usage.outputTokens
       ? input.usage
       : {
           ...EMPTY_USAGE,
           inputTokens: estimateChatTokens(input.plan.messages, input.plan.clientTools) + estimateTokens(input.plan.system ?? ""),
-          outputTokens: estimateTokens(input.text) + estimateTokens(input.reasoning),
+          outputTokens: estimateTokens(input.text) + estimateTokens(input.reasoning) + toolTokens,
           totalTokens: 0,
         };
 

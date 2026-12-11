@@ -29,6 +29,10 @@ export function applyReloadableConfig(target: Config, next: Config): void {
   target.freeModelsOnly = next.freeModelsOnly;
 }
 
+function promLabel(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+}
+
 export function handleMetrics(ctx: AppContext): Response {
   const stats = ctx.pool.stats() as any;
   const lines = [
@@ -40,7 +44,7 @@ export function handleMetrics(ctx: AppContext): Response {
     `opencode_gateway_models ${ctx.registry.size}`,
   ];
   for (const route of stats.routes ?? []) {
-    const labels = `route="${route.id}",country="${route.country ?? ""}"`;
+    const labels = `route="${promLabel(String(route.id))}",country="${promLabel(String(route.country ?? ""))}"`;
     lines.push(`opencode_gateway_route_requests_today{${labels}} ${route.requestsToday}`);
     lines.push(`opencode_gateway_route_blocked{${labels}} ${route.blockedUntil ? 1 : 0}`);
     lines.push(`opencode_gateway_route_active{${labels}} ${route.active}`);

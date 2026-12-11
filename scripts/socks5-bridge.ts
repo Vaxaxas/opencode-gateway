@@ -16,7 +16,7 @@
 import { createServer, type Server, type Socket } from "node:net";
 import { SocksClient } from "socks";
 
-interface Upstream {
+export interface Upstream {
   label: string;
   host: string;
   port: number;
@@ -25,7 +25,7 @@ interface Upstream {
   localPort: number;
 }
 
-interface ConnectRequest {
+export interface ConnectRequest {
   host: string;
   port: number;
   leftover: Buffer;
@@ -37,63 +37,65 @@ function arg(name: string, fallback: string): string {
   return process.argv[index + 1] ?? fallback;
 }
 
-const file = arg("file", "proxies-socks5.txt");
-const basePort = Number(arg("base-port", "19001"));
-const idleTimeoutMs = Number(arg("idle-timeout-ms", "300000"));
-if (!Number.isInteger(basePort) || basePort < 1 || basePort > 65535) {
-  console.error("[bridge] --base-port must be an integer between 1 and 65535");
-  process.exit(1);
-}
-if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
-  console.error("[bridge] --idle-timeout-ms must be a non-negative number");
-  process.exit(1);
-}
-
-let text: string;
-try {
-  text = await Bun.file(file).text();
-} catch (err) {
-  console.error(`[bridge] cannot read ${file}: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-
-const lines = text
-  .split(/\r?\n/)
-  .map((line) => line.trim())
-  .filter((line) => line.length > 0 && !line.startsWith("#"));
-
-if (lines.length === 0) {
-  console.error(`[bridge] no SOCKS5 endpoints found in ${file}`);
-  process.exit(1);
-}
-
-const upstreams: Upstream[] = [];
-for (const [index, line] of lines.entries()) {
-  let url: URL;
-  try {
-    url = new URL(line);
-  } catch {
-    console.error(`[bridge] invalid URL on line ${index + 1}`);
-    process.exit(1);
+/** Parse SOCKS5 URL lines into loopback bridge upstream definitions. */
+export function parseSocksUpstreams(text: string, basePort: number): Upstream[] {
+  if (!Number.isInteger(basePort) || basePort < 1 || basePort > 65535) {
+    throw new Error("--base-port must be an integer between 1 and 65535");
   }
-  if (url.protocol !== "socks5:" && url.protocol !== "socks5h:") {
-    console.error(`[bridge] line ${index + 1} is not socks5:// or socks5h://`);
-    process.exit(1);
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+
+  if (lines.length === 0) {
+    throw new Error("no SOCKS5 endpoints found");
   }
-  const port = Number(url.port || "1080");
-  const localPort = basePort + index;
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || localPort > 65535) {
-    console.error(`[bridge] invalid port on line ${index + 1}`);
-    process.exit(1);
+
+  const upstreams: Upstream[] = [];
+  for (const [index, line] of lines.entries()) {
+    let url: URL;
+    let username: string | undefined;
+    let password: string | undefined;
+    try {
+      url = new URL(line);
+      username = url.username ? decodeURIComponent(url.username) : undefined;
+      password = url.password ? decodeURIComponent(url.password) : undefined;
+    } catch {
+      throw new Error(`invalid URL or credential encoding on line ${index + 1}`);
+    }
+    if (url.protocol !== "socks5:" && url.protocol !== "socks5h:") {
+      throw new Error(`line ${index + 1} is not socks5:// or socks5h://`);
+    }
+    const port = Number(url.port || "1080");
+    const localPort = basePort + index;
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || localPort > 65535) {
+      throw new Error(`invalid port on line ${index + 1}`);
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    upstreams.push({
+      label: host,
+      host,
+      port,
+      username,
+      password,
+      localPort,
+    });
   }
-  upstreams.push({
-    label: url.hostname.replace(/^\[|\]$/g, ""),
-    host: url.hostname.replace(/^\[|\]$/g, ""),
-    port,
-    username: url.username ? decodeURIComponent(url.username) : undefined,
-    password: url.password ? decodeURIComponent(url.password) : undefined,
-    localPort,
-  });
+  return upstreams;
+}
+
+/** Parse the request line of an HTTP CONNECT header block. */
+export function parseConnectHead(head: string): { host: string; port: number } {
+  const first = head.split("\r\n", 1)[0]?.trim() ?? "";
+  const match = /^CONNECT\s+(\[[^\]]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec(first);
+  if (!match) {
+    throw new Error(`unsupported proxy request: ${first.slice(0, 80)}`);
+  }
+  const port = Number(match[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("invalid destination port");
+  }
+  return { host: match[1]!, port };
 }
 
 function sendError(socket: Socket, status: number, reason: string): void {
@@ -112,7 +114,7 @@ function sendError(socket: Socket, status: number, reason: string): void {
 }
 
 /** Read exactly one HTTP CONNECT request, leaving any pipelined bytes intact. */
-function readConnect(socket: Socket): Promise<ConnectRequest> {
+export function readConnect(socket: Socket): Promise<ConnectRequest> {
   return new Promise((resolve, reject) => {
     let buffer = Buffer.alloc(0);
     const timer = setTimeout(() => finish(new Error("CONNECT header timeout")), 15_000);
@@ -143,18 +145,12 @@ function readConnect(socket: Socket): Promise<ConnectRequest> {
       if (end === -1) return;
 
       const head = buffer.subarray(0, end).toString("latin1");
-      const first = head.split("\r\n", 1)[0]?.trim() ?? "";
-      const match = /^CONNECT\s+(\[[^\]]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec(first);
-      if (!match) {
-        finish(new Error(`unsupported proxy request: ${first.slice(0, 80)}`));
-        return;
+      try {
+        const { host, port } = parseConnectHead(head);
+        finish(null, { host, port, leftover: buffer.subarray(end + 4) });
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error(String(err)));
       }
-      const port = Number(match[2]);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        finish(new Error("invalid destination port"));
-        return;
-      }
-      finish(null, { host: match[1]!, port, leftover: buffer.subarray(end + 4) });
     };
 
     const onError = (err: Error): void => finish(err);
@@ -166,7 +162,14 @@ function readConnect(socket: Socket): Promise<ConnectRequest> {
   });
 }
 
-async function handleConnection(client: Socket, upstream: Upstream): Promise<void> {
+export type SocksConnector = typeof SocksClient.createConnection;
+
+export async function handleConnection(
+  client: Socket,
+  upstream: Upstream,
+  idleTimeoutMs = 300_000,
+  connectSocks: SocksConnector = SocksClient.createConnection,
+): Promise<void> {
   client.setNoDelay(true);
 
   let request: ConnectRequest;
@@ -180,9 +183,20 @@ async function handleConnection(client: Socket, upstream: Upstream): Promise<voi
     return;
   }
 
-  let remote: Socket;
+  let clientClosed = client.destroyed;
+  let remote: Socket | null = null;
+  const closeBoth = (): void => {
+    clientClosed = true;
+    if (!client.destroyed) client.destroy();
+    if (remote && !remote.destroyed) remote.destroy();
+  };
+  client.on("error", closeBoth);
+  client.on("close", closeBoth);
+
+  if (clientClosed) return;
+
   try {
-    const result = await SocksClient.createConnection({
+    const result = await connectSocks({
       proxy: {
         host: upstream.host,
         port: upstream.port,
@@ -205,85 +219,119 @@ async function handleConnection(client: Socket, upstream: Upstream): Promise<voi
     return;
   }
 
+  if (clientClosed || client.destroyed) {
+    remote.destroy();
+    return;
+  }
+
+  remote.on("error", closeBoth);
+  remote.on("close", closeBoth);
   remote.setNoDelay(true);
   client.setKeepAlive(true, 30_000);
   remote.setKeepAlive(true, 30_000);
-  if (request.leftover.length > 0) remote.write(request.leftover);
-  client.write(
-    "HTTP/1.1 200 Connection Established\r\n" +
-      "Proxy-Agent: opencode-socks5-bridge\r\n\r\n",
-  );
-
-  const closeBoth = (): void => {
-    client.destroy();
-    remote.destroy();
-  };
   if (idleTimeoutMs > 0) {
     client.setTimeout(idleTimeoutMs, closeBoth);
     remote.setTimeout(idleTimeoutMs, closeBoth);
   }
-  client.on("error", closeBoth);
-  remote.on("error", closeBoth);
-  client.on("close", () => remote.destroy());
-  remote.on("close", () => client.destroy());
+  if (request.leftover.length > 0) remote.write(request.leftover);
+  if (!client.destroyed && client.writable) {
+    client.write(
+      "HTTP/1.1 200 Connection Established\r\n" +
+        "Proxy-Agent: opencode-socks5-bridge\r\n\r\n",
+    );
+  }
 
   client.pipe(remote);
   remote.pipe(client);
 }
 
-const servers: Server[] = upstreams.map((upstream) => {
-  const server = createServer((client) => {
-    void handleConnection(client, upstream);
+async function main(): Promise<void> {
+  const file = arg("file", "proxies-socks5.txt");
+  const basePort = Number(arg("base-port", "19001"));
+  const idleTimeoutMs = Number(arg("idle-timeout-ms", "300000"));
+  if (!Number.isInteger(basePort) || basePort < 1 || basePort > 65535) {
+    console.error("[bridge] --base-port must be an integer between 1 and 65535");
+    process.exit(1);
+  }
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
+    console.error("[bridge] --idle-timeout-ms must be a non-negative number");
+    process.exit(1);
+  }
+
+  let text: string;
+  try {
+    text = await Bun.file(file).text();
+  } catch (err) {
+    console.error(`[bridge] cannot read ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  let upstreams: Upstream[];
+  try {
+    upstreams = parseSocksUpstreams(text, basePort);
+  } catch (err) {
+    console.error(`[bridge] ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  const servers: Server[] = upstreams.map((upstream) => {
+    const server = createServer((client) => {
+      void handleConnection(client, upstream, idleTimeoutMs);
+    });
+    server.on("error", (err) => {
+      console.error(
+        `[bridge] listener ${upstream.localPort} error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+    return server;
   });
-  server.on("error", (err) => {
-    console.error(
-      `[bridge] listener ${upstream.localPort} error: ${err instanceof Error ? err.message : String(err)}`,
+
+  try {
+    await Promise.all(
+      servers.map(
+        (server, index) =>
+          new Promise<void>((resolve, reject) => {
+            const onError = (err: Error): void => {
+              server.off("listening", onListening);
+              reject(err);
+            };
+            const onListening = (): void => {
+              server.off("error", onError);
+              resolve();
+            };
+            server.once("error", onError);
+            server.once("listening", onListening);
+            server.listen(upstreams[index]!.localPort, "127.0.0.1");
+          }),
+      ),
     );
-  });
-  return server;
-});
+  } catch (err) {
+    for (const server of servers) server.close();
+    console.error(`[bridge] failed to start: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 
-try {
-  await Promise.all(
-    servers.map(
-      (server, index) =>
-        new Promise<void>((resolve, reject) => {
-          const onError = (err: Error): void => {
-            server.off("listening", onListening);
-            reject(err);
-          };
-          const onListening = (): void => {
-            server.off("error", onError);
-            resolve();
-          };
-          server.once("error", onError);
-          server.once("listening", onListening);
-          server.listen(upstreams[index]!.localPort, "127.0.0.1");
-        }),
-    ),
+  console.log(
+    `[bridge] ready: ${upstreams.length} SOCKS5 upstreams on 127.0.0.1:${basePort}-${
+      basePort + upstreams.length - 1
+    }`,
   );
-} catch (err) {
-  for (const server of servers) server.close();
-  console.error(`[bridge] failed to start: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  for (const upstream of upstreams) {
+    console.log(`[bridge] ${upstream.host}:${upstream.port} -> 127.0.0.1:${upstream.localPort}`);
+  }
+
+  let closing = false;
+  function shutdown(signal: string): void {
+    if (closing) return;
+    closing = true;
+    console.log(`[bridge] shutting down (${signal})`);
+    for (const server of servers) server.close();
+    setTimeout(() => process.exit(0), 100);
+  }
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-console.log(
-  `[bridge] ready: ${upstreams.length} SOCKS5 upstreams on 127.0.0.1:${basePort}-${
-    basePort + upstreams.length - 1
-  }`,
-);
-for (const upstream of upstreams) {
-  console.log(`[bridge] ${upstream.host}:${upstream.port} -> 127.0.0.1:${upstream.localPort}`);
+if (import.meta.main) {
+  await main();
 }
-
-let closing = false;
-function shutdown(signal: string): void {
-  if (closing) return;
-  closing = true;
-  console.log(`[bridge] shutting down (${signal})`);
-  for (const server of servers) server.close();
-  setTimeout(() => process.exit(0), 100);
-}
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));

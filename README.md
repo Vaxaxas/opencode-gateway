@@ -37,7 +37,7 @@
 - OpenAI Responses reasoning：`reasoning.effort` 回傳 reasoning item + message；function tool 實際回傳 `function_call`（`get_weather` → `{"city":"Taipei"}`）。
 - Anthropic Messages 非串流與串流：`pong`，`message_start` / `text_delta` / `message_stop`；thinking 會回傳 thinking block（signature 為 gateway 合成）。
 - 官方 `openai` 與 `@anthropic-ai/sdk` 客戶端直接指向 gateway，四個路徑（Responses / Messages × 串流 / 非串流）全部通過。
-- 模擬上游測試：fingerprint gate、工具呼叫、平行工具、`previous_response_id`、background、429 quota、串流截斷、SSE 邊界、pool 併發與 `count_tokens` 共 37 個測試通過。
+- 模擬上游測試與單元測試：fingerprint gate、工具呼叫、平行工具、`previous_response_id`、background、429 quota、防毒化斷路器、串流截斷、SSE 邊界、pool 併發、`count_tokens` 與 scripts 輔助工具全數通過（執行 `bun test` 驗證）。
 
 這代表 **fingerprint 與協議翻譯是可行的**；不變的是免費額度與上游政策會變。
 
@@ -91,7 +91,7 @@ OpenAI SDK / Codex / Cursor          Anthropic SDK / Claude Code
 cd opencode-gateway
 cp .env.example .env
 # 編輯 .env：至少設定 DEFAULT_MODEL；要池化就設定 PROXIES 或 proxies.txt
-bun install          # 只有 devDependencies（SDK 測試用），runtime 無依賴
+bun install          # 安裝 runtime 依賴（socks）與 SDK 測試 devDependencies
 bun run start
 ```
 
@@ -151,9 +151,11 @@ bun run verify-proxies
 ### Docker
 
 ```bash
-cp proxies.example.txt proxies.txt
-cp .env.example .env
-# 在 .env 設定 API_KEYS（Docker 會綁 0.0.0.0，不能留空）與 ADMIN_TOKEN
+mkdir -p config
+cp proxies.example.txt config/proxies.txt
+cp .env.example config/.env
+# 在 config/.env 設定 API_KEYS（Docker 會綁 0.0.0.0，不能留空）與 ADMIN_TOKEN
+cp config/.env .env   # 供 docker compose env_file 啟動載入；config/.env 供 /admin/reload 熱重載
 docker compose up -d --build
 ```
 
@@ -176,7 +178,7 @@ Docker 容器以 non-root 執行，只有 `/data` 可寫；`HOST=0.0.0.0` 時如
 | `DEFAULT_MODEL` | `deepseek-v4.1-flash-free` | 未知/別名模型的最終落點。 |
 | `MODEL_MAP` | `{}` | JSON 別名表，例如 `{"claude-sonnet-4-5":"glm-5.3-flash-free"}`。 |
 | `MODEL_FALLBACK` | `1` | 客戶端送 `claude-*` / `gpt-*` 時是否自動映射到免費模型。 |
-| `PROXIES` / `PROXY_FILE` | 空 / `./proxies.txt` | 出口池。格式 `label|url|country`。 |
+| `PROXIES` / `PROXY_FILE` | 空 / `./proxies.txt` | 出口池。格式 `label|url|country|tier`（`country`、`tier` 選填）。 |
 | `EGRESS_MODE` | `auto` | `auto`、`proxy_only`、`direct`。 |
 | `ISOLATION_MODE` | `balanced` | `strict` = 每個出口同時 1 session / 1 併發。 |
 | `MAX_SESSIONS_PER_ROUTE` | `8` | balanced 模式下的 session 上限。 |
@@ -291,7 +293,7 @@ Gateway 已內建：
 - 重現 OpenCode CLI 2.4.3 的標頭、session ID 格式、project hash、core tools、`<env>` 區塊、`stream: true`。
 - 用 Bun 發請求（TLS/HTTP 指紋與 OpenCode 的 Bun runtime 一致；Node/curl 容易不同）。
 - session 黏 IP、同國、序列化；不因單次 429 就把會話跳去別的國家。
-- RPM / 併發 / 每日上限 / 最小間隔；新 IP 不會被瞬間打滿。
+- RPM / 併發 / 最小間隔；新 IP 不會被瞬間打滿，不設本地硬性每日上限（以上游實際 429 為準）。
 - 429 立即停用該 IP，不 hammer、不重試。
 - 失敗的出口隔離；403 fingerprint 錯誤不會誤殺整個池。
 
@@ -320,7 +322,7 @@ Gateway 已內建：
 | `GET` | `/admin` / `/console` | 網頁管理台（在頁面輸入 `ADMIN_TOKEN` 登入）。 |
 | `GET` | `/admin/state` | 需要 `ADMIN_TOKEN`；池、quota、usage、模型。 |
 | `GET` | `/admin/logs` | 需要 `ADMIN_TOKEN`；最近請求紀錄。 |
-| `POST` | `/admin/reload` | 重新讀取 proxy 檔並刷新模型。 |
+| `POST` | `/admin/reload` | 從磁碟熱重載 `.env`（或 `ENV_FILE`）可調參數與 `proxies.txt`，並刷新模型。 |
 | `POST` | `/admin/probe` | 立即檢查所有出口。 |
 
 相容性與每個欄位的處理方式見 [docs/COMPAT.md](docs/COMPAT.md)。
@@ -333,7 +335,7 @@ Gateway 已內建：
 # 看池與 quota
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/admin/state
 
-# 重新載入 proxies.txt
+# 熱重載 .env 與 proxies.txt
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/admin/reload
 
 # 立即探測
@@ -349,28 +351,39 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/admin
 ```text
 src/
   app.ts                 HTTP 路由、auth、CORS、admin
-  index.ts               Bun.serve 入口
-  config.ts              env 設定
+  index.ts               Bun.serve 入口與 graceful shutdown
+  context.ts             AppContext 與 requestId
+  config.ts              .env 解析、熱重載與設定載入
   identity.ts            CLI fingerprint、core tools、<env>
   models.ts              免費模型目錄與別名
   store.ts               SQLite：session/response/affinity/quota
+  admin-ui.ts            /admin / /console 網頁管理台
   pool/
     pool.ts              egress 選擇、quota、隔離、failover
     probe.ts             出口 IP/國家/上游可達性
+    strategy.ts          延遲評分、EWMA 與等待分類
   upstream/
-    runner.ts            fetch + retry + 429 處理
+    runner.ts            fetch + retry + 429/防毒化處理
     stream.ts            Chat Completions SSE → 中立事件
+    types.ts             中立串流/用量型別
   translate/
-    responses.ts         Responses 請求/輸出/SSE
-    anthropic.ts         Messages 請求/輸出/SSE
+    common.ts            session key、token 估算、裁切、usage 轉換
+    responses.ts         Responses 匯出入口
+    responses-input.ts   Responses 請求解析與上下文載入
+    responses-stream.ts  Responses 物件與 SSE 串流建構
+    anthropic.ts         Messages 匯出入口
+    anthropic-input.ts   Messages 請求解析與驗證
+    anthropic-stream.ts  Messages 物件與 SSE 串流建構
     upstream.ts          Chat Completions body 組裝
   routes/
-    responses.ts
-    messages.ts
-  util/                  ids、SSE、錯誤、token 估算
-test/                    mock upstream + 37 個測試
-scripts/                 probe、verify-proxies、SDK smoke
-docs/                    feasibility、proxy pool、anti-flag、compat、error triage
+    responses.ts         /v1/responses* 路由
+    messages.ts          /v1/messages* 路由
+    admin.ts             /admin/* 與 /metrics 路由
+    shared.ts            API key 擷取、session 與回傳標頭
+  util/                  ids、SSE、錯誤、log、文字與 IP 正規化
+test/                    mock upstream 與單元/整合測試
+scripts/                 probe-upstream、verify-proxies、socks5-bridge、ipvanish-wg、sdk-smoke
+docs/                    feasibility、proxy pool、anti-flag、compat、error triage、capture
 ```
 
 ---

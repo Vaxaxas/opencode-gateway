@@ -138,7 +138,7 @@ export function toolOutputText(output: unknown): string {
 }
 
 export function ensureJsonArguments(value: string): string {
-  if (!value) return "{}";
+  if (!value || !value.trim()) return "{}";
   try {
     JSON.parse(value);
     return value;

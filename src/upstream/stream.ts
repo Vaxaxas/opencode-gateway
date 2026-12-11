@@ -5,8 +5,10 @@ import { mintCallId } from "../util/ids.ts";
 
 interface ToolState {
   id: string;
+  syntheticId: boolean;
   name: string;
   started: boolean;
+  pendingArgs: string;
 }
 
 export class UpstreamStreamError extends Error {
@@ -172,21 +174,39 @@ export async function* parseChatStream(
           const index = Number(tc.index ?? 0);
           const fn = asRecord(tc.function) ?? {};
           let state = tools.get(index);
-          const id = typeof tc.id === "string" && tc.id ? tc.id : (state?.id ?? mintCallId());
-          const name = typeof fn.name === "string" ? fn.name : (state?.name ?? "");
+          const hasExplicitId = typeof tc.id === "string" && tc.id.length > 0;
+          const name = typeof fn.name === "string" ? fn.name : "";
           if (!state) {
-            state = { id, name, started: false };
+            state = {
+              id: hasExplicitId ? tc.id : mintCallId(),
+              syntheticId: !hasExplicitId,
+              name,
+              started: false,
+              pendingArgs: "",
+            };
             tools.set(index, state);
           } else {
-            if (tc.id && !state.id) state.id = String(tc.id);
+            if (hasExplicitId && !state.started && state.syntheticId) {
+              state.id = tc.id;
+              state.syntheticId = false;
+            }
             if (name) state.name = name;
           }
           if (!state.started && state.name) {
             state.started = true;
             yield { type: "tool_start", index, id: state.id, name: state.name };
+            if (state.pendingArgs) {
+              const buffered = state.pendingArgs;
+              state.pendingArgs = "";
+              yield { type: "tool_args", index, delta: buffered };
+            }
           }
           if (typeof fn.arguments === "string" && fn.arguments) {
-            yield { type: "tool_args", index, delta: fn.arguments };
+            if (state.started) {
+              yield { type: "tool_args", index, delta: fn.arguments };
+            } else {
+              state.pendingArgs += fn.arguments;
+            }
           }
         }
       }
@@ -209,6 +229,12 @@ export async function* parseChatStream(
   }
 
   for (const [index, state] of tools) {
+    if (!state.started && state.pendingArgs) {
+      state.started = true;
+      yield { type: "tool_start", index, id: state.id, name: state.name };
+      yield { type: "tool_args", index, delta: state.pendingArgs };
+      state.pendingArgs = "";
+    }
     if (state.started) yield { type: "tool_end", index };
   }
   yield { type: "finish", reason: finish ?? (tools.size > 0 ? "tool_calls" : "stop") };
