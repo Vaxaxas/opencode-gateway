@@ -4,7 +4,7 @@ import type { Store } from "../store.ts";
 import type { Logger } from "../util/log.ts";
 import { normalizeEgressIp, nextUtcMidnight, retryAfterToMs, sleep, utcDay } from "../util/text.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
-import { probeEgress } from "./probe.ts";
+import { probeEgress, type ProbeResult } from "./probe.ts";
 import type { TokenUsage } from "../upstream/types.ts";
 
 export type RouteHealth = "unknown" | "healthy" | "unhealthy";
@@ -20,6 +20,8 @@ export interface Route {
   latencyMs: number | null;
   health: RouteHealth;
   failures: number;
+  probeFailures: number;
+  lastSuccessAt: number;
   cooldownUntil: number;
   quotaUntil: number;
   active: number;
@@ -46,6 +48,8 @@ export interface AcquireOptions {
   country?: string | null;
   allowQuotaFailover?: boolean;
   exclude?: Set<string>;
+  /** Internal: the country pin was already lifted for this acquisition. */
+  ignoreCountry?: boolean;
 }
 
 function proxyOption(route: Route): any {
@@ -106,6 +110,8 @@ export class EgressPool {
               ? "unhealthy"
               : "unknown",
         failures: 0,
+        probeFailures: 0,
+        lastSuccessAt: 0,
         cooldownUntil: 0,
         quotaUntil: 0,
         active: 0,
@@ -175,6 +181,8 @@ export class EgressPool {
         latencyMs: state?.latencyMs ?? null,
         health: "unknown",
         failures: 0,
+        probeFailures: 0,
+        lastSuccessAt: 0,
         cooldownUntil: 0,
         quotaUntil: 0,
         active: 0,
@@ -260,17 +268,27 @@ export class EgressPool {
     }
   }
 
+  /**
+   * Probe one egress. A single failed probe is not enough to take a route out
+   * of service: probes share the tunnel with real traffic, so a timeout during
+   * a burst can be a false negative. Two consecutive failures are required,
+   * and a failure is discarded when a real request succeeded while the probe
+   * was still in flight.
+   */
   private async probe(route: Route): Promise<void> {
+    const startedAt = Date.now();
     const proxy: ProxyConfig | null = route.url
       ? { id: route.id, url: route.url, label: route.label, country: route.configuredCountry ?? undefined }
       : null;
-    const result = await probeEgress(proxy, this.cfg);
+    const result = await this.probeWithTimeout(proxy);
     route.lastProbeAt = Date.now();
     route.latencyMs = result.latencyMs;
     route.lastError = result.error;
     if (result.ok) {
+      const recovered = route.health === "unhealthy";
       route.health = "healthy";
       route.failures = 0;
+      route.probeFailures = 0;
       route.cooldownUntil = 0;
       if (result.ip) {
         route.egressIp = result.ip;
@@ -284,9 +302,50 @@ export class EgressPool {
         }
       }
       route.country = (result.country ?? route.country)?.toUpperCase() ?? null;
+      if (recovered) {
+        this.log.info("egress recovered", {
+          route: route.id,
+          egress: route.egressIp,
+          country: route.country,
+          latencyMs: result.latencyMs,
+        });
+      }
+    } else if (route.lastSuccessAt > startedAt) {
+      // The probe was slow, but a live request completed after it began. The
+      // tunnel is demonstrably working; do not punish the route for a stale
+      // probe result.
+      route.probeFailures = 0;
+      route.lastError = null;
+      this.log.debug("ignoring stale probe failure; traffic succeeded meanwhile", {
+        route: route.id,
+        probeLatencyMs: result.latencyMs,
+        error: result.error,
+      });
     } else {
-      route.health = "unhealthy";
-      route.cooldownUntil = Math.max(route.cooldownUntil, Date.now() + this.cfg.quarantineMs);
+      route.probeFailures++;
+      if (route.probeFailures >= this.cfg.probeFailureThreshold) {
+        const wasHealthy = route.health === "healthy";
+        route.health = "unhealthy";
+        route.cooldownUntil = Math.max(route.cooldownUntil, Date.now() + this.cfg.quarantineMs);
+        if (wasHealthy) {
+          this.log.warn("egress marked unhealthy after repeated probe failures", {
+            route: route.id,
+            egress: route.egressIp,
+            failures: route.probeFailures,
+            latencyMs: result.latencyMs,
+            error: result.error,
+          });
+        }
+      } else {
+        this.log.warn("egress probe failed; keeping route in service", {
+          route: route.id,
+          egress: route.egressIp,
+          failures: route.probeFailures,
+          threshold: this.cfg.probeFailureThreshold,
+          latencyMs: result.latencyMs,
+          error: result.error,
+        });
+      }
     }
     this.store.saveRouteState({
       routeId: route.id,
@@ -306,6 +365,35 @@ export class EgressPool {
       latencyMs: result.latencyMs,
       error: result.error,
     });
+  }
+
+  /**
+   * Bun's proxy fetch does not always honour `AbortSignal.timeout` when a
+   * tunnel stalls. Race the probe against a hard deadline so one stuck route
+   * cannot leave `probeAll()` (and the next sweep) blocked indefinitely.
+   */
+  private async probeWithTimeout(proxy: ProxyConfig | null): Promise<ProbeResult> {
+    const started = Date.now();
+    const deadlineMs = Math.max(5_000, this.cfg.probeTimeoutMs * 3 + 2_000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<ProbeResult>((resolve) => {
+      timer = setTimeout(() => {
+        resolve({
+          ok: false,
+          ip: null,
+          egressKey: null,
+          country: null,
+          latencyMs: Date.now() - started,
+          upstreamOk: false,
+          error: "probe hard timeout",
+        });
+      }, deadlineMs);
+    });
+    try {
+      return await Promise.race([probeEgress(proxy, this.cfg), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private quotaKey(route: Route): string {
@@ -369,7 +457,7 @@ export class EgressPool {
     } else if (!this.cfg.allowDirect) {
       routes = routes.filter((r) => !!r.url);
     }
-    if (this.cfg.lockCountry && opts.country) {
+    if (this.cfg.lockCountry && opts.country && !opts.ignoreCountry) {
       // Only routes whose probed country is known to match. A null country is
       // not treated as a wildcard: that would silently move a pinned session
       // to a different country when the matching routes are unavailable.
@@ -446,6 +534,35 @@ export class EgressPool {
   }
 
   async acquire(opts: AcquireOptions): Promise<RouteLease> {
+    try {
+      return await this.acquireFrom(opts);
+    } catch (err) {
+      // This pool usually has one route per country. If the country pinned to
+      // a session is unhealthy, refusing every request with a 503 is worse
+      // than moving that session to another healthy egress. Only a health
+      // failure relaxes the pin: quota and RPM stay deliberate backpressure.
+      if (
+        err instanceof GatewayError &&
+        err.status === 503 &&
+        this.cfg.lockCountry &&
+        opts.country &&
+        !opts.ignoreCountry
+      ) {
+        const relaxed = this.candidatePool({ ...opts, country: null });
+        if (relaxed.some((route) => this.isUsable(route, opts).ok)) {
+          this.log.warn("country pin has no usable egress; failing over across countries", {
+            session: opts.sessionKey,
+            pinnedCountry: opts.country,
+          });
+          this.clearSessionAffinity(opts.sessionKey);
+          return this.acquireFrom({ ...opts, ignoreCountry: true });
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async acquireFrom(opts: AcquireOptions): Promise<RouteLease> {
     this.expireAssignments();
     const affinity = this.store.getAffinity(opts.sessionKey);
     const candidates = this.candidatePool(opts);
@@ -459,18 +576,51 @@ export class EgressPool {
           if (reservation.waitMs > 0) await sleep(reservation.waitMs);
           return reservation.lease;
         }
-        if (!opts.allowQuotaFailover) {
+        if (usable.reason === "unhealthy" || usable.reason === "cooldown") {
+          // A dead tunnel is not a reason to keep a conversation pinned to it.
+          // Drop the affinity and let the normal selection find a live route
+          // (same country first, then the cross-country fallback above).
+          this.log.warn("pinned egress is unhealthy; moving this session", {
+            session: opts.sessionKey,
+            route: route.id,
+            reason: usable.reason,
+            error: route.lastError,
+          });
+          this.clearSessionAffinity(opts.sessionKey);
+        } else if (!opts.allowQuotaFailover) {
           if (usable.reason === "quota") {
             throw rateLimited(
               `Free-tier quota exhausted for the egress IP pinned to this session; retry after the UTC reset`,
               usable.waitMs,
             );
           }
-          throw rateLimited("The egress route for this session is cooling down", usable.waitMs ?? this.cfg.quarantineMs);
+          throw rateLimited(
+            "The egress route for this session is at its concurrency, RPM or session limit",
+            usable.waitMs ?? this.cfg.quarantineMs,
+          );
         }
       } else if (!opts.allowQuotaFailover) {
         throw upstreamError("The egress route pinned to this session is no longer configured", 503);
       }
+    }
+
+    // There is no point spinning for 2.5 s when every candidate is unhealthy:
+    // only a probe or a cooldown expiry can change that, and neither happens
+    // within the acquisition window. The caller's country fallback can then
+    // run immediately.
+    if (
+      candidates.length > 0 &&
+      candidates.every((route) => {
+        const usable = this.isUsable(route, opts);
+        return !usable.ok && (usable.reason === "unhealthy" || usable.reason === "cooldown");
+      })
+    ) {
+      throw new GatewayError({
+        status: 503,
+        type: "api_error",
+        message: "All egress routes in the selected country are unhealthy",
+        code: "no_egress_route",
+      });
     }
 
     const deadline = Date.now() + 2500;
@@ -529,6 +679,7 @@ export class EgressPool {
         });
       const direct = this.routes.find((r) => r.id === DIRECT_ROUTE_ID && !opts.exclude?.has(r.id));
       const directCountryOk =
+        opts.ignoreCountry ||
         !this.cfg.lockCountry ||
         !opts.country ||
         direct?.country?.toUpperCase() === opts.country.toUpperCase();
@@ -597,6 +748,8 @@ export class EgressPool {
 
     if (result.ok && status >= 200 && status < 300) {
       route.failures = 0;
+      route.probeFailures = 0;
+      route.lastSuccessAt = now;
       route.health = "healthy";
       route.lastError = null;
       this.recordQuota(route, result.usage, now);
@@ -686,10 +839,14 @@ export class EgressPool {
           healthy: r.health,
           latencyMs: r.latencyMs,
           active: r.active,
+          failures: r.failures,
+          probeFailures: r.probeFailures,
           sessions: this.sessionCountFor(r),
           requestsToday: row?.requests ?? 0,
           remainingToday: blocked ? 0 : this.quotaRemaining(r),
           blockedUntil: blocked ? new Date(row!.blockedUntil).toISOString() : null,
+          lastProbeAt: r.lastProbeAt || null,
+          lastSuccessAt: r.lastSuccessAt || null,
           lastError: r.lastError,
         };
       }),

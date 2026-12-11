@@ -44,6 +44,7 @@ export interface Config {
   probeIntervalMs: number;
   probeTimeoutMs: number;
   probeConcurrency: number;
+  probeFailureThreshold: number;
   quarantineMs: number;
   maxAttempts: number;
   maxConcurrentPerRoute: number;
@@ -210,6 +211,7 @@ export function loadConfig(): Config {
     probeIntervalMs: num("PROBE_INTERVAL_MS", 300_000),
     probeTimeoutMs: num("PROBE_TIMEOUT_MS", 10_000),
     probeConcurrency: num("PROBE_CONCURRENCY", 4),
+    probeFailureThreshold: Math.max(1, num("PROBE_FAILURE_THRESHOLD", 2)),
     quarantineMs: num("QUARANTINE_MS", 60_000),
     maxAttempts: num("MAX_ATTEMPTS", 3),
     maxConcurrentPerRoute: isolationMode === "strict" ? 1 : num("MAX_CONCURRENT_PER_ROUTE", 2),

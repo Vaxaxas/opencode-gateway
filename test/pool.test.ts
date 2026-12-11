@@ -115,4 +115,36 @@ describe("egress pool", () => {
     await expect(recovered.acquire({ sessionKey: "s2" })).rejects.toMatchObject({ status: 503 });
     store.close();
   });
+
+  test("moves a country-pinned session to another healthy route instead of 503", async () => {
+    const store = new Store(":memory:");
+    store.setAffinity("s1", "p1", 60_000);
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19998", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19997", country: "DE" },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    const pinned = pool.list().find((r) => r.id === "p1")!;
+    pinned.health = "unhealthy";
+    pinned.cooldownUntil = Date.now() + 60_000;
+
+    const lease = await pool.acquire({
+      sessionKey: "s1",
+      country: "US",
+      allowQuotaFailover: true,
+    });
+    expect(lease.route.id).toBe("p2");
+    expect(store.getAffinity("s1")?.routeId).toBe("p2");
+    lease.release({ ok: false, status: 499 });
+    store.close();
+  });
 });

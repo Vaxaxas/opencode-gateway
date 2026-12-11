@@ -120,21 +120,24 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
     const base = sseResponse(
       async (writer) => {
         const adapter = new AnthropicStream(plan, writer);
+        let streamError: string | null = null;
         adapter.start();
         try {
           if (!first.done) adapter.onEvent(first.value);
           for await (const ev of gen) adapter.onEvent(ev);
           adapter.finish();
         } catch (err) {
-          if (!abort.signal.aborted) adapter.fail(err instanceof Error ? err.message : String(err));
+          streamError = err instanceof Error ? err.message : String(err);
+          if (!abort.signal.aborted) adapter.fail(streamError);
         } finally {
           ctx.store.touchSession(plan.sessionKey);
           ctx.store.logRequest({
             endpoint: "messages.stream",
             model: plan.requestedModel,
             routeId: meta.routeId ?? undefined,
-            status: meta.status ?? 200,
+            status: abort.signal.aborted ? 499 : streamError ? 502 : (meta.status ?? 200),
             latencyMs: Date.now() - started,
+            error: streamError ?? undefined,
           });
           req.signal.removeEventListener("abort", onReqAbort);
         }
@@ -194,6 +197,7 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
     ctx.store.logRequest({
       endpoint: "messages",
       model: plan.requestedModel,
+      routeId: meta.routeId ?? undefined,
       status: e.status,
       latencyMs: Date.now() - started,
       error: e.message,

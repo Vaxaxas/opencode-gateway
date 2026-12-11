@@ -185,8 +185,9 @@ Docker 容器以 non-root 執行，只有 `/data` 可寫；`HOST=0.0.0.0` 時如
 | `MIN_REQUEST_GAP_MS` | `150` | 同出口請求最小間隔（含 jitter 效果）。 |
 | `DAILY_REQUEST_CAP` | `150` | 每個 exit IP 每日主動上限；低於上游約 200 的動態值。 |
 | `QUOTA_FAILOVER` | `1` | 新 session 遇到 429 時是否換出口；已開始的 session 不會換。 |
-| `LOCK_COUNTRY` | `1` | session 綁定國家，避免同會話跨國跳 IP。 |
+| `LOCK_COUNTRY` | `1` | session 優先留在同國出口；該國沒有健康節點時才跨國 failover。 |
 | `PROBE_INTERVAL_MS` | `300000` | 出口健康檢查間隔；`0` = 關閉。 |
+| `PROBE_FAILURE_THRESHOLD` | `2` | 連續幾次 probe 失敗才把出口標為 unhealthy；單次失敗不移除。 |
 | `DB_PATH` | `./data/gateway.db` | SQLite；保存 session affinity、response、quota。 |
 
 ---
@@ -276,10 +277,10 @@ OpenCode 免費層的計數器是 **exit IP + UTC 日期**（IPv6 取 `/64`）�
 - **主動上限**：`DAILY_REQUEST_CAP=150`，低於上游動態的 ~200，避免撞線與觸發風控。
 - **429 停用**：收到 `FreeUsageLimitError` 後依 `Retry-After` 停到 UTC 重置；不會重試同一 IP。
 - **隔離模式**：`strict` 下一個出口同時只服務一個 session、一個併發；`balanced` 放寬到 8/2，適合有多個乾淨 IP。
-- **國家鎖定**：session 第一次使用某國出口後，後續只選同國出口（`LOCK_COUNTRY=1`）。
-- **健康檢查**：透過 proxy 打 Cloudflare trace 取得真實 IP/國家/延遲，再打 upstream models 確認可達。
+- **國家鎖定**：session 優先留在同國出口（`LOCK_COUNTRY=1`）；若該國唯一節點被判定 unhealthy，會清除 affinity、改選其他國家的健康節點，避免整個會話卡在 503。
+- **健康檢查**：透過 proxy 打 Cloudflare trace 取得真實 IP/國家/延遲，再打 upstream models 確認可達。連續 `PROBE_FAILURE_THRESHOLD` 次失敗才隔離；probe 進行中有真實請求成功，則丟棄該次過期結果。
 
-設計細節、容量估算與 proxy 選擇見 [docs/PROXY-POOL.md](docs/PROXY-POOL.md)。
+設計細節、容量估算與 proxy 選擇見 [docs/PROXY-POOL.md](docs/PROXY-POOL.md)。錯誤分類與 2026-12-11 日誌判讀見 [docs/ERROR-TRIAGE.md](docs/ERROR-TRIAGE.md)。
 
 ---
 
@@ -371,7 +372,7 @@ src/
   util/                  ids、SSE、錯誤、token 估算
 test/                    mock upstream + 37 個測試
 scripts/                 probe、verify-proxies、SDK smoke
-docs/                    feasibility、proxy pool、anti-flag、compat
+docs/                    feasibility、proxy pool、anti-flag、compat、error triage
 ```
 
 ---

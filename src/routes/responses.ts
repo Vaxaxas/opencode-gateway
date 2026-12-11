@@ -225,6 +225,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     ctx.background.set(id, ctrl);
     void (async () => {
       const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
+      let logError: string | undefined;
       try {
         ctx.store.patchResponse(id, { status: "in_progress", response: { ...envelope, status: "in_progress" } });
         const result = await execute(ctx, plan, ctrl.signal, meta, { id, createdAt, allowQuotaFailover: true });
@@ -237,6 +238,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
         });
       } catch (err) {
         const e = toGatewayError(err);
+        logError = e.message;
         const current = ctx.store.getResponse(id);
         const failed = {
           ...(current?.response ?? envelope),
@@ -259,6 +261,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
           latencyMs: Date.now() - started,
           tokensIn: 0,
           tokensOut: 0,
+          error: ctrl.signal.aborted ? "cancelled" : logError,
         });
       }
     })();
@@ -321,6 +324,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     const base = sseResponse(
       async (writer) => {
         const adapter = new ResponsesStream(plan, id, writer);
+        let streamError: string | null = null;
         adapter.start();
         try {
           if (!first.done) adapter.onEvent(first.value);
@@ -333,16 +337,16 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
             usage: result.usage,
           }, createdAt, String(response.status));
         } catch (err) {
-          if (!abort.signal.aborted) {
-            adapter.fail(err instanceof Error ? err.message : String(err));
-          }
+          streamError = err instanceof Error ? err.message : String(err);
+          if (!abort.signal.aborted) adapter.fail(streamError);
         } finally {
           ctx.store.logRequest({
             endpoint: "responses.stream",
             model: plan.requestedModel,
             routeId: meta.routeId ?? undefined,
-            status: meta.status ?? 200,
+            status: abort.signal.aborted ? 499 : streamError ? 502 : (meta.status ?? 200),
             latencyMs: Date.now() - started,
+            error: streamError ?? undefined,
           });
           req.signal.removeEventListener("abort", onReqAbort);
         }
@@ -360,8 +364,9 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     return new Response(base.body, { status: base.status, headers });
   }
 
+  const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
   try {
-    const { response, result, meta } = await execute(ctx, plan, req.signal);
+    const { response, result } = await execute(ctx, plan, req.signal, meta);
     ctx.store.logRequest({
       endpoint: "responses",
       model: plan.requestedModel,
@@ -379,6 +384,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
     ctx.store.logRequest({
       endpoint: "responses",
       model: plan.requestedModel,
+      routeId: meta.routeId ?? undefined,
       status: e.status,
       latencyMs: Date.now() - started,
       error: e.message,

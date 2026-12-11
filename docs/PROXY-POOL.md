@@ -50,6 +50,8 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
 
 建議間隔 5 分鐘；`PROBE_INTERVAL_MS=0` 可關閉（測試/本機 direct 模式）。
 
+單次 probe 失敗**不會**立刻隔離出口：要連續 `PROBE_FAILURE_THRESHOLD`（預設 2）次失敗才標記 unhealthy。若 probe 執行期間有真實請求成功，該次 probe 結果視為過期並丟棄，避免慢 probe 把正在服務的節點誤殺。每支 probe 另有硬性 deadline（`PROBE_TIMEOUT_MS × 3 + 2s`），防止 Bun proxy fetch 卡住整個巡檢。
+
 ### 2.3 選擇
 
 `EgressPool.acquire()`：
@@ -59,7 +61,7 @@ OpenCode 免費層的 anonymous 額度是 **per exit IP** 記帳，不是 per ac
    `sessions×20 + sameIpSessions×12 + active×25 + requestsToday×0.25 + latency/100 + unknownPenalty + jitter`。
    取前 3 名隨機，避免所有 session 擠在同一台。
 3. **硬性條件**：quota、冷卻、健康、`active < MAX_CONCURRENT_PER_ROUTE`、`sessions < MAX_SESSIONS_PER_ROUTE`、同 IP session 上限、RPM。
-4. **國家鎖**：session 第一次使用某國後，後續只選同國（`LOCK_COUNTRY=1`）。
+4. **國家鎖（軟鎖）**：session 優先選同國出口（`LOCK_COUNTRY=1`）。若該國全部節點都在 unhealthy/cooldown，會清除 affinity 並跨國選健康節點；quota/RPM 滿載仍回 429，不會為了繞過限流而跨國。
 5. **最小間隔**：同 route 的請求至少間隔 `MIN_REQUEST_GAP_MS`，避免瞬間 burst。
 6. **Direct fallback**：`auto` + `ALLOW_DIRECT=1` 時，只有在 proxy 全部因 quota／健康問題不可用時才用 host IP；單純 concurrency／RPM 滿載會回 429，避免用 host IP 吃流量。
 
@@ -84,6 +86,7 @@ requests, tokens_in, tokens_out, blocked_until
 | 失敗 | 行為 |
 |---|---|
 | 連線錯誤 / 5xx（尚未送 header） | 標記 route failure、短冷卻、換下一個 route，最多 `MAX_ATTEMPTS`。 |
+| Route 被 probe 判 unhealthy | 清除該 session 的 affinity，先找同國其他節點，沒有就跨國 failover；不再因單一 pinned route 直接回 503。 |
 | 429（新 session） | 停用該 IP 到重置；若有其他可用 route，換一次；沒有就回 429。 |
 | 429（已綁定 session） | **不換 IP**；回 429，保留 affinity。 |
 | 403 `FreeTierError` | 不是 route 問題，是 fingerprint/gate；不隔離 route，回 403 並提示更新版本。 |
@@ -200,7 +203,7 @@ bun run verify-proxies
 A: 可能 (1) 新 proxy 的出口 IP 已被其他使用者用完；(2) proxy 是 rotating，實際出口和 probe 時不同；(3) 上游把整個 ASN/網段標記；(4) `Retry-After` 還沒到 UTC 重置。先看 `verify-proxies` 的 `egressKey` 與 `/admin/state` 的 `blockedUntil`。
 
 **Q: 為什麼 session 被移到別的 IP？**
-A: 只會在原本 route 不可用（連線失敗/被移除）且尚未送 header 時發生；正常 quota 429 不會移動已綁定 session。`/admin/state` 的 `sessions` 與 `lastError` 可追。
+A: 只會在原本 route 不可用（連線失敗/被隔離/被移除）時發生；正常 quota/RPM 429 不會移動已綁定 session。健康失敗且同國沒有其他節點時，會跨國 failover，log 會留下 `country pin has no usable egress`。`/admin/state` 的 `sessions`、`lastError`、`probeFailures` 可追。
 
 **Q: 可以用一個 rotating gateway 當多個 IP 嗎？**
 A: 不建議。Rotating gateway 每次連線可能換 IP，session affinity 與 quota 記帳都會失準；除非 provider 保證 sticky session，且你能用 `verify-proxies` 驗證同一 session 的出口穩定。

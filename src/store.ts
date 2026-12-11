@@ -601,11 +601,12 @@ export class Store {
       .query("SELECT COUNT(*) AS n, AVG(latency_ms) AS avg FROM request_log WHERE at >= ?")
       .get(since) as { n: number; avg: number | null };
     const errors = this.db
-      .query("SELECT COUNT(*) AS n FROM request_log WHERE at >= ? AND status >= 400")
+      .query("SELECT COUNT(*) AS n FROM request_log WHERE at >= ? AND status >= 400 AND status <> 499")
       .get(since) as { n: number };
     const byRoute = this.db
       .query(
-        `SELECT route_id, COUNT(*) AS n, SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
+        `SELECT route_id, COUNT(*) AS n,
+                SUM(CASE WHEN status >= 400 AND status <> 499 THEN 1 ELSE 0 END) AS errors
          FROM request_log WHERE at >= ? GROUP BY route_id ORDER BY n DESC`,
       )
       .all(since);

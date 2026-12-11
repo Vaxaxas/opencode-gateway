@@ -94,7 +94,7 @@ opencode --version
 - **同一個 IP 不要同時跑太多 session**：`ISOLATION_MODE=strict`（1 session / 1 併發）最保守；`balanced` 最多 8 sessions / 2 併發。
 - **每日上限留餘裕**：`DAILY_REQUEST_CAP=150`，低於上游約 200 的動態值。撞線不代表被 flag，但會浪費一個 IP 到 UTC 重置。
 - **RPM 與間隔**：`ROUTE_RPM=10`、`MIN_REQUEST_GAP_MS=150`。Coding agent 的 tool loop 可能短時間多發；如果經常撞 RPM，分散到更多 IP，而不是提高單 IP RPM。
-- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話突然從 TW 跳到 US 很不自然。
+- **國家鎖**：`LOCK_COUNTRY=1`。同一個對話優先留在同一國；只有原本節點被判定 unhealthy 且同國沒有替代時，才跨國 failover。不要在正常情況下為了繞 RPM 任意換國。
 - **429 不重試**：`Retry-After` 是給你的；重試只會增加失敗紀錄。Gateway 已把 IP 停到重置。
 - **新 IP 暖機**：第一個請求用小一點的 prompt / 少量 output；不要一上線就打 32k 輸出或平行 10 個 session。
 - **Proxy 去重**：用 `verify-proxies` 確認 `egressKey` 不重複；同一個 `/64` 的多個 address 共用 quota。
