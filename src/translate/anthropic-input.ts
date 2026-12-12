@@ -8,8 +8,8 @@ import {
   decodeBase64Text,
   deriveSessionKey,
   ensureJsonArguments,
+  extractToolOutput,
   firstUserText,
-  toolOutputText,
 } from "./common.ts";
 
 export interface AnthropicPlan {
@@ -158,13 +158,19 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
           break;
         }
         case "tool_result": {
-          const content = toolOutputText(block.content);
+          const { text: toolText, images } = extractToolOutput(block.content);
           const prefix = block.is_error ? "Error: " : "";
           out.push({
             role: "tool",
             tool_call_id: String(block.tool_use_id ?? ""),
-            content: prefix + content,
+            content: prefix + toolText,
           });
+          if (images.length > 0) {
+            if (parts.length === 0) {
+              parts.push({ type: "text", text: "Image(s) returned by tool call:" });
+            }
+            parts.push(...images);
+          }
           break;
         }
         case "thinking":

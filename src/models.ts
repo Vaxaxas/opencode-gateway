@@ -46,7 +46,10 @@ function toModelInfo(raw: Record<string, any>): ModelInfo {
     context: Number(limit.context ?? 128_000),
     output: Number(limit.output ?? 32_000),
     tools: caps.tools?.supported !== false && caps.tools !== false,
-    vision: input.includes("image"),
+    vision: input.some((m: unknown) => {
+      const s = String(m ?? "").toLowerCase();
+      return s === "image" || s.startsWith("image/");
+    }),
     reasoning: !!(caps.reasoning?.supported ?? raw.reasoning),
     raw,
   };

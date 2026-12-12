@@ -9,8 +9,8 @@ import {
   decodeBase64Text,
   deriveSessionKey,
   ensureJsonArguments,
+  extractToolOutput,
   firstUserText,
-  toolOutputText,
   trimMessages,
 } from "./common.ts";
 import { estimateJsonTokens } from "../util/text.ts";
@@ -107,6 +107,9 @@ function convertFile(part: Record<string, any>, index: number): Record<string, u
       return { type: "text", text: `[Attached file: ${part.filename ?? "file"}]` };
     }
     const { mime, isBase64, payload } = parsed;
+    if (mime.startsWith("image/")) {
+      return imagePart(part.file_data);
+    }
     if (/^text\//.test(mime) || mime === "application/json") {
       let text = "";
       if (isBase64) {
@@ -210,10 +213,32 @@ function convertInput(
     }
   };
 
+  const pendingToolImages: Array<Record<string, unknown>> = [];
+  const mergeUserContent = (
+    images: Array<Record<string, unknown>>,
+    content: ChatMessage["content"],
+  ): Array<Record<string, unknown>> => {
+    const existing = Array.isArray(content)
+      ? content
+      : typeof content === "string" && content
+        ? [{ type: "text", text: content }]
+        : [];
+    return [{ type: "text", text: "Image(s) returned by tool call:" }, ...images, ...existing];
+  };
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    messages.push({
+      role: "user",
+      content: mergeUserContent(pendingToolImages.splice(0), ""),
+    });
+  };
+
   for (let index = 0; index < input.length; index++) {
     const raw = input[index];
     if (typeof raw === "string") {
-      messages.push({ role: "user", content: raw });
+      const content =
+        pendingToolImages.length > 0 ? mergeUserContent(pendingToolImages.splice(0), raw) : raw;
+      messages.push({ role: "user", content });
       items.push({ type: "message", role: "user", content: [{ type: "input_text", text: raw }] });
       continue;
     }
@@ -233,6 +258,14 @@ function convertInput(
       const nextVisited = new Set(opts.visited);
       nextVisited.add(refId);
       const nested = convertInput([resolved], { ...opts, baseMessages: undefined, visited: nextVisited });
+      if (pendingToolImages.length > 0) {
+        const first = nested.messages[0];
+        if (first?.role === "user") {
+          first.content = mergeUserContent(pendingToolImages.splice(0), first.content);
+        } else if (!first || first.role !== "tool") {
+          flushToolImages();
+        }
+      }
       messages.push(...nested.messages);
       continue;
     }
@@ -244,11 +277,20 @@ function convertInput(
       }
       const content = messageContent(item.content, index, role);
       const mappedRole = role === "developer" ? "system" : (role as ChatMessage["role"]);
-      messages.push({ role: mappedRole, content: content as ChatMessage["content"] });
+      if (mappedRole === "user" && pendingToolImages.length > 0) {
+        messages.push({
+          role: "user",
+          content: mergeUserContent(pendingToolImages.splice(0), content as ChatMessage["content"]),
+        });
+      } else {
+        flushToolImages();
+        messages.push({ role: mappedRole, content: content as ChatMessage["content"] });
+      }
       continue;
     }
 
     if (item.type === "function_call") {
+      flushToolImages();
       const rawArgs =
         typeof item.arguments === "string"
           ? item.arguments
@@ -264,15 +306,18 @@ function convertInput(
     }
 
     if (item.type === "function_call_output") {
+      const { text, images } = extractToolOutput(item.output);
       messages.push({
         role: "tool",
         tool_call_id: String(item.call_id ?? ""),
-        content: toolOutputText(item.output),
+        content: text,
       });
+      if (images.length > 0) pendingToolImages.push(...images);
       continue;
     }
 
     if (item.type === "custom_tool_call") {
+      flushToolImages();
       opts.customTools.add(String(item.name ?? ""));
       pushAssistantCall({
         id: String(item.call_id ?? item.id ?? mintResponseItemId("call")),
@@ -283,11 +328,13 @@ function convertInput(
     }
 
     if (item.type === "custom_tool_call_output") {
+      const { text, images } = extractToolOutput(item.output);
       messages.push({
         role: "tool",
         tool_call_id: String(item.call_id ?? ""),
-        content: toolOutputText(item.output),
+        content: text,
       });
+      if (images.length > 0) pendingToolImages.push(...images);
       continue;
     }
 
@@ -299,6 +346,7 @@ function convertInput(
     throw unsupported(`Responses input item type '${item.type}' is not supported`, `input[${index}]`);
   }
 
+  flushToolImages();
   return { messages, items };
 }
 

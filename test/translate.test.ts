@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
+import { ModelRegistry } from "../src/models.ts";
+import { Logger } from "../src/util/log.ts";
 import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../src/translate/anthropic.ts";
 import { applyTruncation, buildResponse, ResponsesStream, prepareResponses } from "../src/translate/responses.ts";
 import { buildAnthropicChat } from "../src/translate/upstream.ts";
@@ -533,5 +535,149 @@ describe("translation & SSE regression fixes", () => {
       })(),
     ).rejects.toThrow("upstream chunk timeout");
     expect(aborted).toBe(true);
+  });
+
+  test("Responses tool outputs extract input_image into contiguous trailing user message", () => {
+    const plan = prepareResponses(
+      {
+        model: "mock",
+        input: [
+          { type: "message", role: "user", content: "Read both screenshots" },
+          { type: "function_call", call_id: "c1", name: "read", arguments: "{\"path\":\"/tmp/a.png\"}" },
+          { type: "function_call", call_id: "c2", name: "read", arguments: "{\"path\":\"/tmp/b.png\"}" },
+          {
+            type: "function_call_output",
+            call_id: "c1",
+            output: [
+              { type: "input_text", text: "Read /tmp/a.png" },
+              { type: "input_image", image_url: "data:image/png;base64,AAA", detail: "high" },
+            ],
+          },
+          {
+            type: "function_call_output",
+            call_id: "c2",
+            output: [{ type: "input_image", image_url: "data:image/jpeg;base64,BBB" }],
+          },
+        ],
+      },
+      { cfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+
+    expect(plan.messages).toEqual([
+      { role: "user", content: "Read both screenshots" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "read", arguments: "{\"path\":\"/tmp/a.png\"}" } },
+          { id: "c2", type: "function", function: { name: "read", arguments: "{\"path\":\"/tmp/b.png\"}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: "Read /tmp/a.png" },
+      { role: "tool", tool_call_id: "c2", content: "[Image attached in following user message]" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Image(s) returned by tool call:" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAA", detail: "high" } },
+          { type: "image_url", image_url: { url: "data:image/jpeg;base64,BBB" } },
+        ],
+      },
+    ]);
+
+    const mergedPlan = prepareResponses(
+      {
+        model: "mock",
+        input: [
+          { type: "function_call", call_id: "c3", name: "read", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "c3",
+            output: [{ type: "input_image", image_url: "data:image/png;base64,CCC" }],
+          },
+          { type: "message", role: "user", content: "What color is it?" },
+        ],
+      },
+      { cfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+    expect(mergedPlan.messages[2]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Image(s) returned by tool call:" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,CCC" } },
+        { type: "text", text: "What color is it?" },
+      ],
+    });
+  });
+
+  test("Anthropic tool_result extracts image blocks into following user message", () => {
+    const plan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: "Inspect /tmp/s1.png" },
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "toolu_1", name: "read", input: { path: "/tmp/s1.png" } }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_1",
+                content: [
+                  { type: "text", text: "Read image file [image/png]" },
+                  { type: "image", source: { type: "base64", media_type: "image/png", data: "PNGDATA" } },
+                ],
+              },
+              { type: "text", text: "Summarize what you see." },
+            ],
+          },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+
+    expect(plan.messages).toEqual([
+      { role: "user", content: "Inspect /tmp/s1.png" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "toolu_1", type: "function", function: { name: "read", arguments: "{\"path\":\"/tmp/s1.png\"}" } }],
+      },
+      { role: "tool", tool_call_id: "toolu_1", content: "Read image file [image/png]" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Image(s) returned by tool call:" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,PNGDATA" } },
+          { type: "text", text: "Summarize what you see." },
+        ],
+      },
+    ]);
+  });
+
+  test("ModelRegistry detects MIME image/* input modalities as vision=true", async () => {
+    const origFetch = globalThis.fetch;
+    (globalThis as any).fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: "deepseek-v4.1-flash-free", name: "DS", modalities: { input: ["text", "image/jpeg", "image/png"] } },
+            { id: "iceman-free", name: "Ice", modalities: { input: ["text"] } },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    try {
+      const reg = new ModelRegistry({ ...loadConfig(), egressMode: "direct", freeModelsOnly: true } as any, new Logger("none"));
+      await reg.refresh();
+      expect(reg.get("deepseek-v4.1-flash-free")?.vision).toBe(true);
+      expect(reg.get("iceman-free")?.vision).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

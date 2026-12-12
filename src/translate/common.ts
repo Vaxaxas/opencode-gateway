@@ -18,6 +18,13 @@ export function estimateChatTokens(messages: ChatMessage[], tools?: ChatTool[]):
   for (const m of messages) {
     total += 3;
     total += estimateTokens(contentText(m.content));
+    if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url") {
+          total += 256;
+        }
+      }
+    }
     if (m.tool_calls) total += estimateJsonTokens(m.tool_calls) + 4;
     if (m.name) total += estimateTokens(m.name);
   }
@@ -108,33 +115,98 @@ export function deriveSessionKey(opts: {
   ).slice(0, 40)}`;
 }
 
-export function toolOutputText(output: unknown): string {
-  if (typeof output === "string") return output;
+export interface ExtractedToolOutput {
+  text: string;
+  images: Array<Record<string, unknown>>;
+}
+
+function extractToolImagePart(p: Record<string, unknown>): Record<string, unknown> | null {
+  if (p.type === "input_image" || p.type === "image_url") {
+    const rawUrl = p.image_url;
+    const url =
+      typeof rawUrl === "string"
+        ? rawUrl
+        : rawUrl && typeof rawUrl === "object" && typeof (rawUrl as Record<string, unknown>).url === "string"
+          ? String((rawUrl as Record<string, unknown>).url)
+          : "";
+    if (!url) return null;
+    const detail =
+      typeof p.detail === "string"
+        ? p.detail
+        : rawUrl && typeof rawUrl === "object" && typeof (rawUrl as Record<string, unknown>).detail === "string"
+          ? String((rawUrl as Record<string, unknown>).detail)
+          : undefined;
+    return {
+      type: "image_url",
+      image_url: { url, ...(detail ? { detail } : {}) },
+    };
+  }
+  if (p.type === "image") {
+    const src = p.source && typeof p.source === "object" ? (p.source as Record<string, unknown>) : null;
+    let url = "";
+    if (src) {
+      if (src.type === "base64") {
+        const mime = typeof src.media_type === "string" && src.media_type ? src.media_type : "image/png";
+        const data = typeof src.data === "string" ? src.data : "";
+        if (data) url = `data:${mime};base64,${data}`;
+      } else if (src.type === "url" && typeof src.url === "string") {
+        url = src.url;
+      }
+    } else if (typeof p.data === "string" && p.data) {
+      const mime = typeof p.mimeType === "string" && p.mimeType ? p.mimeType : "image/png";
+      url = `data:${mime};base64,${p.data}`;
+    }
+    if (!url) return null;
+    return { type: "image_url", image_url: { url } };
+  }
+  return null;
+}
+
+export function extractToolOutput(output: unknown): ExtractedToolOutput {
+  if (typeof output === "string") return { text: output, images: [] };
   if (Array.isArray(output)) {
-    return output
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (part && typeof part === "object") {
-          const p = part as Record<string, unknown>;
-          if (typeof p.text === "string") return p.text;
-          if (typeof p.content === "string") return p.content;
-          if (p.type === "image_url" || p.type === "image") return "[image attached]";
-          if (typeof p.image_url === "object" && p.image_url && typeof (p.image_url as any).url === "string") {
-            return `[image: ${(p.image_url as any).url}]`;
-          }
+    const texts: string[] = [];
+    const images: Array<Record<string, unknown>> = [];
+    for (const part of output) {
+      if (typeof part === "string") {
+        if (part) texts.push(part);
+        continue;
+      }
+      if (part && typeof part === "object") {
+        const p = part as Record<string, unknown>;
+        const img = extractToolImagePart(p);
+        if (img) {
+          images.push(img);
+          continue;
         }
-        return JSON.stringify(part);
-      })
-      .filter(Boolean)
-      .join("\n");
+        if (typeof p.text === "string") {
+          if (p.text) texts.push(p.text);
+          continue;
+        }
+        if (typeof p.content === "string") {
+          if (p.content) texts.push(p.content);
+          continue;
+        }
+      }
+      texts.push(JSON.stringify(part));
+    }
+    const joined = texts.filter(Boolean).join("\n");
+    return {
+      text: joined || (images.length > 0 ? "[Image attached in following user message]" : ""),
+      images,
+    };
   }
   if (output && typeof output === "object") {
     const o = output as Record<string, unknown>;
-    if (typeof o.content === "string") return o.content;
-    if (typeof o.text === "string") return o.text;
-    return JSON.stringify(output);
+    if (typeof o.content === "string") return { text: o.content, images: [] };
+    if (typeof o.text === "string") return { text: o.text, images: [] };
+    return { text: JSON.stringify(output), images: [] };
   }
-  return String(output ?? "");
+  return { text: String(output ?? ""), images: [] };
+}
+
+export function toolOutputText(output: unknown): string {
+  return extractToolOutput(output).text;
 }
 
 export function ensureJsonArguments(value: string): string {
