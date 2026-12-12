@@ -6,13 +6,13 @@ import { loadConfig } from "../src/config.ts";
 import { ModelRegistry } from "../src/models.ts";
 import { EgressPool } from "../src/pool/pool.ts";
 import { Store } from "../src/store.ts";
-import { UpstreamRunner } from "../src/upstream/runner.ts";
+import { bodyHasCliFingerprint, isExactMidnightGate429, UpstreamRunner } from "../src/upstream/runner.ts";
 import { Logger } from "../src/util/log.ts";
-import { utcDay } from "../src/util/text.ts";
+import { nextUtcMidnight, utcDay } from "../src/util/text.ts";
 
 function testConfig() {
   return {
-    ...loadConfig(),
+    ...loadConfig({}),
     proxies: [],
     proxyFile: undefined,
     egressMode: "direct" as const,
@@ -429,12 +429,10 @@ describe("egress pool", () => {
 
   test("parses 4-field proxies with tier and updates tier on reload", () => {
     const dir = mkdtempSync(join(tmpdir(), "oc-gw-pool-"));
-    const prevFile = process.env.PROXY_FILE;
     try {
       const filePath = join(dir, "proxies.txt");
       writeFileSync(filePath, "wg-1|http://127.0.0.1:19988|RO|1\nsocks-1|http://127.0.0.1:19989|US|2\n");
-      process.env.PROXY_FILE = filePath;
-      const cfg = loadConfig();
+      const cfg = loadConfig({ PROXY_FILE: filePath });
       expect(cfg.proxies.map((p) => [p.id, p.country, p.tier])).toEqual([
         ["wg-1", "RO", 1],
         ["socks-1", "US", 2],
@@ -458,8 +456,6 @@ describe("egress pool", () => {
       expect(pool.list()[0]!.tier).toBe(3);
       store.close();
     } finally {
-      if (prevFile === undefined) delete process.env.PROXY_FILE;
-      else process.env.PROXY_FILE = prevFile;
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -628,8 +624,13 @@ describe("egress pool", () => {
   test("ModelRegistry uses preferred proxy callback and stops its timer on stop()", async () => {
     const origFetch = globalThis.fetch;
     const seenProxies: string[] = [];
+    let markFetched!: () => void;
+    const fetchedGate = new Promise<void>((resolve) => {
+      markFetched = resolve;
+    });
     (globalThis as any).fetch = async (_input: unknown, init?: any) => {
       seenProxies.push(init?.proxy?.url ?? "direct");
+      markFetched();
       return new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash-free", name: "DS" }] }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -646,10 +647,7 @@ describe("egress pool", () => {
         "http://127.0.0.1:19969",
       ]);
       registry.start();
-      const deadline = Date.now() + 1000;
-      while (seenProxies.length === 0 && Date.now() < deadline) {
-        await Bun.sleep(5);
-      }
+      await fetchedGate;
       expect(seenProxies[0]).toBe("http://127.0.0.1:19969");
       registry.stop();
       expect((registry as any).refreshTimer).toBeUndefined();
@@ -818,17 +816,25 @@ describe("egress pool", () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
+    let rejectLate!: (err: Error) => void;
+    let markAborted!: () => void;
+    const abortedGate = new Promise<void>((resolve) => {
+      markAborted = resolve;
+    });
     (globalThis as any).fetch = (_input: unknown, init?: { signal?: AbortSignal }) =>
       new Promise((_resolve, reject) => {
+        rejectLate = reject;
         init?.signal?.addEventListener("abort", () => {
-          setTimeout(() => reject(new Error("late abort rejection")), 25);
+          markAborted();
         });
       });
 
     try {
       const registry = new ModelRegistry({ ...testConfig(), egressMode: "direct" } as any, new Logger("none"));
-      await expect((registry as any).fetchCatalogJson(null, 15)).rejects.toThrow("models fetch timeout");
-      await Bun.sleep(60);
+      await expect((registry as any).fetchCatalogJson(null, 20)).rejects.toThrow("models fetch timeout");
+      await abortedGate;
+      rejectLate(new Error("late abort rejection"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
       expect(unhandled.length).toBe(0);
     } finally {
       process.off("unhandledRejection", onUnhandled);
@@ -1345,6 +1351,375 @@ describe("egress pool", () => {
     } finally {
       globalThis.fetch = origFetch;
       store.close();
+    }
+  });
+
+  test("pool.drain() aborts in-flight probeAll() and skips store writes after stop()", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    let markStarted!: () => void;
+    const startedGate = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let aborted = false;
+    (globalThis as any).fetch = (_url: unknown, init?: { signal?: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        markStarted();
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      });
+
+    try {
+      const pool = new EgressPool(
+        {
+          ...testConfig(),
+          egressMode: "proxy_only",
+          allowDirect: false,
+          probeIntervalMs: 60_000,
+          probeTimeoutMs: 5_000,
+          proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19918", country: "US" }],
+        } as any,
+        store,
+        new Logger("none"),
+      );
+      const probePromise = pool.probeAll();
+      await startedGate;
+      await pool.drain(1000);
+      await probePromise;
+      store.close();
+      expect(aborted).toBe(true);
+      expect(store.isClosed).toBe(true);
+      expect(pool.list()[0]!.lastProbeAt).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
+
+  test("acquire honors AbortSignal, balanced eviction respects RPM, and pinned country waits when busy", async () => {
+    const store = new Store(":memory:");
+    const pool = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        isolationMode: "balanced",
+        maxSessionsPerRoute: 1,
+        maxConcurrentPerRoute: 1,
+        sessionIdleEvictMs: 0,
+        routeRpm: 1,
+        acquireWaitMs: 300,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "us-1", label: "us-1", url: "http://127.0.0.1:19919", country: "US" },
+          { id: "de-1", label: "de-1", url: "http://127.0.0.1:19920", country: "DE" },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+
+    // 1. Pre-aborted signal returns 499 immediately
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await expect(pool.acquire({ sessionKey: "s-abort", signal: ctrl.signal })).rejects.toMatchObject({
+      status: 499,
+      code: "cancelled",
+    });
+
+    // 2. Balanced LRU eviction must NOT evict idle s-us when us-1 is RPM-exhausted
+    const l1 = await pool.acquire({ sessionKey: "s-us", country: "US" });
+    expect(l1.route.id).toBe("us-1");
+    l1.release({ ok: true, status: 200, latencyMs: 50 });
+
+    const l2 = await pool.acquire({ sessionKey: "s-new-us", country: "US" });
+    // us-1 is at RPM=1, so s-new-us fails over across country to de-1 WITHOUT evicting s-us
+    expect(l2.route.id).toBe("de-1");
+    expect(store.getAffinity("s-us")?.routeId).toBe("us-1");
+    l2.release({ ok: true, status: 200, latencyMs: 50 });
+
+    // 3. Pinned US session hitting brief concurrency stays on us-1 instead of jumping to DE
+    const pool2 = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "proxy_only",
+        allowDirect: false,
+        lockCountry: true,
+        maxConcurrentPerRoute: 1,
+        routeRpm: 100,
+        acquireWaitMs: 400,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "us-1", label: "us-1", url: "http://127.0.0.1:19921", country: "US" },
+          { id: "de-1", label: "de-1", url: "http://127.0.0.1:19922", country: "DE" },
+        ],
+      } as any,
+      store,
+      new Logger("none"),
+    );
+    store.setAffinity("s-pin", "us-1", 60_000);
+    const holder = await pool2.acquire({ sessionKey: "s-pin", country: "US" });
+    setTimeout(() => holder.release({ ok: true, status: 200, latencyMs: 40 }), 40);
+    const waiter = await pool2.acquire({ sessionKey: "s-pin", country: "US" });
+    expect(waiter.route.id).toBe("us-1");
+    waiter.release({ ok: false, status: 499 });
+    store.close();
+  });
+
+  test("UpstreamRunner: anti-poisoning preserves affinities, non-quota 429 fails over with allowQuotaFailover=false, empty apiKey uses public, and streamError keeps failure telemetry", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    const reqSpec = {
+      baseUrl: "http://mock-upstream",
+      body: {},
+      sessionId: "ses_1",
+      projectId: "proj_1",
+      apiKey: "",
+      userAgent: "opencode/latest/2.4.3/cli",
+      headerTimeoutMs: 5000,
+      chunkTimeoutMs: 5000,
+      totalTimeoutMs: 5000,
+    };
+
+    try {
+      // 1. Anti-poisoning preserves existing affinities on lowUsageActive routes + sends Bearer public
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        maxAttempts: 3,
+        quarantineMs: 20_000,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19931", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19932", country: "DE" },
+        ],
+      };
+      const pool1 = new EgressPool(cfg as any, store, new Logger("none"));
+      const day = utcDay();
+      store.incrementQuota("route:p1", day);
+      store.incrementQuota("route:p2", day);
+      store.setAffinity("keep-p1", "p1", 60_000);
+      store.setAffinity("keep-p2", "p2", 60_000);
+      // Reload into pool's affinity map
+      const pool1b = new EgressPool(cfg as any, store, new Logger("none"));
+      const authHeaders: string[] = [];
+      (globalThis as any).fetch = async (_u: unknown, init?: any) => {
+        authHeaders.push(String(init?.headers?.authorization ?? ""));
+        return new Response(
+          JSON.stringify({ error: { type: "FreeUsageLimitError", message: "limit" } }),
+          { status: 429, headers: { "retry-after": "36000" } },
+        );
+      };
+      const runner1 = new UpstreamRunner(cfg as any, pool1b, new Logger("none"));
+      await expect(runner1.stream(reqSpec, { sessionKey: "s-ap2", model: "m" }).next()).rejects.toMatchObject({
+        status: 429,
+      });
+      expect(authHeaders).toEqual(["Bearer public", "Bearer public"]);
+      expect(store.getAffinity("keep-p1")?.routeId).toBe("p1");
+      expect(store.getAffinity("keep-p2")?.routeId).toBe("p2");
+
+      // 2. Non-quota rate-limit 429 still fails over when allowQuotaFailover=false; direct fallback works when allowDirect=true
+      const store2 = new Store(":memory:");
+      const cfg2 = {
+        ...testConfig(),
+        egressMode: "auto" as const,
+        allowDirect: true,
+        quotaFailover: false,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19933", country: "US" }],
+      };
+      const pool2 = new EgressPool(cfg2 as any, store2, new Logger("none"));
+      let call2 = 0;
+      (globalThis as any).fetch = async () => {
+        call2++;
+        if (call2 === 1) {
+          return new Response(JSON.stringify({ error: { type: "rate_limit", message: "slow down" } }), { status: 429 });
+        }
+        return new Response('data: {"choices":[{"delta":{"content":"via-direct"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+      const runner2 = new UpstreamRunner(cfg2 as any, pool2, new Logger("none"));
+      const evs2: any[] = [];
+      for await (const ev of runner2.stream(reqSpec, { sessionKey: "s-rl-direct", model: "m", allowQuotaFailover: false })) {
+        evs2.push(ev);
+      }
+      expect(call2).toBe(2);
+      expect(evs2.some((e) => e.type === "text" && e.text === "via-direct")).toBe(true);
+
+      // 3. streamError after content keeps route.failures and lastError instead of resetting to 0/null
+      const p1 = pool2.list().find((r) => r.id === "p1")!;
+      p1.cooldownUntil = 0;
+      p1.failures = 1;
+      (globalThis as any).fetch = async () =>
+        new Response(
+          'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {"error":{"message":"midstream fail"}}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      const evs3: any[] = [];
+      for await (const ev of runner2.stream(reqSpec, { sessionKey: "s-partial-err", model: "m" })) {
+        evs3.push(ev);
+      }
+      expect(evs3.some((e) => e.type === "error")).toBe(true);
+      expect(p1.failures).toBe(1);
+      expect(p1.lastError).toBe("midstream fail");
+
+      // 4. streamFailed preserves err.message in route.lastError
+      (globalThis as any).fetch = async () => new Response("<html>login</html>", { status: 200, headers: { "content-type": "text/html" } });
+      await expect(
+        runner2.stream(reqSpec, { sessionKey: "s-html", model: "m", attempts: 1 }).next(),
+      ).rejects.toMatchObject({ status: 502 });
+      expect(p1.lastError).toContain("no SSE data");
+      store2.close();
+      void pool1;
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
+
+  test("exact UTC midnight gate-429 detection prevents pool poisoning without blocking real jittered quota 429s", async () => {
+    const fixedNow = Date.UTC(2026, 11, 12, 6, 10, 0);
+    const msToMid = nextUtcMidnight(fixedNow) - fixedNow;
+    expect(isExactMidnightGate429(String(Math.round(msToMid / 1000)), msToMid, true, fixedNow)).toBe(true);
+    expect(isExactMidnightGate429(String(Math.round(msToMid / 1000) + 1), msToMid + 1000, true, fixedNow)).toBe(true);
+    expect(isExactMidnightGate429(String(Math.round(msToMid / 1000) + 90), msToMid + 90_000, true, fixedNow)).toBe(false);
+    expect(isExactMidnightGate429(null, msToMid, true, fixedNow)).toBe(false);
+    expect(isExactMidnightGate429(String(Math.round(msToMid / 1000)), msToMid, false, fixedNow)).toBe(false);
+
+    const origFetch = globalThis.fetch;
+    const reqSpec = {
+      baseUrl: "http://mock-upstream",
+      body: {},
+      sessionId: "ses_gate",
+      projectId: "proj_gate",
+      apiKey: "public",
+      userAgent: "opencode/latest/2.4.3/cli",
+      headerTimeoutMs: 5000,
+      chunkTimeoutMs: 5000,
+      totalTimeoutMs: 5000,
+    };
+
+    try {
+      // 1. Fingerprint disabled (INJECT_ENV_BLOCK=0) + exact midnight 429: halt on attempt 1, 0 routes blocked.
+      const store1 = new Store(":memory:");
+      const cfg1 = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        injectEnvBlock: false,
+        injectCoreTools: true,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19941", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19942", country: "DE" },
+          { id: "p3", label: "p3", url: "http://127.0.0.1:19943", country: "JP" },
+        ],
+      };
+      const pool1 = new EgressPool(cfg1 as any, store1, new Logger("none"));
+      let calls1 = 0;
+      (globalThis as any).fetch = async () => {
+        calls1++;
+        const exactSec = Math.round((nextUtcMidnight(Date.now()) - Date.now()) / 1000);
+        return new Response(
+          JSON.stringify({ error: { type: "FreeUsageLimitError", message: "Free usage limit reached" } }),
+          { status: 429, headers: { "retry-after": String(exactSec) } },
+        );
+      };
+      const runner1 = new UpstreamRunner(cfg1 as any, pool1, new Logger("none"));
+      await expect(runner1.stream(reqSpec, { sessionKey: "s-gate-1", model: "m" }).next()).rejects.toMatchObject({
+        status: 429,
+        code: "free_tier_gate_429",
+        retryAfterMs: 15_000,
+      });
+      expect(calls1).toBe(1);
+      expect(pool1.list().every((r) => r.quotaUntil === 0 && r.cooldownUntil === 0)).toBe(true);
+
+      // 1b. Paid UPSTREAM_API_KEY + exact midnight 429 is NOT misclassified as free_tier_gate_429.
+      const paidReq = { ...reqSpec, apiKey: "sk-paid-account" };
+      let paidCalls = 0;
+      (globalThis as any).fetch = async () => {
+        paidCalls++;
+        const exactSec = Math.round((nextUtcMidnight(Date.now()) - Date.now()) / 1000);
+        return new Response(
+          JSON.stringify({ error: { type: "GoUsageLimitError", message: "Go usage limit reached" } }),
+          { status: 429, headers: { "retry-after": String(exactSec) } },
+        );
+      };
+      await expect(
+        runner1.stream(paidReq, { sessionKey: "s-paid-429", model: "m", allowQuotaFailover: false }).next(),
+      ).rejects.toMatchObject({
+        status: 429,
+        code: "rate_limit_exceeded",
+      });
+      expect(paidCalls).toBe(1);
+
+      // 1c. bodyHasCliFingerprint checks actual payload (<env> + 5 core tools).
+      expect(bodyHasCliFingerprint({})).toBe(false);
+      expect(
+        bodyHasCliFingerprint({
+          messages: [{ role: "system", content: "<env>\n  Working directory: .\n</env>" }],
+          tools: ["edit", "glob", "grep", "read", "shell"].map((name) => ({ type: "function", function: { name } })),
+        }),
+      ).toBe(true);
+      store1.close();
+
+      // 2. Fingerprint enabled + exact midnight 429 across routes: confirm on at most 2 routes, 0 routes poisoned.
+      const store2 = new Store(":memory:");
+      const cfg2 = { ...cfg1, injectEnvBlock: true, injectCoreTools: true };
+      const pool2 = new EgressPool(cfg2 as any, store2, new Logger("none"));
+      let calls2 = 0;
+      (globalThis as any).fetch = async () => {
+        calls2++;
+        const exactSec = Math.round((nextUtcMidnight(Date.now()) - Date.now()) / 1000);
+        return new Response(
+          JSON.stringify({ error: { type: "FreeUsageLimitError", message: "Free usage limit reached" } }),
+          { status: 429, headers: { "retry-after": String(exactSec) } },
+        );
+      };
+      const runner2 = new UpstreamRunner(cfg2 as any, pool2, new Logger("none"));
+      await expect(runner2.stream(reqSpec, { sessionKey: "s-gate-2", model: "m" }).next()).rejects.toMatchObject({
+        status: 429,
+        code: "free_tier_gate_429",
+      });
+      expect(calls2).toBe(2);
+      expect(pool2.list().every((r) => r.quotaUntil === 0 && r.cooldownUntil === 0)).toBe(true);
+      store2.close();
+
+      // 3. Real per-IP quota 429 (jittered Retry-After past midnight) still blocks route 1 and fails over to route 2.
+      const store3 = new Store(":memory:");
+      const pool3 = new EgressPool(cfg2 as any, store3, new Logger("none"));
+      let calls3 = 0;
+      (globalThis as any).fetch = async () => {
+        calls3++;
+        if (calls3 === 1) {
+          const jitteredSec = Math.round((nextUtcMidnight(Date.now()) - Date.now()) / 1000) + 900;
+          return new Response(
+            JSON.stringify({ error: { type: "FreeUsageLimitError", message: "Free usage limit reached" } }),
+            { status: 429, headers: { "retry-after": String(jitteredSec) } },
+          );
+        }
+        return new Response('data: {"choices":[{"delta":{"content":"ok-route2"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+      const runner3 = new UpstreamRunner(cfg2 as any, pool3, new Logger("none"));
+      const evs: any[] = [];
+      for await (const ev of runner3.stream(reqSpec, { sessionKey: "s-real-jitter", model: "m" })) {
+        evs.push(ev);
+      }
+      expect(calls3).toBe(2);
+      expect(evs.some((e) => e.type === "text" && e.text === "ok-route2")).toBe(true);
+      expect(pool3.list().filter((r) => r.quotaUntil > Date.now()).length).toBe(1);
+      store3.close();
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

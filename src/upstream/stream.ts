@@ -125,6 +125,7 @@ export async function* parseChatStream(
   let sawPayload = false;
   let sawDone = false;
   let sawFinish = false;
+  let emittedToolCount = 0;
   const tools = new Map<number, ToolState>();
 
   for await (const wire of readSse(response.body, opts)) {
@@ -171,7 +172,8 @@ export async function* parseChatStream(
         for (const raw of delta.tool_calls) {
           const tc = asRecord(raw);
           if (!tc) continue;
-          const index = Number(tc.index ?? 0);
+          const rawIndex = Number(tc.index ?? 0);
+          const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0;
           const fn = asRecord(tc.function) ?? {};
           let state = tools.get(index);
           const hasExplicitId = typeof tc.id === "string" && tc.id.length > 0;
@@ -194,6 +196,7 @@ export async function* parseChatStream(
           }
           if (!state.started && state.name) {
             state.started = true;
+            emittedToolCount++;
             yield { type: "tool_start", index, id: state.id, name: state.name };
             if (state.pendingArgs) {
               const buffered = state.pendingArgs;
@@ -231,13 +234,14 @@ export async function* parseChatStream(
   for (const [index, state] of tools) {
     if (!state.started && state.pendingArgs) {
       state.started = true;
+      emittedToolCount++;
       yield { type: "tool_start", index, id: state.id, name: state.name };
       yield { type: "tool_args", index, delta: state.pendingArgs };
       state.pendingArgs = "";
     }
     if (state.started) yield { type: "tool_end", index };
   }
-  yield { type: "finish", reason: finish ?? (tools.size > 0 ? "tool_calls" : "stop") };
+  yield { type: "finish", reason: finish ?? (emittedToolCount > 0 ? "tool_calls" : "stop") };
 }
 
 export function* parseChatCompletion(json: Record<string, any>): Generator<UpstreamEvent> {
@@ -261,7 +265,7 @@ export function* parseChatCompletion(json: Record<string, any>): Generator<Upstr
   for (let index = 0; index < calls.length; index++) {
     const tc = asRecord(calls[index]);
     const fn = asRecord(tc?.function) ?? {};
-    const id = typeof tc?.id === "string" ? tc.id : mintCallId();
+    const id = typeof tc?.id === "string" && tc.id.length > 0 ? tc.id : mintCallId();
     const name = typeof fn.name === "string" ? fn.name : "";
     yield { type: "tool_start", index, id, name };
     const args = typeof fn.arguments === "string" ? fn.arguments : "";
@@ -300,10 +304,12 @@ export function collectEvents(events: Iterable<UpstreamEvent>): {
         reasoning += ev.text;
         break;
       case "tool_start":
-        calls[ev.index] = { id: ev.id, name: ev.name, arguments: "" };
+        if (Number.isInteger(ev.index) && ev.index >= 0) {
+          calls[ev.index] = { id: ev.id, name: ev.name, arguments: "" };
+        }
         break;
       case "tool_args": {
-        const call = calls[ev.index];
+        const call = Number.isInteger(ev.index) && ev.index >= 0 ? calls[ev.index] : undefined;
         if (call) call.arguments += ev.delta;
         break;
       }
@@ -321,11 +327,12 @@ export function collectEvents(events: Iterable<UpstreamEvent>): {
     }
   }
 
+  const toolCalls = calls.filter(Boolean);
   return {
     text,
     reasoning,
-    toolCalls: calls.filter(Boolean),
-    finishReason: finishReason ?? (calls.length > 0 ? "tool_calls" : "stop"),
+    toolCalls,
+    finishReason: finishReason ?? (toolCalls.length > 0 ? "tool_calls" : "stop"),
     usage,
     error,
   };

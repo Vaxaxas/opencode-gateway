@@ -100,17 +100,38 @@ export function parseConnectHead(head: string): { host: string; port: number } {
 
 function sendError(socket: Socket, status: number, reason: string): void {
   if (socket.destroyed || !socket.writable) return;
+  if (socket.listenerCount("error") === 0) {
+    socket.on("error", () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+  }
   const body = `${reason}\n`;
+  // Tunnel was never established; revert allowHalfOpen so TCP FIN tears down
+  // cleanly without racing an immediate RST against unread error bytes.
+  (socket as { allowHalfOpen?: boolean }).allowHalfOpen = false;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  const killTimer = setTimeout(() => {
+    if (!socket.destroyed) socket.destroy();
+  }, 2_000);
+  killTimer.unref();
+  timers.push(killTimer);
+  socket.once("close", () => {
+    for (const t of timers) clearTimeout(t);
+  });
   socket.end(
     `HTTP/1.1 ${status} ${reason}\r\n` +
       "Connection: close\r\n" +
       "Content-Type: text/plain\r\n" +
       `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
       body,
+    () => {
+      const grace = setTimeout(() => {
+        if (!socket.destroyed) socket.destroy();
+      }, 50);
+      grace.unref();
+      timers.push(grace);
+    },
   );
-  setTimeout(() => {
-    if (!socket.destroyed) socket.destroy();
-  }, 2_000).unref();
 }
 
 /** Read exactly one HTTP CONNECT request, leaving any pipelined bytes intact. */
@@ -122,6 +143,7 @@ export function readConnect(socket: Socket): Promise<ConnectRequest> {
     const cleanup = (): void => {
       clearTimeout(timer);
       socket.off("data", onData);
+      socket.off("end", onEnd);
       socket.off("error", onError);
       socket.off("close", onClose);
     };
@@ -137,12 +159,17 @@ export function readConnect(socket: Socket): Promise<ConnectRequest> {
 
     const onData = (chunk: Buffer): void => {
       buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > 32 * 1024) {
+      const end = buffer.indexOf("\r\n\r\n");
+      if (end === -1) {
+        if (buffer.length > 32 * 1024) {
+          finish(new Error("CONNECT header too large"));
+        }
+        return;
+      }
+      if (end > 32 * 1024) {
         finish(new Error("CONNECT header too large"));
         return;
       }
-      const end = buffer.indexOf("\r\n\r\n");
-      if (end === -1) return;
 
       const head = buffer.subarray(0, end).toString("latin1");
       try {
@@ -154,9 +181,11 @@ export function readConnect(socket: Socket): Promise<ConnectRequest> {
     };
 
     const onError = (err: Error): void => finish(err);
+    const onEnd = (): void => finish(new Error("client closed before CONNECT"));
     const onClose = (): void => finish(new Error("client closed before CONNECT"));
 
     socket.on("data", onData);
+    socket.once("end", onEnd);
     socket.once("error", onError);
     socket.once("close", onClose);
   });
@@ -164,13 +193,44 @@ export function readConnect(socket: Socket): Promise<ConnectRequest> {
 
 export type SocksConnector = typeof SocksClient.createConnection;
 
+function waitForDrainOrClose(target: Socket, peer: Socket): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      target.off("drain", done);
+      target.off("close", done);
+      target.off("error", done);
+      peer.off("close", done);
+      peer.off("error", done);
+      resolve();
+    };
+    target.once("drain", done);
+    target.once("close", done);
+    target.once("error", done);
+    peer.once("close", done);
+    peer.once("error", done);
+  });
+}
+
 export async function handleConnection(
   client: Socket,
   upstream: Upstream,
   idleTimeoutMs = 300_000,
   connectSocks: SocksConnector = SocksClient.createConnection,
 ): Promise<void> {
+  // Bun's node:net createServer({ allowHalfOpen: true }) does not propagate
+  // allowHalfOpen to accepted sockets; set it explicitly so client FIN leaves
+  // the writable half open for the upstream response.
+  (client as { allowHalfOpen?: boolean }).allowHalfOpen = true;
   client.setNoDelay(true);
+
+  let clientClosed = client.destroyed;
+  let remote: Socket | null = null;
+  const closeBoth = (): void => {
+    clientClosed = true;
+    if (!client.destroyed) client.destroy();
+    if (remote && !remote.destroyed) remote.destroy();
+  };
+  client.on("error", closeBoth);
 
   let request: ConnectRequest;
   try {
@@ -183,17 +243,8 @@ export async function handleConnection(
     return;
   }
 
-  let clientClosed = client.destroyed;
-  let remote: Socket | null = null;
-  const closeBoth = (): void => {
-    clientClosed = true;
-    if (!client.destroyed) client.destroy();
-    if (remote && !remote.destroyed) remote.destroy();
-  };
-  client.on("error", closeBoth);
   client.on("close", closeBoth);
-
-  if (clientClosed) return;
+  if (clientClosed || client.destroyed) return;
 
   try {
     const result = await connectSocks({
@@ -224,8 +275,22 @@ export async function handleConnection(
     return;
   }
 
+  (remote as { allowHalfOpen?: boolean }).allowHalfOpen = true;
   remote.on("error", closeBoth);
-  remote.on("close", closeBoth);
+  remote.on("close", (hadError) => {
+    if (hadError || !remote?.readableEnded) {
+      closeBoth();
+      return;
+    }
+    if (client.destroyed) return;
+    if (client.writableFinished) {
+      client.destroy();
+    } else {
+      client.once("finish", () => {
+        if (!client.destroyed) client.destroy();
+      });
+    }
+  });
   remote.setNoDelay(true);
   client.setKeepAlive(true, 30_000);
   remote.setKeepAlive(true, 30_000);
@@ -233,7 +298,6 @@ export async function handleConnection(
     client.setTimeout(idleTimeoutMs, closeBoth);
     remote.setTimeout(idleTimeoutMs, closeBoth);
   }
-  if (request.leftover.length > 0) remote.write(request.leftover);
   if (!client.destroyed && client.writable) {
     client.write(
       "HTTP/1.1 200 Connection Established\r\n" +
@@ -241,8 +305,32 @@ export async function handleConnection(
     );
   }
 
-  client.pipe(remote);
   remote.pipe(client);
+  let bytesFromClient = request.leftover.length;
+  if (request.leftover.length > 0 && !remote.destroyed && remote.writable) {
+    const canContinue = remote.write(request.leftover);
+    if (!canContinue) {
+      await waitForDrainOrClose(remote, client);
+    }
+  }
+  if (clientClosed || client.destroyed || remote.destroyed) {
+    closeBoth();
+    return;
+  }
+
+  client.on("data", (chunk: Buffer) => {
+    bytesFromClient += chunk.length;
+  });
+  client.once("end", () => {
+    // A CONNECT client that sends FIN with zero tunneled bytes disconnected
+    // before using the tunnel; close immediately instead of holding remote open.
+    if (bytesFromClient === 0) closeBoth();
+  });
+
+  // Use { end: false } because Bun's node:net Socket.end() closes both directions;
+  // keeping remote open lets a half-closing client receive the full response, while
+  // client "close"/"error" and idleTimeoutMs still tear down remote.
+  client.pipe(remote, { end: false });
 }
 
 async function main(): Promise<void> {
@@ -275,7 +363,7 @@ async function main(): Promise<void> {
   }
 
   const servers: Server[] = upstreams.map((upstream) => {
-    const server = createServer((client) => {
+    const server = createServer({ allowHalfOpen: true }, (client) => {
       void handleConnection(client, upstream, idleTimeoutMs);
     });
     server.on("error", (err) => {

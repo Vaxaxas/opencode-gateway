@@ -159,7 +159,7 @@ traceparent: 00-<trace>-<span>-01
 - system 內有 `<env>` 與 `Working directory:`。
 - 一律 `stream: true`，`stream_options.include_usage: true`。
 - 用 `max_completion_tokens`。
-- title 生成請求沒有 tools，也沒有 `<env>`；這說明 gate 不是每個請求都要求完整工具組，但主請求有。Gateway 對所有請求都注入，較安全。
+- title 生成請求沒有 tools，也沒有 `<env>`；主推論請求則同時帶 `<env>` 與 core tools。Gateway 預設依每筆請求的結構化標頭動態對齊平台並使用中性預設，避免跨 OS 上下文污染。
 
 ### 4.3 專案 ID
 
@@ -169,8 +169,8 @@ traceparent: 00-<trace>-<span>-01
 
 Capture 後，對照 `src/identity.ts`：
 
-- `CORE_TOOLS`：新增/修改 schema。
-- `buildEnvBlock`：`<env>` 的欄位。
+- `CORE_TOOLS`：新增/修改 schema（`shell` 描述依每筆請求平台動態對齊）。
+- `extractRequestEnvHint` / `buildEnvBlock`：逐請求 `<env>` 標頭解析與中性預設。
 - `buildUpstreamHeaders`：標頭名稱/順序。
 - `src/config.ts` 的 `OPENCODE_VERSION`。
 - `src/util/ids.ts` 的 session ID 演算法（若格式變了）。

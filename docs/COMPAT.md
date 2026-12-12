@@ -50,7 +50,7 @@
 - `x-opencode-project`: 40 hex，從 `OPENCODE_WORKDIR` 穩定生成
 - `x-opencode-session`, `x-opencode-session-id`, `x-session-id`, `x-session-affinity`: 同一個 `ses_...`
 - `b3`, `traceparent`: 每次請求新生成
-- Body 注入 `<env>` 與 core tools（`shell`, `edit`, `glob`, `grep`, `read`）
+- Body 預設依請求標頭（`x-gateway-platform`、`x-gateway-workdir`、`x-stainless-os`、`sec-ch-ua-platform`）動態對齊 `<env>` 與 core tools（`shell`, `edit`, `glob`, `grep`, `read`）；客戶端自帶 `<env>` 時原樣透傳，無標頭時維持中性 `.` / 無 OS 假設；付費上游可設 `INJECT_ENV_BLOCK=0`、`INJECT_CORE_TOOLS=0` 關閉
 
 ---
 
@@ -81,7 +81,8 @@
 
 行為：
 
-- `input` 字串 → user message。
+- `input` 字串 → user message；items 支援 `input_image`、`input_file`（純文字或支援的 `data:image/*`；PDF/二進位/`file_id` 回 400）。
+- `function_call_output` / `custom_tool_call_output` 中的 `input_image`/`image_url`/`image` 會抽離並合併到緊接的 `user` 多模態訊息（僅支援 `image/png`、`image/jpeg`、`image/gif`、`image/webp`，且需目標模型具 vision 能力）。
 - `instructions` → system message。
 - `store` 預設 true；存 SQLite，供 `previous_response_id` / `GET` 使用。
 - `background: true` → 立即回 `status:"queued"`，背景執行；用 `GET /v1/responses/:id` 輪詢。
@@ -279,8 +280,8 @@ message_stop
 
 ### 4.4 Content blocks
 
-- `text`、`image`（base64/url）、`document`（純文字/url）支援。
-- `tool_use` / `tool_result` 支援。
+- `text`、`image`（base64/url；僅支援 `image/png`、`image/jpeg`、`image/gif`、`image/webp`，且需模型具 vision 能力）、`document`（純文字/url）支援。
+- `tool_use` / `tool_result` 支援；`tool_result` 內的 `image` 區塊會抽離並合併到緊接的 `user` 多模態訊息。
 - `thinking` / `redacted_thinking` 不回放。
 - 任何 server tool block → 400。
 - PDF/二進位 document → 400，請 client 先抽文字。
@@ -311,7 +312,7 @@ message_stop
   ```json
   { "object": "list", "data": [{ "id": "...", "object": "model", "owned_by": "opencode", "limit": {...} }] }
   ```
-- 目錄來源：`UPSTREAM_MODELS_URL`（預設 `https://opencode.ai/zen/v1/models`），10 分鐘刷新。
+- 目錄來源：`UPSTREAM_MODELS_URL`（預設 `https://opencode.ai/zen/v1/models`），10 分鐘刷新；`vision` 會讀取 `modalities.input`（優先）或 `capabilities.input` 中的 `image`／`image/*` MIME 類型。
 - `FREE_MODELS_ONLY=1` 只保留 `*-free` 與 `big-pickle`。
 - 若目錄抓取失敗，使用內建 fallback 清單。
 

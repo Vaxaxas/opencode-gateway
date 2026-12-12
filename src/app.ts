@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import type { Config } from "./config.ts";
-import { loadConfig } from "./config.ts";
+import { ConfigReloader } from "./config.ts";
 import { Logger } from "./util/log.ts";
 import { Store } from "./store.ts";
 import { EgressPool } from "./pool/pool.ts";
@@ -41,10 +41,11 @@ function decodeId(raw: string): string {
   }
 }
 
-function readJson(req: Request, cfg: Config): Promise<Record<string, any>> {
-  return (async () => {
-    const declared = Number(req.headers.get("content-length") ?? 0);
-    if (declared > cfg.maxBodyBytes) {
+async function readJson(req: Request, cfg: Config): Promise<Record<string, any>> {
+  const rawLen = req.headers.get("content-length");
+  if (rawLen !== null) {
+    const declared = Number(rawLen);
+    if (Number.isFinite(declared) && declared > cfg.maxBodyBytes) {
       throw new GatewayError({
         status: 413,
         type: "invalid_request_error",
@@ -52,6 +53,10 @@ function readJson(req: Request, cfg: Config): Promise<Record<string, any>> {
         code: "body_too_large",
       });
     }
+  }
+
+  let bytes: Uint8Array;
+  if (!req.body) {
     const buffer = await req.arrayBuffer();
     if (buffer.byteLength > cfg.maxBodyBytes) {
       throw new GatewayError({
@@ -61,44 +66,84 @@ function readJson(req: Request, cfg: Config): Promise<Record<string, any>> {
         code: "body_too_large",
       });
     }
-    if (buffer.byteLength === 0) return {};
+    bytes = new Uint8Array(buffer);
+  } else {
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
     try {
-      const parsed = JSON.parse(new TextDecoder().decode(buffer));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("body must be a JSON object");
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > cfg.maxBodyBytes) {
+          void reader.cancel().catch(() => {});
+          throw new GatewayError({
+            status: 413,
+            type: "invalid_request_error",
+            message: "Request body is too large",
+            code: "body_too_large",
+          });
+        }
+        chunks.push(value);
       }
-      return parsed as Record<string, any>;
-    } catch (err) {
-      throw new GatewayError({
-        status: 400,
-        type: "invalid_request_error",
-        message: `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
-        code: "invalid_json",
-      });
+    } finally {
+      reader.releaseLock();
     }
-  })();
+    if (total === 0) return {};
+    if (chunks.length === 1) {
+      bytes = chunks[0]!;
+    } else {
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+  }
+
+  if (bytes.byteLength === 0) return {};
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("body must be a JSON object");
+    }
+    return parsed as Record<string, any>;
+  } catch (err) {
+    throw new GatewayError({
+      status: 400,
+      type: "invalid_request_error",
+      message: `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
+      code: "invalid_json",
+    });
+  }
 }
 
 export class App {
   readonly ctx: AppContext;
   private cleanupTimer: ReturnType<typeof setInterval>;
+  private shutdownPromise: Promise<void> | null = null;
 
-  constructor(readonly cfg: Config = loadConfig()) {
-    const log = new Logger(cfg.logLevel);
-    const store = new Store(cfg.dbPath);
+  constructor(cfg?: Config, reloader: ConfigReloader = new ConfigReloader()) {
+    const initialCfg = cfg ?? reloader.loadStartup();
+    const log = new Logger(initialCfg.logLevel);
+    const store = new Store(initialCfg.dbPath);
     const interrupted = store.markInterruptedResponses();
     if (interrupted > 0) {
       log.warn("marked interrupted background responses as failed", { count: interrupted });
     }
-    const pool = new EgressPool(cfg, store, log.child({ component: "pool" }));
+    const pool = new EgressPool(initialCfg, store, log.child({ component: "pool" }));
     const registry = new ModelRegistry(
-      cfg,
+      initialCfg,
       log.child({ component: "models" }),
       () => pool.preferredProxyUrls(),
     );
-    const runner = new UpstreamRunner(cfg, pool, log.child({ component: "upstream" }));
+    const runner = new UpstreamRunner(initialCfg, pool, log.child({ component: "upstream" }));
     this.ctx = {
-      cfg,
+      cfg: initialCfg,
+      reloader,
       store,
       pool,
       registry,
@@ -106,31 +151,37 @@ export class App {
       log,
       background: new Map(),
       inflight: new Set(),
+      shutdownCtrl: new AbortController(),
       startedAt: Date.now(),
     };
     pool.start();
     registry.start();
     this.cleanupTimer = setInterval(() => {
       try {
-        store.cleanup({ conversationTtlMs: cfg.responseTtlMs });
+        store.cleanup({ conversationTtlMs: this.ctx.cfg.responseTtlMs });
       } catch (err) {
         log.warn("store cleanup failed", { error: String(err) });
       }
     }, 10 * 60_000);
     this.cleanupTimer.unref?.();
     log.info("gateway initialised", {
-      host: cfg.host,
-      port: cfg.port,
-      upstream: cfg.upstreamBaseUrl,
-      egressMode: cfg.egressMode,
-      proxies: cfg.proxies.length,
-      direct: cfg.allowDirect,
-      defaultModel: cfg.defaultModel,
+      host: initialCfg.host,
+      port: initialCfg.port,
+      upstream: initialCfg.upstreamBaseUrl,
+      egressMode: initialCfg.egressMode,
+      proxies: initialCfg.proxies.length,
+      direct: initialCfg.allowDirect,
+      defaultModel: initialCfg.defaultModel,
     });
+  }
+
+  get cfg(): Config {
+    return this.ctx.cfg;
   }
 
   close(): void {
     clearInterval(this.cleanupTimer);
+    this.ctx.shutdownCtrl.abort(new Error("gateway closing"));
     for (const ctrl of this.ctx.background.values()) {
       ctrl.abort();
     }
@@ -140,26 +191,39 @@ export class App {
     this.ctx.store.close();
   }
 
-  async shutdown(drainMs = 5000): Promise<void> {
-    clearInterval(this.cleanupTimer);
-    this.ctx.registry.stop();
-    this.ctx.pool.stop();
-    for (const ctrl of this.ctx.background.values()) {
-      ctrl.abort();
-    }
-    this.ctx.background.clear();
-    const pending = [...this.ctx.inflight];
-    if (pending.length > 0 && drainMs > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        Promise.allSettled(pending),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, drainMs);
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-    }
-    this.ctx.store.close();
+  shutdown(timeoutMs = 5000): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownPromise = (async () => {
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      clearInterval(this.cleanupTimer);
+      this.ctx.shutdownCtrl.abort(new Error("gateway shutting down"));
+      for (const ctrl of this.ctx.background.values()) {
+        ctrl.abort();
+      }
+      this.ctx.background.clear();
+      this.ctx.registry.stop();
+      this.ctx.pool.stop();
+
+      const remaining = Math.max(0, deadline - Date.now());
+      const pending: Array<Promise<unknown>> = [...this.ctx.inflight];
+      if (remaining > 0) {
+        pending.push(this.ctx.pool.drain(remaining));
+      }
+
+      if (pending.length > 0 && remaining > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      this.ctx.store.close();
+    })();
+    return this.shutdownPromise;
   }
 
   private authenticate(req: Request): void {
@@ -193,7 +257,9 @@ export class App {
     const isAdminPath =
       path === "/admin" || path === "/console" || path.startsWith("/admin/") || path.startsWith("/console/");
     const disallowWildcard =
-      isAdminPath || (path.startsWith("/v1/") && cfg.apiKeys.length === 0 && cfg.allowNoAuth);
+      isAdminPath ||
+      path === "/metrics" ||
+      (path.startsWith("/v1/") && cfg.apiKeys.length === 0 && cfg.allowNoAuth);
     const origin = req.headers.get("origin") ?? "";
     let allow = "";
     if (cfg.corsOrigin === "*") {
@@ -207,7 +273,7 @@ export class App {
       "access-control-allow-origin": allow,
       "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
       "access-control-allow-headers":
-        "authorization,content-type,x-api-key,anthropic-version,anthropic-beta,x-gateway-session,x-session-id,x-opencode-session,x-admin-token",
+        "authorization,content-type,x-api-key,anthropic-version,anthropic-beta,x-gateway-session,x-session-id,x-opencode-session,x-gateway-platform,x-gateway-workdir,x-stainless-os,x-admin-token",
       "access-control-expose-headers":
         "x-request-id,request-id,x-upstream-model,x-egress-route,x-egress-ip,x-gateway-attempts,retry-after",
       "access-control-max-age": "86400",
@@ -221,8 +287,8 @@ export class App {
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   }
 
-  private dialect(req: Request): "openai" | "anthropic" {
-    if (new URL(req.url).pathname.startsWith("/v1/messages")) return "anthropic";
+  private dialect(req: Request, path = new URL(req.url).pathname): "openai" | "anthropic" {
+    if (path.startsWith("/v1/messages")) return "anthropic";
     return req.headers.get("anthropic-version") ? "anthropic" : "openai";
   }
 
@@ -313,27 +379,9 @@ export class App {
           throw new GatewayError({ status: 404, message: `Model '${id}' not found`, code: "model_not_found" });
         }
         if (req.headers.get("anthropic-version")) {
-          return this.withCors(
-            req,
-            Response.json({
-              id: model.id,
-              type: "model",
-              display_name: model.name,
-              created_at: new Date().toISOString(),
-            }),
-          );
+          return this.withCors(req, Response.json(this.ctx.registry.anthropicModel(model)), path);
         }
-        return this.withCors(
-          req,
-          Response.json({
-            id: model.id,
-            object: "model",
-            created: 0,
-            owned_by: "opencode",
-            name: model.name,
-            limit: { context: model.context, output: model.output },
-          }),
-        );
+        return this.withCors(req, Response.json(this.ctx.registry.openAIModel(model)), path);
       }
 
       if (path === "/v1/responses" && req.method === "POST") {
@@ -395,12 +443,12 @@ export class App {
           remoteIp,
         });
       }
-      const res = errorResponse(e, this.dialect(req), rid);
-      return this.withCors(req, res);
+      const res = errorResponse(e, this.dialect(req, path), rid);
+      return this.withCors(req, res, path);
     }
   }
 }
 
-export function createApp(cfg?: Config): App {
-  return new App(cfg);
+export function createApp(cfg?: Config, reloader?: ConfigReloader): App {
+  return new App(cfg, reloader);
 }

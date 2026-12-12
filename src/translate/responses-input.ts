@@ -4,16 +4,20 @@ import type { Store, StoredResponse } from "../store.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, notFound, unsupported } from "../util/errors.ts";
 import { mintResponseItemId } from "../util/ids.ts";
-import { CORE_TOOLS, CORE_TOOL_NAMES } from "../identity.ts";
+import { resolveEffectiveTools, resolveEnvHintForMessages, type RequestEnvHint } from "../identity.ts";
 import {
+  asRecord,
+  compactHistoryImages,
   decodeBase64Text,
   deriveSessionKey,
   ensureJsonArguments,
   extractToolOutput,
   firstUserText,
-  trimMessages,
+  hasImageContent,
+  normalizeImagePart,
+  parseDataUrl,
+  trimToBudget,
 } from "./common.ts";
-import { estimateJsonTokens } from "../util/text.ts";
 
 export interface ResponsesPlan {
   requestedModel: string;
@@ -21,6 +25,7 @@ export interface ResponsesPlan {
   modelInfo: ModelInfo;
   messages: ChatMessage[];
   clientTools: ChatTool[];
+  effectiveTools?: ChatTool[];
   originalTools: unknown[];
   customTools: Set<string>;
   injectedTools: Set<string>;
@@ -48,15 +53,12 @@ export interface ResponsesPlan {
   text: Record<string, unknown> | null;
   raw: Record<string, any>;
   prior: StoredResponse | null;
+  envHint?: RequestEnvHint;
 }
 
 interface ConvertResult {
   messages: ChatMessage[];
   items: unknown[];
-}
-
-function asRecord(v: unknown): Record<string, any> | null {
-  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : null;
 }
 
 function textFromContent(content: unknown): string {
@@ -75,28 +77,6 @@ function textFromContent(content: unknown): string {
     .join("\n");
 }
 
-function imagePart(url: string, detail?: string): Record<string, unknown> {
-  return {
-    type: "image_url",
-    image_url: { url, ...(detail ? { detail } : {}) },
-  };
-}
-
-function parseDataUrl(raw: string): { mime: string; isBase64: boolean; payload: string } | null {
-  if (!/^data:/i.test(raw)) return null;
-  const comma = raw.indexOf(",", 5);
-  if (comma === -1) return null;
-  const meta = raw.slice(5, comma);
-  const payload = raw.slice(comma + 1);
-  const tokens = meta ? meta.split(";").map((t) => t.trim()).filter(Boolean) : [];
-  const first = tokens[0] ?? "";
-  const mime = first && !first.includes("=") && first.toLowerCase() !== "base64"
-    ? first.toLowerCase()
-    : "application/octet-stream";
-  const isBase64 = tokens.some((t) => t.toLowerCase() === "base64");
-  return { mime, isBase64, payload };
-}
-
 function convertFile(part: Record<string, any>, index: number): Record<string, unknown> {
   if (typeof part.file_url === "string" && part.file_url) {
     return { type: "text", text: `[Attached file: ${part.filename ?? part.file_url}]` };
@@ -108,7 +88,7 @@ function convertFile(part: Record<string, any>, index: number): Record<string, u
     }
     const { mime, isBase64, payload } = parsed;
     if (mime.startsWith("image/")) {
-      return imagePart(part.file_data);
+      return normalizeImagePart({ url: part.file_data, param: `input[${index}].content` });
     }
     if (/^text\//.test(mime) || mime === "application/json") {
       let text = "";
@@ -124,7 +104,7 @@ function convertFile(part: Record<string, any>, index: number): Record<string, u
       return { type: "text", text: `[File: ${part.filename ?? "file"}]\n${text}` };
     }
     throw unsupported(
-      `File input (${mime}) is not supported by the text-only free models; extract the text client-side`,
+      `File input (${mime}) is not supported by this gateway; extract the text client-side`,
       `input[${index}].content`,
     );
   }
@@ -152,7 +132,15 @@ function messageContent(parts: unknown, index: number, role: string): string | A
         break;
       case "input_image": {
         const url = typeof p.image_url === "string" ? p.image_url : p.image_url?.url;
-        if (typeof url === "string" && url) out.push(imagePart(url, p.detail));
+        if (p.file_id && !url) {
+          throw unsupported(
+            "input_image.file_id is not supported because the gateway cannot access OpenAI-hosted files",
+            `input[${index}].content`,
+          );
+        }
+        if (url !== undefined) {
+          out.push(normalizeImagePart({ url, detail: p.detail, param: `input[${index}].content` }));
+        }
         break;
       }
       case "input_file":
@@ -172,7 +160,7 @@ function messageContent(parts: unknown, index: number, role: string): string | A
   if (out.every((p) => p.type === "text")) {
     return out.map((p) => String(p.text)).join("");
   }
-  if (role === "assistant") {
+  if (role !== "user") {
     return out.map((p) => (typeof p.text === "string" ? p.text : "[image]")).join("\n");
   }
   return out;
@@ -233,41 +221,33 @@ function convertInput(
     });
   };
 
-  for (let index = 0; index < input.length; index++) {
-    const raw = input[index];
+  const appendItem = (raw: unknown, index: number, visited: Set<string>, recordItem: boolean): void => {
     if (typeof raw === "string") {
       const content =
         pendingToolImages.length > 0 ? mergeUserContent(pendingToolImages.splice(0), raw) : raw;
       messages.push({ role: "user", content });
-      items.push({ type: "message", role: "user", content: [{ type: "input_text", text: raw }] });
-      continue;
+      if (recordItem) {
+        items.push({ type: "message", role: "user", content: [{ type: "input_text", text: raw }] });
+      }
+      return;
     }
     const item = asRecord(raw);
-    if (!item) continue;
-    items.push(item);
+    if (!item) return;
+    if (recordItem) items.push(item);
 
     if (item.type === "item_reference") {
       const refId = String(item.id ?? "");
-      if (opts.visited?.has(refId)) {
+      if (visited.has(refId)) {
         throw badRequest(`Circular item_reference '${item.id}'`, `input[${index}]`);
       }
       const resolved = opts.resolveItem(refId);
       if (!resolved) {
         throw badRequest(`Unknown item_reference '${item.id}'`, `input[${index}]`);
       }
-      const nextVisited = new Set(opts.visited);
+      const nextVisited = new Set(visited);
       nextVisited.add(refId);
-      const nested = convertInput([resolved], { ...opts, baseMessages: undefined, visited: nextVisited });
-      if (pendingToolImages.length > 0) {
-        const first = nested.messages[0];
-        if (first?.role === "user") {
-          first.content = mergeUserContent(pendingToolImages.splice(0), first.content);
-        } else if (!first || first.role !== "tool") {
-          flushToolImages();
-        }
-      }
-      messages.push(...nested.messages);
-      continue;
+      appendItem(resolved, index, nextVisited, false);
+      return;
     }
 
     if (item.type === "message" || item.role) {
@@ -286,7 +266,7 @@ function convertInput(
         flushToolImages();
         messages.push({ role: mappedRole, content: content as ChatMessage["content"] });
       }
-      continue;
+      return;
     }
 
     if (item.type === "function_call") {
@@ -302,7 +282,7 @@ function convertInput(
         name: String(item.name ?? ""),
         arguments: ensureJsonArguments(rawArgs),
       });
-      continue;
+      return;
     }
 
     if (item.type === "function_call_output") {
@@ -313,7 +293,7 @@ function convertInput(
         content: text,
       });
       if (images.length > 0) pendingToolImages.push(...images);
-      continue;
+      return;
     }
 
     if (item.type === "custom_tool_call") {
@@ -324,7 +304,7 @@ function convertInput(
         name: String(item.name ?? ""),
         arguments: JSON.stringify({ input: String(item.input ?? "") }),
       });
-      continue;
+      return;
     }
 
     if (item.type === "custom_tool_call_output") {
@@ -335,15 +315,20 @@ function convertInput(
         content: text,
       });
       if (images.length > 0) pendingToolImages.push(...images);
-      continue;
+      return;
     }
 
     if (item.type === "reasoning") {
       // Internal reasoning is not replayed into a plain Chat Completions model.
-      continue;
+      return;
     }
 
     throw unsupported(`Responses input item type '${item.type}' is not supported`, `input[${index}]`);
+  };
+
+  const initialVisited = opts.visited ?? new Set<string>();
+  for (let index = 0; index < input.length; index++) {
+    appendItem(input[index], index, initialVisited, true);
   }
 
   flushToolImages();
@@ -472,6 +457,7 @@ export interface PrepareOptions {
   store: Store;
   apiKey: string;
   explicitSession?: string | null;
+  envHint?: RequestEnvHint;
 }
 
 export function prepareResponses(body: Record<string, any>, opts: PrepareOptions): ResponsesPlan {
@@ -510,7 +496,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     if (rec && typeof rec.id === "string") itemIndex.set(rec.id, rec);
   }
 
-  const baseMessages =
+  const rawBaseMessages =
     prior?.context && body.previous_response_id
       ? prior.context.filter((m) => m.role !== "system")
       : conversationItems.length > 0
@@ -519,6 +505,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
             resolveItem: (id) => itemIndex.get(id) ?? null,
           }).messages
         : [];
+  const baseMessages = compactHistoryImages(rawBaseMessages, info.vision ? 2 : 0, !info.vision);
 
   const converted = convertInput(body.input, {
     customTools,
@@ -540,13 +527,15 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
   if (messages.length === 0) {
     throw badRequest("input must contain at least one message", "input");
   }
+  if (!info.vision && hasImageContent(messages)) {
+    throw unsupported(`Model '${requestedModel}' does not support image inputs`, "input");
+  }
 
   const { tools, original, custom } = convertTools(body.tools);
   for (const name of custom) customTools.add(name);
-  const clientToolNames = new Set(tools.map((t) => t.function.name));
-  const injectedTools = new Set(
-    opts.cfg.injectCoreTools ? [...CORE_TOOL_NAMES].filter((name) => !clientToolNames.has(name)) : [],
-  );
+  const resolvedEnvHint = resolveEnvHintForMessages(messages, opts.cfg, opts.envHint);
+  const effective = resolveEffectiveTools(tools, opts.cfg, resolvedEnvHint);
+  const injectedTools = effective.injected;
   const reasoning = convertReasoning(body);
   const text = asRecord(body.text) ?? null;
 
@@ -589,6 +578,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     modelInfo: info,
     messages,
     clientTools: tools,
+    effectiveTools: effective.tools,
     originalTools: original,
     customTools,
     injectedTools,
@@ -616,16 +606,16 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     text,
     raw: body,
     prior,
+    envHint: resolvedEnvHint,
   };
 }
 
 export function applyTruncation(plan: ResponsesPlan): ChatMessage[] {
   if (plan.truncation !== "auto") return plan.messages;
-  const tools =
-    plan.injectedTools.size === 0
-      ? plan.clientTools
-      : [...plan.clientTools, ...CORE_TOOLS.filter((t) => plan.injectedTools.has(t.function.name))];
-  const toolTokens = tools.length > 0 ? estimateJsonTokens(tools) + 8 : 0;
-  const budget = Math.max(1024, plan.modelInfo.context - plan.maxTokens - toolTokens);
-  return trimMessages(plan.messages, budget);
+  return trimToBudget(
+    plan.messages,
+    plan.effectiveTools ?? plan.clientTools,
+    plan.modelInfo.context,
+    plan.maxTokens,
+  );
 }

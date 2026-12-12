@@ -357,15 +357,27 @@ export function renderAdminConsoleHtml(): string {
       else if (cfg.defaultModel && models.some((m) => m.id === cfg.defaultModel)) select.value = cfg.defaultModel;
     }
 
+    function clearSessionView() {
+      setToken("");
+      sessionStorage.removeItem(APIKEY_KEY);
+      $("tokenInput").value = "";
+      $("apiKeyInput").value = "";
+      $("testOut").textContent = "";
+      $("testOut").classList.add("hidden");
+    }
+
     async function loadAll() {
+      const wasLoggedOut = $("appView").classList.contains("hidden");
       try {
         const [state, logs] = await Promise.all([api("/admin/state"), api("/admin/logs")]);
         showApp();
         renderState(state, logs);
       } catch (err) {
         if (err.status === 401) {
-          setToken("");
+          clearSessionView();
           showLogin("Admin Token 無效或已失效");
+        } else if (wasLoggedOut) {
+          showLogin("載入失敗: " + err.message);
         } else {
           $("actionMsg").textContent = "載入失敗: " + err.message;
         }
@@ -388,12 +400,7 @@ export function renderAdminConsoleHtml(): string {
     });
 
     $("logoutBtn").addEventListener("click", () => {
-      setToken("");
-      sessionStorage.removeItem(APIKEY_KEY);
-      $("tokenInput").value = "";
-      $("apiKeyInput").value = "";
-      $("testOut").textContent = "";
-      $("testOut").classList.add("hidden");
+      clearSessionView();
       showLogin();
     });
     $("autoRefresh").addEventListener("change", syncTimer);

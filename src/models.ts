@@ -1,6 +1,7 @@
 import type { Config } from "./config.ts";
 import type { Logger } from "./util/log.ts";
 import { GatewayError } from "./util/errors.ts";
+import { raceWithAbort } from "./util/http.ts";
 
 export interface ModelInfo {
   id: string;
@@ -47,7 +48,7 @@ function toModelInfo(raw: Record<string, any>): ModelInfo {
     output: Number(limit.output ?? 32_000),
     tools: caps.tools?.supported !== false && caps.tools !== false,
     vision: input.some((m: unknown) => {
-      const s = String(m ?? "").toLowerCase();
+      const s = String(m ?? "").trim().toLowerCase();
       return s === "image" || s.startsWith("image/");
     }),
     reasoning: !!(caps.reasoning?.supported ?? raw.reasoning),
@@ -58,21 +59,29 @@ function toModelInfo(raw: Record<string, any>): ModelInfo {
 export class ModelRegistry {
   private models = new Map<string, ModelInfo>();
   private lastRefresh = 0;
+  private readonly initAt = Date.now();
   private refreshing: Promise<void> | null = null;
   private pendingRefresh = false;
-  private activeCtrl: AbortController | null = null;
-  private stopReject: ((err: Error) => void) | null = null;
+  private stopCtrl = new AbortController();
   private stopped = false;
   private refreshTimer?: ReturnType<typeof setInterval>;
 
   constructor(
-    private readonly cfg: Config,
+    private cfg: Config,
     private readonly log: Logger,
     private readonly getProxyUrls?: () => string[],
     private readonly fetchTimeoutMs = 10_000,
   ) {
     for (const id of FALLBACK_FREE_MODELS) {
-      this.models.set(id, toModelInfo({ id, name: id, limit: { context: 128_000, output: 32_000 } }));
+      this.models.set(
+        id,
+        toModelInfo({
+          id,
+          name: id,
+          ...(/-vl-/i.test(id) ? { modalities: { input: ["text", "image"] } } : {}),
+          limit: { context: 128_000, output: 32_000 },
+        }),
+      );
     }
   }
 
@@ -80,12 +89,21 @@ export class ModelRegistry {
     return this.models.size;
   }
 
+  setConfig(cfg: Config): void {
+    this.cfg = cfg;
+    if (cfg.freeModelsOnly) {
+      for (const id of [...this.models.keys()]) {
+        if (!isFree(id)) this.models.delete(id);
+      }
+    }
+  }
+
   async refresh(): Promise<void> {
+    if (this.stopped) return;
     if (this.refreshing) {
       this.pendingRefresh = true;
       return this.refreshing;
     }
-    this.stopped = false;
     this.refreshing = (async () => {
       do {
         this.pendingRefresh = false;
@@ -102,18 +120,8 @@ export class ModelRegistry {
     proxyUrl: string | null,
     timeoutMs = 10_000,
   ): Promise<{ ok: true; body: { data?: Array<Record<string, any>> } } | { ok: false; status: number }> {
-    const ctrl = new AbortController();
-    this.activeCtrl = ctrl;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_, reject) => {
-      this.stopReject = reject;
-      timer = setTimeout(() => {
-        ctrl.abort(new Error("models fetch timeout"));
-        reject(new Error("models fetch timeout"));
-      }, timeoutMs);
-    });
-    try {
-      const work = (async () => {
+    return raceWithAbort(
+      async (signal) => {
         const res = await fetch(this.cfg.upstreamModelsUrl, {
           headers: {
             accept: "application/json",
@@ -122,7 +130,7 @@ export class ModelRegistry {
             "x-opencode-client": "cli",
           },
           ...(proxyUrl ? { proxy: { url: proxyUrl, respectNoProxy: false } } : {}),
-          signal: ctrl.signal,
+          signal,
         } as any);
         if (!res.ok) {
           void res.body?.cancel().catch(() => {});
@@ -130,15 +138,11 @@ export class ModelRegistry {
         }
         const body = (await res.json()) as { data?: Array<Record<string, any>> };
         return { ok: true as const, body };
-      })();
-      // Prevent unhandled rejections if the deadline/stop wins and ctrl.abort() rejects work later.
-      work.catch(() => {});
-      return await Promise.race([work, deadline]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (this.activeCtrl === ctrl) this.activeCtrl = null;
-      this.stopReject = null;
-    }
+      },
+      timeoutMs,
+      "models fetch timeout",
+      this.stopCtrl.signal,
+    );
   }
 
   private async doRefresh(): Promise<void> {
@@ -157,7 +161,7 @@ export class ModelRegistry {
       }
       const proxyUrls =
         this.cfg.egressMode !== "direct" && configuredProxies.length > 0
-          ? configuredProxies.slice(0, 6)
+          ? configuredProxies
           : [null];
       let body: { data?: Array<Record<string, any>> } | null = null;
       let lastErr: unknown = null;
@@ -201,6 +205,7 @@ export class ModelRegistry {
   start(): void {
     if (this.refreshTimer) return;
     this.stopped = false;
+    this.stopCtrl = new AbortController();
     void this.refresh();
     this.refreshTimer = setInterval(() => void this.refresh(), 10 * 60_000);
     this.refreshTimer.unref?.();
@@ -211,8 +216,7 @@ export class ModelRegistry {
     this.pendingRefresh = false;
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = undefined;
-    this.activeCtrl?.abort(new Error("registry stopped"));
-    this.stopReject?.(new Error("registry stopped"));
+    this.stopCtrl.abort(new Error("registry stopped"));
   }
 
   all(): ModelInfo[] {
@@ -231,21 +235,17 @@ export class ModelRegistry {
     const direct = this.models.get(candidate);
     if (direct) return { requested, upstream: direct.id, info: direct };
 
-    const fallback = this.models.get(this.cfg.defaultModel);
-    if (!fallback && this.cfg.modelFallback) {
-      // The catalog has not loaded and the default is not in the fallback set.
-      const info = toModelInfo({
-        id: this.cfg.defaultModel,
-        name: this.cfg.defaultModel,
-        limit: { context: 128_000, output: 32_000 },
-      });
-      return { requested, upstream: info.id, info };
-    }
-
     const looksForeign =
       /^(claude|gpt|o[134]|codex|gemini|grok|deepseek|qwen|kimi|glm|minimax|mistral|llama)/i.test(candidate);
     if (this.cfg.modelFallback && (looksForeign || mapped)) {
-      return { requested, upstream: fallback!.id, info: fallback! };
+      const fallback =
+        this.models.get(this.cfg.defaultModel) ??
+        toModelInfo({
+          id: this.cfg.defaultModel,
+          name: this.cfg.defaultModel,
+          limit: { context: 128_000, output: 32_000 },
+        });
+      return { requested, upstream: fallback.id, info: fallback };
     }
 
     throw new GatewayError({
@@ -256,38 +256,47 @@ export class ModelRegistry {
     });
   }
 
+  openAIModel(m: ModelInfo): Record<string, unknown> {
+    return {
+      id: m.id,
+      object: "model",
+      created: Math.floor(this.lastRefresh / 1000) || 0,
+      owned_by: "opencode",
+      name: m.name,
+      type: "chat",
+      capabilities: {
+        tools: m.tools,
+        input: m.vision ? ["text", "image"] : ["text"],
+        output: ["text"],
+        reasoning: { supported: m.reasoning },
+      },
+      limit: { context: m.context, output: m.output },
+    };
+  }
+
+  anthropicModel(m: ModelInfo): Record<string, unknown> {
+    return {
+      id: m.id,
+      type: "model",
+      display_name: m.name,
+      created_at: new Date(this.lastRefresh || this.initAt).toISOString(),
+    };
+  }
+
   openAIList(): object {
     return {
       object: "list",
-      data: this.all().map((m) => ({
-        id: m.id,
-        object: "model",
-        created: Math.floor(this.lastRefresh / 1000) || 0,
-        owned_by: "opencode",
-        name: m.name,
-        type: "chat",
-        capabilities: {
-          tools: m.tools,
-          input: m.vision ? ["text", "image"] : ["text"],
-          output: ["text"],
-          reasoning: { supported: m.reasoning },
-        },
-        limit: { context: m.context, output: m.output },
-      })),
+      data: this.all().map((m) => this.openAIModel(m)),
     };
   }
 
   anthropicList(): object {
+    const items = this.all();
     return {
-      data: this.all().map((m) => ({
-        id: m.id,
-        type: "model",
-        display_name: m.name,
-        created_at: new Date(this.lastRefresh || Date.now()).toISOString(),
-      })),
+      data: items.map((m) => this.anthropicModel(m)),
       has_more: false,
-      first_id: this.all()[0]?.id ?? null,
-      last_id: this.all().at(-1)?.id ?? null,
+      first_id: items[0]?.id ?? null,
+      last_id: items.at(-1)?.id ?? null,
     };
   }
 }

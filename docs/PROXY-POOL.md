@@ -196,7 +196,7 @@ bun run verify-proxies
 - Proxy credential 只存在 `.env` / `proxies.txt`，`/admin/state` 會遮罩。
 - Gateway 不記錄 prompt；只記錄 endpoint、model、route、status、latency、tokens。
 - SQLite 存在 `DB_PATH`；內含 session affinity 與 response 內容（若 `store=true`）。請把 `data/` 權限設好。
-- Docker 範例使用 non-root、`cap_drop: ALL`、`no-new-privileges`、read-only root，只有 `/data` 可寫。
+- Docker 範例使用 non-root（uid 1000）、`cap_drop: ALL`、`no-new-privileges`、read-only root，`/data` 使用具名 volume（或 UID 1000 可寫 bind mount），`/config` 唯讀掛載。
 
 ---
 
@@ -207,7 +207,7 @@ bun run verify-proxies
 A: 可能 (1) 新 proxy 的出口 IP 已被其他使用者用完；(2) proxy 是 rotating，實際出口和 probe 時不同；(3) 上游把整個 ASN/網段標記；(4) `Retry-After` 還沒到 UTC 重置。先看 `verify-proxies` 的 `egressKey` 與 `/admin/state` 的 `blockedUntil`。
 
 **Q: 為什麼 session 被移到別的 IP？**
-A: 四種情況：原本 route 連線失敗/被隔離/被移除、pinned IP 的每日 quota 耗尽、或同國已無可用節點。quota 移動會保留本地對話 context，`previous_response_id` 仍可解析；RPM/併發的短暫 429 不會移動。log 會留下 `pinned egress hit its daily quota; moving this session` 或 `country pin has no usable egress`。`/admin/state` 的 `sessions`、`lastError`、`probeFailures` 可追。
+A: 五種情況：原本 route 連線失敗/被隔離/被移除、pinned IP 的每日 quota 耗盡、同國已無可用節點，或遇到 RPM/併發背壓且池中仍有其他可用低延遲節點（此時會轉移而非卡死）。quota 或故障移動會保留本地對話 context，`previous_response_id` 仍可解析。log 會留下 `pinned egress hit its daily quota; moving this session` 或 `country pin has no usable egress`。`/admin/state` 的 `sessions`、`lastError`、`probeFailures` 可追。
 
 **Q: 可以用一個 rotating gateway 當多個 IP 嗎？**
 A: 不建議。Rotating gateway 每次連線可能換 IP，session affinity 與 quota 記帳都會失準；除非 provider 保證 sticky session，且你能用 `verify-proxies` 驗證同一 session 的出口穩定。

@@ -6,7 +6,7 @@
 
 | 現象 | 上游錯誤 | 真正原因 | 正確處理 |
 |---|---|---|---|
-| HTTP 403，訊息含 `FreeTierError` / "only be used from within OpenCode" | `FreeTierError` | Wire fingerprint 不像 OpenCode CLI（UA、session、tools、`<env>`、TLS 等） | 更新 `OPENCODE_VERSION`、確認 Bun、確認 core tools/`<env>` 有注入；不要換 proxy。 |
+| HTTP 403，訊息含 `FreeTierError` / "only be used from within OpenCode" | `FreeTierError` | Wire fingerprint 不像 OpenCode CLI（UA、session、TLS 等） | 更新 `OPENCODE_VERSION`、確認 Bun；必要時暫時設 `INJECT_CORE_TOOLS=1` 對照；不要換 proxy。 |
 | HTTP 429，`FreeUsageLimitError` | 免費額度用完 | 該 exit IP 的 UTC 日桶耗尽 | 停用到 `Retry-After`（通常是 00:00 UTC）；不要 hammer、不要一直換 IP。 |
 | HTTP 429/403，但沒有明確 quota 字樣，或新 IP 很快就被拒 | 可能是 abuse/風控 | IP 信譽、ASN、共享 proxy、行為異常 | 換乾淨的 residential/mobile IP；降低 RPM/併發；檢查是否 rotating proxy。 |
 
@@ -40,7 +40,7 @@ traceparent: 00-<trace>-<span>-01
 
 - `x-opencode-project` 是 40 個 lowercase hex；gateway 用穩定的 project hash。
 - session ID 必須符合 `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`，且前 12 hex 編碼的 descending counter 必須維持低值（`<= 63`，gateway 限制在 `1..16`）；過大的 counter 會被上游識別為合成請求。Gateway 用決定性演算法從 session key 生成，同一個對話重試時 ID 不變。
-- `<env>` 的 `Platform` 必須與注入的 `shell` 工具描述一致（不可宣稱 Linux 卻帶 Windows PowerShell 工具說明）。
+- **多平台動態對齊**：預設不寫死單一 OS 或假路徑（`OPENCODE_WORKDIR=.`、`OPENCODE_PLATFORM=unknown`），依每筆請求的 `x-gateway-platform` / `x-gateway-workdir` / `x-stainless-os` / `sec-ch-ua-platform` 產生對應的 `<env>` 與 `shell` 工具描述；客戶端已自帶 `<env>` 則原樣透傳。
 - 不要加瀏覽器標頭（`sec-ch-ua`、`origin`、`referer` 等）；那只會更像第三方 client。
 - `b3` / `traceparent` 是 OpenCode 的 telemetry 形狀；不是必要，但一起帶更一致。
 
@@ -62,11 +62,12 @@ traceparent: 00-<trace>-<span>-01
 }
 ```
 
-- **一定要有 `<env>` 區塊**，內含 `Working directory:`。Gateway 會把它 append 到第一個 system message，不覆蓋客戶端 prompt。
-- **一定要有 core tools**：`shell`、`edit`、`glob`、`grep`、`read`。若 client 自己有同名 tool，client 定義優先；gateway 只補缺的。
+- Gateway 預設在免費層補上逐請求對齊客戶端平台的 `<env>` 與 core tools（`INJECT_ENV_BLOCK=1`、`INJECT_CORE_TOOLS=1`）；若客戶端已自帶 `<env>` 則不覆寫，無標頭時保持中性 `Working directory: .` 且不假設 Windows/Linux。
+- 付費 `UPSTREAM_API_KEY` 可將兩者皆設為 `0`。
 - 上游一律 `stream: true`；非串流 client 由 gateway 聚合。
 - 用 `max_completion_tokens`，不是舊的 `max_tokens`（官方 2.4.3 就是這樣送）。
-- `tool_choice: "none"` 只在 client 完全沒 tools 時使用，避免模型呼叫被注入的 core tools；有 client tools 時保留 client 的 choice。
+- `tool_choice: "none"` 只在 `INJECT_CORE_TOOLS=1` 且 client 完全沒 tools 時使用，避免模型呼叫被注入的 core tools；有 client tools 時保留 client 的 choice。
+- **假性 429（runtime gate）保護**：若上游回 `429 FreeUsageLimitError` 且顯式 `Retry-After` 精準落在距離 UTC 00:00 的 `±5s` 內（0 秒抖動），`UpstreamRunner` 視為疑似 gate 拒絕，不將該出口標成當日滿額（在指紋停用時立即止損，啟用時最多跨 2 條確認即中止），防止把整個出口池打進冷卻。
 
 ### 2.3 TLS / HTTP 指紋
 
@@ -167,7 +168,7 @@ MAX_SESSIONS_PER_ROUTE=100
 
 1. `opencode --version` 對照 `OPENCODE_VERSION`。
 2. 確認 gateway 是用 Bun 跑，不是 Node。
-3. 確認 `INJECT_ENV_BLOCK=1`、`INJECT_CORE_TOOLS=1`。
+3. 確認免費層有開啟 `INJECT_ENV_BLOCK=1`、`INJECT_CORE_TOOLS=1`，且不要在 `.env` 寫死與客戶端衝突的 `OPENCODE_PLATFORM` / `OPENCODE_WORKDIR`。
 4. 用 `bun run probe -- --infer` 看上游回應；它會帶完整 fingerprint。
 5. 若版本已最新仍 403，可能是上游 gate 改了；需要重新 capture OpenCode 的請求（見 [docs/CAPTURE.md](CAPTURE.md)）並更新 identity。
 

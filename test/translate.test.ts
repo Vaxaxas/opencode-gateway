@@ -5,11 +5,23 @@ import { Logger } from "../src/util/log.ts";
 import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../src/translate/anthropic.ts";
 import { applyTruncation, buildResponse, ResponsesStream, prepareResponses } from "../src/translate/responses.ts";
 import { buildAnthropicChat } from "../src/translate/upstream.ts";
-import { decodeBase64Text, estimateChatTokens, trimMessages } from "../src/translate/common.ts";
+import {
+  compactHistoryImages,
+  decodeBase64Text,
+  estimateChatTokens,
+  extractToolOutput,
+  firstUserText,
+  isSupportedImageMime,
+  normalizeImagePart,
+  SUPPORTED_IMAGE_MIMES,
+  trimMessages,
+} from "../src/translate/common.ts";
+import { handleResponses } from "../src/routes/responses.ts";
+import { handleMessages } from "../src/routes/messages.ts";
 import { EMPTY_USAGE, type ChatMessage, type UpstreamEvent } from "../src/upstream/types.ts";
 import { readSse } from "../src/util/sse.ts";
 
-const cfg = { ...loadConfig(), injectCoreTools: false, injectEnvBlock: false };
+const cfg = { ...loadConfig({}), injectCoreTools: false, injectEnvBlock: false };
 const info = {
   id: "mock",
   name: "Mock",
@@ -20,8 +32,12 @@ const info = {
   reasoning: true,
   raw: {},
 };
+const visionInfo = { ...info, vision: true };
 const registry = {
   resolve: () => ({ requested: "mock", upstream: "mock", info }),
+} as any;
+const visionRegistry = {
+  resolve: () => ({ requested: "mock", upstream: "mock", info: visionInfo }),
 } as any;
 
 function writer() {
@@ -278,7 +294,7 @@ describe("translation & SSE regression fixes", () => {
           },
         ],
       },
-      { cfg, registry, apiKey: "k" },
+      { cfg, registry: visionRegistry, apiKey: "k" },
     );
     expect(plan.messages).toEqual([
       {
@@ -560,7 +576,7 @@ describe("translation & SSE regression fixes", () => {
           },
         ],
       },
-      { cfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+      { cfg, registry: visionRegistry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
     );
 
     expect(plan.messages).toEqual([
@@ -598,7 +614,7 @@ describe("translation & SSE regression fixes", () => {
           { type: "message", role: "user", content: "What color is it?" },
         ],
       },
-      { cfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+      { cfg, registry: visionRegistry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
     );
     expect(mergedPlan.messages[2]).toEqual({
       role: "user",
@@ -637,7 +653,7 @@ describe("translation & SSE regression fixes", () => {
           },
         ],
       },
-      { cfg, registry, apiKey: "k" },
+      { cfg, registry: visionRegistry, apiKey: "k" },
     );
 
     expect(plan.messages).toEqual([
@@ -672,12 +688,358 @@ describe("translation & SSE regression fixes", () => {
         { status: 200, headers: { "content-type": "application/json" } },
       );
     try {
-      const reg = new ModelRegistry({ ...loadConfig(), egressMode: "direct", freeModelsOnly: true } as any, new Logger("none"));
+      const reg = new ModelRegistry({ ...loadConfig({}), egressMode: "direct", freeModelsOnly: true } as any, new Logger("none"));
       await reg.refresh();
       expect(reg.get("deepseek-v4.1-flash-free")?.vision).toBe(true);
       expect(reg.get("iceman-free")?.vision).toBe(false);
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("rejects unsupported image MIME types, empty base64, and images on text-only models", () => {
+    expect(SUPPORTED_IMAGE_MIMES.has("image/png")).toBe(true);
+    expect(isSupportedImageMime("IMAGE/JPEG; charset=utf-8")).toBe(true);
+    expect(isSupportedImageMime("image/svg+xml")).toBe(false);
+
+    expect(() =>
+      normalizeImagePart({ url: "data:image/svg+xml;base64,PHN2Zy8+" }),
+    ).toThrow("not supported");
+    expect(() =>
+      normalizeImagePart({ url: "data:image/png;base64," }),
+    ).toThrow("non-empty base64");
+    expect(() =>
+      normalizeImagePart({ mediaType: "image/tiff", data: "QUFB" }),
+    ).toThrow("not supported");
+
+    expect(() =>
+      prepareResponses(
+        {
+          model: "mock",
+          input: [
+            {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_file", filename: "icon.svg", file_data: "data:image/svg+xml;base64,PHN2Zy8+" }],
+            },
+          ],
+        },
+        { cfg, registry: visionRegistry, store: {} as any, apiKey: "k" },
+      ),
+    ).toThrow("not supported");
+
+    expect(() =>
+      prepareResponses(
+        {
+          model: "mock",
+          input: [
+            { type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AAA" }] },
+          ],
+        },
+        { cfg, registry, store: {} as any, apiKey: "k" },
+      ),
+    ).toThrow("does not support image inputs");
+
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 128,
+          messages: [
+            {
+              role: "user",
+              content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAA" } }],
+            },
+          ],
+        },
+        { cfg, registry, apiKey: "k" },
+      ),
+    ).toThrow("does not support image inputs");
+  });
+
+  test("trimMessages keeps synthetic tool-image user message atomic with its tool call", () => {
+    const messages: ChatMessage[] = [
+      { role: "user", content: "old" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"x":' + '"a"'.repeat(200) + "}" } }],
+      },
+      { role: "tool", tool_call_id: "c1", content: "ok" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Image(s) returned by tool call:" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+        ],
+      },
+      { role: "assistant", content: "saw it" },
+      { role: "user", content: "latest" },
+    ];
+    const tailCost = estimateChatTokens([messages[3]!, messages[4]!, messages[5]!]) + 5;
+    const trimmed = trimMessages(messages, tailCost);
+    expect(trimmed).toEqual([
+      { role: "assistant", content: "saw it" },
+      { role: "user", content: "latest" },
+    ]);
+  });
+
+  test("firstUserText hashes image-only inputs stably without collision or mid-conversation shift", () => {
+    const p1 = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "IMG_A" } }] },
+        ],
+      },
+      { cfg, registry: visionRegistry, apiKey: "k" },
+    );
+    const p1b = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "IMG_B" } }] },
+        ],
+      },
+      { cfg, registry: visionRegistry, apiKey: "k" },
+    );
+    const p2 = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "IMG_A" } }] },
+          { role: "assistant", content: "looks blue" },
+          { role: "user", content: "what else?" },
+        ],
+      },
+      { cfg, registry: visionRegistry, apiKey: "k" },
+    );
+    expect(firstUserText(p1.messages)).toMatch(/^non-text:/);
+    expect(p1.sessionKey).not.toBe(p1b.sessionKey);
+    expect(p2.sessionKey).toBe(p1.sessionKey);
+  });
+
+  test("compacts historical base64 images beyond 2 recent and weights estimateChatTokens by base64 size", () => {
+    const bigB64 = "A".repeat(40_000);
+    const bigMsg: ChatMessage = {
+      role: "user",
+      content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${bigB64}` } }],
+    };
+    expect(estimateChatTokens([bigMsg])).toBeGreaterThan(10_000);
+
+    const history: ChatMessage[] = [
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,ONE" } }] },
+      { role: "assistant", content: "1" },
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,TWO" } }] },
+      { role: "assistant", content: "2" },
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,THREE" } }] },
+    ];
+    const compacted = compactHistoryImages(history, 2);
+    expect((compacted[0]!.content as any[])[0]).toEqual({ type: "text", text: "[previous image omitted]" });
+    expect((compacted[2]!.content as any[])[0]).toEqual({ type: "image_url", image_url: { url: "data:image/png;base64,TWO" } });
+    expect((compacted[4]!.content as any[])[0]).toEqual({ type: "image_url", image_url: { url: "data:image/png;base64,THREE" } });
+
+    const mockStore = {
+      getResponse: () => ({
+        id: "resp_prev",
+        sessionKey: "s1",
+        context: history,
+        inputItems: [],
+        outputItems: [],
+      }),
+      getConversationItems: () => [],
+    } as any;
+    const replayed = prepareResponses(
+      { model: "mock", previous_response_id: "resp_prev", input: "next" },
+      { cfg, registry: visionRegistry, store: mockStore, apiKey: "k" },
+    );
+    expect((replayed.messages[0]!.content as any[])[0]).toEqual({ type: "text", text: "[previous image omitted]" });
+  });
+
+  test("item_reference tool outputs preserve contiguity and extractToolOutput handles object-wrapped arrays", () => {
+    const mcp = extractToolOutput({
+      content: [
+        { type: "text", text: "MCP output" },
+        { type: "image", data: "MCPDATA", mimeType: "image/webp" },
+        { type: "image", data: "PHN2Zz4=", mimeType: "image/svg+xml" },
+      ],
+    });
+    expect(mcp.images).toEqual([{ type: "image_url", image_url: { url: "data:image/webp;base64,MCPDATA" } }]);
+    expect(mcp.text).toContain("MCP output");
+    expect(mcp.text).toContain("omitted");
+
+    const mockStore = {
+      getResponse: () => ({
+        id: "resp_ref",
+        sessionKey: "s1",
+        context: [],
+        inputItems: [
+          {
+            id: "out_2",
+            type: "function_call_output",
+            call_id: "c2",
+            output: [{ type: "input_image", image_url: "data:image/png;base64,IMG2" }],
+          },
+        ],
+        outputItems: [],
+      }),
+      getConversationItems: () => [],
+    } as any;
+    const plan = prepareResponses(
+      {
+        model: "mock",
+        previous_response_id: "resp_ref",
+        input: [
+          { type: "function_call", call_id: "c1", name: "read", arguments: "{}" },
+          { type: "function_call", call_id: "c2", name: "read", arguments: "{}" },
+          { type: "function_call", call_id: "c3", name: "read", arguments: "{}" },
+          { type: "function_call_output", call_id: "c1", output: [{ type: "input_image", image_url: "data:image/png;base64,IMG1" }] },
+          { type: "item_reference", id: "out_2" },
+          { type: "function_call_output", call_id: "c3", output: "done" },
+        ],
+      },
+      { cfg, registry: visionRegistry, store: mockStore, apiKey: "k" },
+    );
+    expect(plan.messages.map((m) => m.role)).toEqual(["assistant", "tool", "tool", "tool", "user"]);
+    expect((plan.messages[4]!.content as any[]).slice(1)).toEqual([
+      { type: "image_url", image_url: { url: "data:image/png;base64,IMG1" } },
+      { type: "image_url", image_url: { url: "data:image/png;base64,IMG2" } },
+    ]);
+  });
+
+  test("flattens images in non-user roles and closes blocks on AnthropicStream.fail", () => {
+    const rPlan = prepareResponses(
+      {
+        model: "mock",
+        input: [
+          { role: "developer", content: [{ type: "input_text", text: "rule" }, { type: "input_image", image_url: "data:image/png;base64,AAA" }] },
+          { role: "user", content: "hi" },
+        ],
+      },
+      { cfg, registry: visionRegistry, store: {} as any, apiKey: "k" },
+    );
+    expect(rPlan.messages[0]).toEqual({ role: "system", content: "rule\n[image]" });
+
+    const aPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: [{ type: "text", text: "saw" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AAA" } }] },
+          { role: "user", content: "ok" },
+        ],
+      },
+      { cfg, registry: visionRegistry, apiKey: "k" },
+    );
+    expect(aPlan.messages[1]).toEqual({ role: "assistant", content: "saw\n[image]" });
+
+    const out = writer();
+    const aStream = new AnthropicStream(anthropicPlan(), out);
+    aStream.start();
+    aStream.onEvent({ type: "text", text: "partial" });
+    aStream.fail("upstream dropped");
+    expect(out.sent.map((e: any) => e.data.type)).toEqual([
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "error",
+    ]);
+  });
+
+  test("readSse reports total timeout label, preserves data leading spaces, and cancels reader on early break", async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(encoder.encode("data:  indented\n\n"));
+        ctrl.close();
+      },
+    });
+    const evs: Array<{ data: string }> = [];
+    for await (const ev of readSse(body, { chunkTimeoutMs: 1000, totalTimeoutMs: 5000 })) evs.push(ev);
+    expect(evs).toEqual([{ data: " indented" }]);
+
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+    await expect(
+      (async () => {
+        for await (const _ of readSse(stalled, { chunkTimeoutMs: 5000, totalTimeoutMs: 25 })) {
+          // noop
+        }
+      })(),
+    ).rejects.toThrow("upstream total timeout");
+
+    let cancelled = false;
+    const cancellable = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(encoder.encode("data: one\n\n"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    for await (const _ of readSse(cancellable, { chunkTimeoutMs: 1000, totalTimeoutMs: 5000 })) {
+      break;
+    }
+    expect(cancelled).toBe(true);
+  });
+
+  test("streaming Responses skips persist on mid-stream error and rejects in-band first-frame errors pre-SSE", async () => {
+    const logged: any[] = [];
+    const persisted: any[] = [];
+    const appended: any[] = [];
+    const touched: string[] = [];
+
+    const makeCtx = (events: UpstreamEvent[]) =>
+      ({
+        cfg,
+        registry: visionRegistry,
+        shutdownCtrl: new AbortController(),
+        background: new Map(),
+        inflight: new Set(),
+        store: {
+          getSession: () => null,
+          upsertSession: () => {},
+          touchSession: (k: string) => touched.push(k),
+          getResponse: () => null,
+          getConversationItems: () => [],
+          putResponse: (r: any) => persisted.push(r),
+          appendConversationItems: (id: string, items: any[]) => appended.push({ id, items }),
+          logRequest: (entry: any) => logged.push(entry),
+        },
+        pool: { list: () => [] },
+        runner: {
+          async *stream() {
+            for (const ev of events) yield ev;
+          },
+        },
+      }) as any;
+
+    const midErrRes = await handleResponses(
+      new Request("http://localhost/v1/responses", { method: "POST" }),
+      makeCtx([
+        { type: "text", text: "partial" },
+        { type: "error", message: "midstream boom" },
+      ]),
+      { model: "mock", input: "hi", stream: true, store: true, conversation: "conv_1" },
+    );
+    const sseText = await midErrRes.text();
+    expect(sseText).toContain("response.failed");
+    expect(persisted).toHaveLength(0);
+    expect(appended).toHaveLength(0);
+    expect(touched).toHaveLength(1);
+    expect(logged.at(-1)?.status).toBe(502);
+    expect(logged.at(-1)?.tokensIn).toBeUndefined();
+
+    await expect(
+      handleMessages(
+        new Request("http://localhost/v1/messages", { method: "POST" }),
+        makeCtx([{ type: "error", message: "first frame err", status: 502 }]),
+        { model: "mock", max_tokens: 64, messages: [{ role: "user", content: "hi" }], stream: true },
+      ),
+    ).rejects.toThrow("first frame err");
   });
 });

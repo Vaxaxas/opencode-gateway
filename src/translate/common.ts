@@ -1,8 +1,140 @@
 import type { ChatMessage, ChatTool, TokenUsage } from "../upstream/types.ts";
+import { badRequest, unsupported } from "../util/errors.ts";
 import { estimateJsonTokens, estimateTokens } from "../util/text.ts";
-import { hashKey } from "../util/ids.ts";
+import { hashKey, shortHash } from "../util/ids.ts";
 
 export { estimateTokens };
+
+export const SUPPORTED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
+export function asRecord(v: unknown): Record<string, any> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : null;
+}
+
+export function isSupportedImageMime(mime: string): boolean {
+  const normalized = mime.split(";")[0]?.trim().toLowerCase() ?? "";
+  return SUPPORTED_IMAGE_MIMES.has(normalized);
+}
+
+export function parseDataUrl(raw: string): { mime: string; isBase64: boolean; payload: string } | null {
+  if (!/^data:/i.test(raw)) return null;
+  const comma = raw.indexOf(",", 5);
+  if (comma === -1) return null;
+  const meta = raw.slice(5, comma);
+  const payload = raw.slice(comma + 1);
+  const tokens = meta ? meta.split(";").map((t) => t.trim()).filter(Boolean) : [];
+  const first = tokens[0] ?? "";
+  const mime =
+    first && !first.includes("=") && first.toLowerCase() !== "base64"
+      ? first.toLowerCase()
+      : "application/octet-stream";
+  const isBase64 = tokens.some((t) => t.toLowerCase() === "base64");
+  return { mime, isBase64, payload };
+}
+
+export function normalizeImagePart(opts: {
+  url?: unknown;
+  mediaType?: unknown;
+  data?: unknown;
+  detail?: unknown;
+  param?: string;
+}): Record<string, unknown> {
+  const detail = typeof opts.detail === "string" && opts.detail ? opts.detail : undefined;
+
+  if (opts.data !== undefined) {
+    const rawMime = opts.mediaType == null ? "image/png" : String(opts.mediaType);
+    const mime = rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!isSupportedImageMime(mime)) {
+      throw unsupported(
+        `Image MIME type '${mime || "unknown"}' is not supported; supported formats: png, jpeg, gif, webp`,
+        opts.param,
+      );
+    }
+    const data = typeof opts.data === "string" ? opts.data.trim() : "";
+    if (!data) {
+      throw badRequest("Base64 image data must not be empty", opts.param);
+    }
+    return {
+      type: "image_url",
+      image_url: { url: `data:${mime};base64,${data}`, ...(detail ? { detail } : {}) },
+    };
+  }
+
+  const url = typeof opts.url === "string" ? opts.url.trim() : "";
+  if (!url) {
+    throw badRequest("Image URL must be a non-empty string", opts.param);
+  }
+  if (/^data:/i.test(url)) {
+    const parsed = parseDataUrl(url);
+    if (!parsed) {
+      throw badRequest("Malformed image data URL", opts.param);
+    }
+    if (!isSupportedImageMime(parsed.mime)) {
+      throw unsupported(
+        `Image MIME type '${parsed.mime}' is not supported; supported formats: png, jpeg, gif, webp`,
+        opts.param,
+      );
+    }
+    if (!parsed.isBase64 || !parsed.payload.trim()) {
+      throw badRequest("Image data URL must contain non-empty base64 data", opts.param);
+    }
+  }
+  return {
+    type: "image_url",
+    image_url: { url, ...(detail ? { detail } : {}) },
+  };
+}
+
+export function hasImageContent(messages: ChatMessage[]): boolean {
+  return messages.some(
+    (m) =>
+      Array.isArray(m.content) &&
+      m.content.some((part) => part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url"),
+  );
+}
+
+export function compactHistoryImages(
+  messages: ChatMessage[],
+  keepRecent = 2,
+  stripRemote = false,
+): ChatMessage[] {
+  let remaining = Math.max(0, keepRecent);
+  const out = new Array<ChatMessage>(messages.length);
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (!Array.isArray(msg.content)) {
+      out[i] = msg;
+      continue;
+    }
+    let changed = false;
+    const nextContent = new Array<Record<string, unknown>>(msg.content.length);
+    for (let j = msg.content.length - 1; j >= 0; j--) {
+      const part = msg.content[j]!;
+      if (part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url") {
+        const img = (part as Record<string, unknown>).image_url as Record<string, unknown> | string | undefined;
+        const url = typeof img === "string" ? img : typeof img?.url === "string" ? img.url : "";
+        if (url.startsWith("data:") || stripRemote) {
+          if (remaining > 0 && !stripRemote) {
+            remaining--;
+            nextContent[j] = part;
+          } else {
+            changed = true;
+            nextContent[j] = { type: "text", text: "[previous image omitted]" };
+          }
+          continue;
+        }
+      }
+      nextContent[j] = part;
+    }
+    out[i] = changed ? { ...msg, content: nextContent } : msg;
+  }
+  return out;
+}
 
 export function contentText(content: ChatMessage["content"]): string {
   if (typeof content === "string") return content;
@@ -21,7 +153,9 @@ export function estimateChatTokens(messages: ChatMessage[], tools?: ChatTool[]):
     if (Array.isArray(m.content)) {
       for (const part of m.content) {
         if (part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url") {
-          total += 256;
+          const img = (part as Record<string, unknown>).image_url as Record<string, unknown> | string | undefined;
+          const url = typeof img === "string" ? img : typeof img?.url === "string" ? img.url : "";
+          total += url.startsWith("data:") ? Math.max(256, Math.ceil(url.length / 4)) : 256;
         }
       }
     }
@@ -32,13 +166,22 @@ export function estimateChatTokens(messages: ChatMessage[], tools?: ChatTool[]):
   return total;
 }
 
+function isSyntheticToolImageMessage(msg: ChatMessage): boolean {
+  if (msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length < 2) return false;
+  const first = msg.content[0] as Record<string, unknown> | undefined;
+  if (!first || first.type !== "text" || first.text !== "Image(s) returned by tool call:") return false;
+  return msg.content
+    .slice(1)
+    .every((part) => part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url");
+}
+
 export function trimMessages(messages: ChatMessage[], maxTokens: number): ChatMessage[] {
   const system = messages.filter((m) => m.role === "system");
   const rest = messages.filter((m) => m.role !== "system");
 
-  // Keep an assistant tool-call message and all of its tool results in the same
-  // unit. Trimming between them would produce a Chat Completions history that
-  // strict upstreams reject (a tool message without its assistant call).
+  // Keep an assistant tool-call message, all of its tool results, and any
+  // immediately following synthetic tool-image user message in the same unit.
+  // Trimming between them would orphan a tool result or a synthetic image note.
   const units: ChatMessage[][] = [];
   for (let i = 0; i < rest.length; ) {
     const msg = rest[i]!;
@@ -46,6 +189,10 @@ export function trimMessages(messages: ChatMessage[], maxTokens: number): ChatMe
       const unit: ChatMessage[] = [msg];
       let j = i + 1;
       while (j < rest.length && rest[j]!.role === "tool") {
+        unit.push(rest[j]!);
+        j++;
+      }
+      if (j < rest.length && isSyntheticToolImageMessage(rest[j]!)) {
         unit.push(rest[j]!);
         j++;
       }
@@ -69,6 +216,17 @@ export function trimMessages(messages: ChatMessage[], maxTokens: number): ChatMe
   return [...system, ...keep.flat()];
 }
 
+export function trimToBudget(
+  messages: ChatMessage[],
+  tools: ChatTool[],
+  contextLimit: number,
+  maxOutputTokens: number,
+): ChatMessage[] {
+  const toolTokens = tools.length > 0 ? estimateJsonTokens(tools) + 8 : 0;
+  const budget = Math.max(1024, contextLimit - maxOutputTokens - toolTokens);
+  return trimMessages(messages, budget);
+}
+
 /** Decode a base64 text payload without mangling non-ASCII UTF-8. */
 export function decodeBase64Text(data: string): string {
   try {
@@ -82,10 +240,24 @@ export function decodeBase64Text(data: string): string {
 
 export function firstUserText(messages: ChatMessage[]): string {
   for (const m of messages) {
-    if (m.role === "user") {
-      const text = contentText(m.content);
-      if (text) return text;
+    if (m.role !== "user") continue;
+    const text = contentText(m.content);
+    if (text) return text;
+    if (Array.isArray(m.content) && m.content.length > 0) {
+      const nonText = m.content
+        .map((part) => {
+          if (!part || typeof part !== "object") return "";
+          const p = part as Record<string, unknown>;
+          if (p.type === "image_url") {
+            const img = p.image_url as Record<string, unknown> | string | undefined;
+            return typeof img === "string" ? img : typeof img?.url === "string" ? img.url : "";
+          }
+          return JSON.stringify(p);
+        })
+        .filter(Boolean);
+      if (nonText.length > 0) return `non-text:${shortHash(...nonText)}`;
     }
+    return "";
   }
   return "";
 }
@@ -120,6 +292,13 @@ export interface ExtractedToolOutput {
   images: Array<Record<string, unknown>>;
 }
 
+function isValidToolImageUrl(url: string): boolean {
+  if (!url.trim()) return false;
+  if (!/^data:/i.test(url)) return true;
+  const parsed = parseDataUrl(url);
+  return !!parsed && isSupportedImageMime(parsed.mime) && parsed.isBase64 && parsed.payload.trim().length > 0;
+}
+
 function extractToolImagePart(p: Record<string, unknown>): Record<string, unknown> | null {
   if (p.type === "input_image" || p.type === "image_url") {
     const rawUrl = p.image_url;
@@ -129,7 +308,7 @@ function extractToolImagePart(p: Record<string, unknown>): Record<string, unknow
         : rawUrl && typeof rawUrl === "object" && typeof (rawUrl as Record<string, unknown>).url === "string"
           ? String((rawUrl as Record<string, unknown>).url)
           : "";
-    if (!url) return null;
+    if (!isValidToolImageUrl(url)) return null;
     const detail =
       typeof p.detail === "string"
         ? p.detail
@@ -146,15 +325,21 @@ function extractToolImagePart(p: Record<string, unknown>): Record<string, unknow
     let url = "";
     if (src) {
       if (src.type === "base64") {
-        const mime = typeof src.media_type === "string" && src.media_type ? src.media_type : "image/png";
-        const data = typeof src.data === "string" ? src.data : "";
-        if (data) url = `data:${mime};base64,${data}`;
+        const mime =
+          typeof src.media_type === "string" && src.media_type.trim()
+            ? src.media_type.trim().toLowerCase()
+            : "image/png";
+        const data = typeof src.data === "string" ? src.data.trim() : "";
+        if (data && isSupportedImageMime(mime)) url = `data:${mime};base64,${data}`;
       } else if (src.type === "url" && typeof src.url === "string") {
-        url = src.url;
+        if (isValidToolImageUrl(src.url)) url = src.url;
       }
-    } else if (typeof p.data === "string" && p.data) {
-      const mime = typeof p.mimeType === "string" && p.mimeType ? p.mimeType : "image/png";
-      url = `data:${mime};base64,${p.data}`;
+    } else if (typeof p.data === "string" && p.data.trim()) {
+      const mime =
+        typeof p.mimeType === "string" && p.mimeType.trim()
+          ? p.mimeType.trim().toLowerCase()
+          : "image/png";
+      if (isSupportedImageMime(mime)) url = `data:${mime};base64,${p.data.trim()}`;
     }
     if (!url) return null;
     return { type: "image_url", image_url: { url } };
@@ -174,9 +359,13 @@ export function extractToolOutput(output: unknown): ExtractedToolOutput {
       }
       if (part && typeof part === "object") {
         const p = part as Record<string, unknown>;
-        const img = extractToolImagePart(p);
-        if (img) {
-          images.push(img);
+        if (p.type === "input_image" || p.type === "image_url" || p.type === "image") {
+          const img = extractToolImagePart(p);
+          if (img) {
+            images.push(img);
+          } else {
+            texts.push("[Unsupported or empty tool image omitted]");
+          }
           continue;
         }
         if (typeof p.text === "string") {
@@ -198,6 +387,13 @@ export function extractToolOutput(output: unknown): ExtractedToolOutput {
   }
   if (output && typeof output === "object") {
     const o = output as Record<string, unknown>;
+    if (o.type === "input_image" || o.type === "image_url" || o.type === "image") {
+      const img = extractToolImagePart(o);
+      return img
+        ? { text: "[Image attached in following user message]", images: [img] }
+        : { text: "[Unsupported or empty tool image omitted]", images: [] };
+    }
+    if (Array.isArray(o.content)) return extractToolOutput(o.content);
     if (typeof o.content === "string") return { text: o.content, images: [] };
     if (typeof o.text === "string") return { text: o.text, images: [] };
     return { text: JSON.stringify(output), images: [] };

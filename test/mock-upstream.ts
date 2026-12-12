@@ -1,3 +1,6 @@
+
+import { nextUtcMidnight } from "../src/util/text.ts";
+
 const CORE = ["shell", "edit", "glob", "grep", "read"];
 
 function sse(events: unknown[]): Response {
@@ -70,17 +73,19 @@ export function startMockUpstream(port = 0): {
           .map((m: any) => (typeof m.content === "string" ? m.content : ""))
           .join("\n");
         const toolNames = (body.tools ?? []).map((t: any) => t.function?.name);
+        const freeTier = auth === "Bearer public";
         const gate =
           ua.startsWith("opencode/latest/") &&
           headers.get("x-opencode-client") === "cli" &&
           /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/.test(session) &&
           /^[0-9a-f]{40}$/.test(project) &&
-          auth === "Bearer public" &&
+          auth.startsWith("Bearer ") &&
           body.stream === true &&
           typeof body.max_completion_tokens === "number" &&
-          systemText.includes("<env>") &&
-          systemText.includes("Working directory:") &&
-          CORE.every((name) => toolNames.includes(name));
+          (!freeTier ||
+            (systemText.includes("<env>") &&
+              systemText.includes("Working directory:") &&
+              CORE.every((name) => toolNames.includes(name))));
 
         if (!gate) {
           return Response.json(
@@ -96,6 +101,8 @@ export function startMockUpstream(port = 0): {
         }
 
         if (body.model === "quota-free") {
+          const msToMid = Math.max(0, nextUtcMidnight(Date.now()) - Date.now());
+          const retrySec = Math.abs(3_600_000 - msToMid) <= 10_000 ? "5400" : "3600";
           return Response.json(
             {
               type: "error",
@@ -104,7 +111,7 @@ export function startMockUpstream(port = 0): {
                 message: "Free usage limit reached. Free models work in OpenCode",
               },
             },
-            { status: 429, headers: { "retry-after": "3600" } },
+            { status: 429, headers: { "retry-after": retrySec } },
           );
         }
 

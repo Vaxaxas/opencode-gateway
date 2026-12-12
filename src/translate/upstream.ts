@@ -1,11 +1,14 @@
 import type { Config } from "../config.ts";
-import type { ResponsesPlan } from "./responses.ts";
-import type { AnthropicPlan } from "./anthropic.ts";
+import type { ResponsesPlan } from "./responses-input.ts";
+import type { AnthropicPlan } from "./anthropic-input.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
-import { ensureEnvBlock, mergeCoreTools } from "../identity.ts";
-import { applyTruncation } from "./responses.ts";
-import { estimateChatTokens, trimMessages } from "./common.ts";
-import { estimateJsonTokens } from "../util/text.ts";
+import {
+  ensureEnvBlock,
+  resolveEffectiveTools,
+  resolveEnvHintForMessages,
+  type RequestEnvHint,
+} from "../identity.ts";
+import { estimateChatTokens, trimToBudget } from "./common.ts";
 
 interface FinalizeOptions {
   plan: {
@@ -20,6 +23,7 @@ interface FinalizeOptions {
     toolChoice: unknown;
     parallelToolCalls: boolean;
     clientTools: ChatTool[];
+    envHint?: RequestEnvHint;
   };
   messages: ChatMessage[];
   cfg: Config;
@@ -29,8 +33,9 @@ interface FinalizeOptions {
 
 function finalize(opts: FinalizeOptions): Record<string, unknown> {
   const { cfg, plan } = opts;
-  const messages = ensureEnvBlock(opts.messages, cfg);
-  const merged = mergeCoreTools(plan.clientTools, cfg);
+  const effectiveHint = resolveEnvHintForMessages(opts.messages, cfg, plan.envHint);
+  const messages = ensureEnvBlock(opts.messages, cfg, effectiveHint);
+  const merged = resolveEffectiveTools(plan.clientTools, cfg, effectiveHint);
   const tools = merged.tools;
   const toolChoice = merged.defaultNothing
     ? "none"
@@ -62,7 +67,11 @@ function finalize(opts: FinalizeOptions): Record<string, unknown> {
 }
 
 export function buildResponsesChat(plan: ResponsesPlan, cfg: Config): Record<string, unknown> {
-  const messages = applyTruncation(plan);
+  const effective = resolveEffectiveTools(plan.clientTools, cfg, plan.envHint);
+  const messages =
+    plan.truncation === "auto"
+      ? trimToBudget(plan.messages, effective.tools, plan.modelInfo.context, plan.maxTokens)
+      : plan.messages;
   return finalize({
     plan: {
       upstreamModel: plan.upstreamModel,
@@ -76,6 +85,7 @@ export function buildResponsesChat(plan: ResponsesPlan, cfg: Config): Record<str
       toolChoice: plan.toolChoice,
       parallelToolCalls: plan.parallelToolCalls,
       clientTools: plan.clientTools,
+      envHint: plan.envHint,
     },
     messages,
     cfg,
@@ -91,12 +101,11 @@ export function buildAnthropicChat(plan: AnthropicPlan, cfg: Config): Record<str
   }
   const budget = plan.wantThinking ? (plan.thinkingBudget ?? 0) : 0;
   const maxTokens = budget > 0 ? Math.min(plan.modelInfo.output, Math.max(plan.maxTokens, budget + 1024)) : plan.maxTokens;
-  const mergedTools = mergeCoreTools(plan.clientTools, cfg).tools;
-  const toolTokens = mergedTools.length > 0 ? estimateJsonTokens(mergedTools) + 8 : 0;
+  const effectiveTools = resolveEffectiveTools(plan.clientTools, cfg, plan.envHint).tools;
   // Anthropic clients usually send a context-sized history; trim only when it
   // clearly exceeds the upstream window.
-  if (estimateChatTokens(messages, mergedTools) > plan.modelInfo.context - maxTokens) {
-    messages = trimMessages(messages, Math.max(1024, plan.modelInfo.context - maxTokens - toolTokens));
+  if (estimateChatTokens(messages, effectiveTools) > plan.modelInfo.context - maxTokens) {
+    messages = trimToBudget(messages, effectiveTools, plan.modelInfo.context, maxTokens);
   }
   return finalize({
     plan: {
@@ -111,6 +120,7 @@ export function buildAnthropicChat(plan: AnthropicPlan, cfg: Config): Record<str
       toolChoice: plan.toolChoice,
       parallelToolCalls: plan.parallelToolCalls,
       clientTools: plan.clientTools,
+      envHint: plan.envHint,
     },
     messages,
     cfg,

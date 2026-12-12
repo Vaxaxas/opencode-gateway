@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { collectEvents, parseChatStream } from "../src/upstream/stream.ts";
+import { collectEvents, parseChatCompletion, parseChatStream } from "../src/upstream/stream.ts";
 import { readSse } from "../src/util/sse.ts";
 
 function bodyFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
@@ -89,5 +89,40 @@ describe("Chat Completions stream validation", () => {
     ]);
     const collected = collectEvents(await collect(parseChatStream(res, opts)));
     expect(collected.toolCalls).toEqual([{ id: "call_1", name: "", arguments: '{"x":2}' }]);
+  });
+
+  test("normalizes negative/NaN tool_calls index and avoids tool_calls finish on empty unstarted tool delta", async () => {
+    const resNeg = sseResponse([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: -1, id: "call_neg", function: { name: "ping", arguments: "{}" } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    const collectedNeg = collectEvents(await collect(parseChatStream(resNeg, opts)));
+    expect(collectedNeg.toolCalls).toEqual([{ id: "call_neg", name: "ping", arguments: "{}" }]);
+
+    const resEmpty = sseResponse([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "", arguments: "" } }], content: "hi" } }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    const eventsEmpty = await collect(parseChatStream(resEmpty, opts));
+    expect(eventsEmpty.at(-1)).toEqual({ type: "finish", reason: "stop" });
+  });
+
+  test("parseChatCompletion mints non-empty id when upstream returns empty string tool id", () => {
+    const events = Array.from(
+      parseChatCompletion({
+        choices: [
+          {
+            message: {
+              tool_calls: [{ id: "", function: { name: "ping", arguments: "{}" } }],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      }),
+    );
+    const start = events.find((e) => e.type === "tool_start") as { id: string } | undefined;
+    expect(start).toBeDefined();
+    expect(start!.id.length).toBeGreaterThan(0);
+    expect(start!.id.startsWith("call_")).toBe(true);
   });
 });

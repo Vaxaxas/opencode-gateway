@@ -1,33 +1,8 @@
 import type { Config } from "../config.ts";
-import { maskedProxy, reloadConfig } from "../config.ts";
+import { maskedProxy, mergeReloadableConfig } from "../config.ts";
 import type { AppContext } from "../context.ts";
 import { GatewayError } from "../util/errors.ts";
 import { maskSecret } from "../util/log.ts";
-
-export function applyReloadableConfig(target: Config, next: Config): void {
-  target.proxies = next.proxies;
-  target.egressMode = next.egressMode;
-  target.allowDirect = next.allowDirect;
-  target.routeRpm = next.routeRpm;
-  target.maxConcurrentPerRoute = next.maxConcurrentPerRoute;
-  target.maxSessionsPerRoute = next.maxSessionsPerRoute;
-  target.isolationMode = next.isolationMode;
-  target.minRequestGapMs = next.minRequestGapMs;
-  target.sessionTtlMs = next.sessionTtlMs;
-  target.sessionIdleEvictMs = next.sessionIdleEvictMs;
-  target.acquireWaitMs = next.acquireWaitMs;
-  target.quarantineMs = next.quarantineMs;
-  target.probeTimeoutMs = next.probeTimeoutMs;
-  target.probeConcurrency = next.probeConcurrency;
-  target.probeFailureThreshold = next.probeFailureThreshold;
-  target.maxAttempts = next.maxAttempts;
-  target.quotaFailover = next.quotaFailover;
-  target.lockCountry = next.lockCountry;
-  target.defaultModel = next.defaultModel;
-  target.modelMap = next.modelMap;
-  target.modelFallback = next.modelFallback;
-  target.freeModelsOnly = next.freeModelsOnly;
-}
 
 function promLabel(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
@@ -70,6 +45,10 @@ export async function handleAdmin(req: Request, url: URL, ctx: AppContext): Prom
         acquireWaitMs: cfg.acquireWaitMs,
         sessionIdleEvictMs: cfg.sessionIdleEvictMs,
         routeRpm: cfg.routeRpm,
+        opencodeWorkdir: cfg.opencodeWorkdir,
+        opencodePlatform: cfg.opencodePlatform,
+        injectEnvBlock: cfg.injectEnvBlock,
+        injectCoreTools: cfg.injectCoreTools,
         apiKeys: cfg.apiKeys.map(maskSecret),
         adminToken: cfg.adminToken ? "***" : null,
         proxies: cfg.proxies.map((p) => ({
@@ -94,10 +73,28 @@ export async function handleAdmin(req: Request, url: URL, ctx: AppContext): Prom
     });
   }
   if (path === "/admin/reload" && req.method === "POST") {
-    const next = reloadConfig();
-    applyReloadableConfig(ctx.cfg, next);
+    let parsed: Config;
+    try {
+      parsed = ctx.reloader.reload();
+    } catch (err) {
+      throw new GatewayError({
+        status: 400,
+        type: "invalid_request_error",
+        message: err instanceof Error ? err.message : String(err),
+        code: "invalid_config",
+      });
+    }
+    const prevInterval = ctx.cfg.probeIntervalMs;
+    const next = mergeReloadableConfig(ctx.cfg, parsed);
+    ctx.cfg = next;
+    ctx.pool.setConfig(next);
     ctx.pool.reload(next.proxies, next.egressMode, next.allowDirect);
-    void ctx.registry.refresh();
+    if (prevInterval <= 0 && next.probeIntervalMs > 0) {
+      ctx.pool.start();
+    }
+    ctx.registry.setConfig(next);
+    ctx.runner.setConfig(next);
+    await ctx.registry.refresh();
     return Response.json({ reloaded: true, proxies: next.proxies.length });
   }
   if (path === "/admin/probe" && req.method === "POST") {

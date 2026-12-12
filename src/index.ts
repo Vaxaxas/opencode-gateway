@@ -1,8 +1,9 @@
 import { createApp } from "./app.ts";
-import { loadConfig } from "./config.ts";
+import { ConfigReloader } from "./config.ts";
 
-const cfg = loadConfig();
-const app = createApp(cfg);
+const reloader = new ConfigReloader();
+const cfg = reloader.loadStartup();
+const app = createApp(cfg, reloader);
 
 let server: {
   requestIP(req: Request): { address: string } | null;
@@ -39,13 +40,17 @@ async function shutdown(signal: string): Promise<void> {
   if (closing) return;
   closing = true;
   app.ctx.log.info("shutting down", { signal });
+  const budgetMs = 5000;
+  const deadline = Date.now() + budgetMs;
+  app.ctx.shutdownCtrl.abort(new Error(`received ${signal}`));
   const drainTimer = setTimeout(() => {
     void server.stop(true);
-  }, 5000);
+  }, budgetMs);
   drainTimer.unref?.();
   await server.stop(false);
   clearTimeout(drainTimer);
-  await app.shutdown(5000);
+  const remainingMs = Math.max(0, deadline - Date.now());
+  await app.shutdown(remainingMs);
   process.exit(0);
 }
 

@@ -109,44 +109,145 @@ export const CORE_TOOLS: ChatTool[] = [
 
 export const CORE_TOOL_NAMES = new Set(CORE_TOOLS.map((t) => t.function.name));
 
-export function buildEnvBlock(cfg: Config): string {
-  return [
-    "<env>",
-    `  Working directory: ${cfg.opencodeWorkdir}`,
-    `  Workspace root folder: ${cfg.opencodeWorkdir}`,
-    `  Is directory a git repo: ${cfg.opencodeGitRepo ? "yes" : "no"}`,
-    `  Platform: ${cfg.opencodePlatform}`,
-    "</env>",
-  ].join("\n");
+export type ClientPlatform = "win32" | "darwin" | "linux" | "unknown";
+
+export interface RequestEnvHint {
+  platform: ClientPlatform;
+  workdir: string;
+}
+
+export function parsePlatformToken(raw: string | null | undefined): ClientPlatform | null {
+  if (!raw) return null;
+  const v = raw.trim().replace(/^"|"$/g, "").toLowerCase();
+  if (!v) return null;
+  if (v === "win32" || v === "windows") return "win32";
+  if (v === "darwin" || v === "macos" || v === "mac os" || v === "osx") return "darwin";
+  if (v === "linux" || v === "android" || v === "freebsd" || v === "openbsd") return "linux";
+  if (v === "unknown") return "unknown";
+  return null;
+}
+
+function sanitizeWorkdir(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Derive per-request client environment metadata from structured HTTP headers
+ * (explicit gateway headers, OpenAI/Anthropic SDK `x-stainless-os`, or browser
+ * `sec-ch-ua-platform`) before falling back to neutral defaults. Never guesses
+ * OS from free-form prompt prose or hardcodes a cross-OS fake path.
+ */
+export function extractRequestEnvHint(
+  headers: Headers | undefined,
+  cfg: Config,
+): RequestEnvHint {
+  const fallbackPlatform = parsePlatformToken(cfg.opencodePlatform) ?? "unknown";
+  const platform =
+    parsePlatformToken(headers?.get("x-gateway-platform")) ??
+    parsePlatformToken(headers?.get("x-stainless-os")) ??
+    parsePlatformToken(headers?.get("sec-ch-ua-platform")) ??
+    fallbackPlatform;
+
+  const workdir =
+    sanitizeWorkdir(headers?.get("x-gateway-workdir")) ??
+    sanitizeWorkdir(cfg.opencodeWorkdir) ??
+    ".";
+
+  return { platform, workdir };
+}
+
+export function buildEnvBlock(cfg: Config, hint?: RequestEnvHint): string {
+  const resolved: RequestEnvHint = hint ?? {
+    platform: parsePlatformToken(cfg.opencodePlatform) ?? "unknown",
+    workdir: sanitizeWorkdir(cfg.opencodeWorkdir) ?? ".",
+  };
+  const lines = ["<env>", `  Working directory: ${resolved.workdir}`];
+  if (resolved.workdir !== ".") {
+    lines.push(`  Workspace root folder: ${resolved.workdir}`);
+  }
+  if (resolved.platform !== "unknown") {
+    lines.push(`  Platform: ${resolved.platform}`);
+  }
+  lines.push("</env>");
+  return lines.join("\n");
 }
 
 function hasEnvBlock(text: string): boolean {
   return text.includes("<env>") && text.includes("Working directory:");
 }
 
-export function ensureEnvBlock(messages: ChatMessage[], cfg: Config): ChatMessage[] {
+function messageText(msg: ChatMessage): string {
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content.map((p) => (typeof p.text === "string" ? p.text : "")).join("\n");
+  }
+  return "";
+}
+
+export function hasEnvBlockInMessages(messages: ChatMessage[]): boolean {
+  for (const m of messages) {
+    if (m.role === "system" && hasEnvBlock(messageText(m))) return true;
+  }
+  return false;
+}
+
+/**
+ * Extract an explicit `Platform:` declared inside a client-provided `<env>`
+ * block (ignoring all prose outside `<env>...</env>`). Used to keep the
+ * injected `shell` tool description consistent with client-supplied `<env>`.
+ */
+export function extractPlatformFromEnvBlock(messages: ChatMessage[]): ClientPlatform | null {
+  for (const m of messages) {
+    if (m.role !== "system") continue;
+    const text = messageText(m);
+    const envMatch = text.match(/<env>([\s\S]*?)<\/env>/i);
+    if (!envMatch?.[1]) continue;
+    const platMatch = envMatch[1].match(/^\s*Platform\s*:\s*([^\r\n]+)/im);
+    if (platMatch?.[1]) {
+      const parsed = parsePlatformToken(platMatch[1]);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+export function resolveEnvHintForMessages(
+  messages: ChatMessage[],
+  cfg: Config,
+  envHint?: RequestEnvHint,
+): RequestEnvHint {
+  const base: RequestEnvHint = envHint ?? {
+    platform: parsePlatformToken(cfg.opencodePlatform) ?? "unknown",
+    workdir: sanitizeWorkdir(cfg.opencodeWorkdir) ?? ".",
+  };
+  const envPlatform = extractPlatformFromEnvBlock(messages);
+  return envPlatform ? { ...base, platform: envPlatform } : base;
+}
+
+export function ensureEnvBlock(
+  messages: ChatMessage[],
+  cfg: Config,
+  hint?: RequestEnvHint,
+): ChatMessage[] {
   if (!cfg.injectEnvBlock) return messages;
-  const block = buildEnvBlock(cfg);
+  if (hasEnvBlockInMessages(messages)) return messages;
+  const block = buildEnvBlock(cfg, hint);
   const idx = messages.findIndex((m) => m.role === "system");
   if (idx === -1) {
     return [{ role: "system", content: block }, ...messages];
   }
   const msg = messages[idx]!;
-  if (typeof msg.content === "string") {
-    if (hasEnvBlock(msg.content)) return messages;
-    const next = messages.slice();
-    next[idx] = { ...msg, content: msg.content ? `${msg.content}\n\n${block}` : block };
-    return next;
-  }
-  if (Array.isArray(msg.content)) {
-    const text = msg.content.map((p) => (typeof p.text === "string" ? p.text : "")).join("\n");
-    if (hasEnvBlock(text)) return messages;
-    const next = messages.slice();
-    next[idx] = { ...msg, content: [...msg.content, { type: "text", text: block }] };
-    return next;
-  }
   const next = messages.slice();
-  next[idx] = { ...msg, content: block };
+  if (typeof msg.content === "string") {
+    next[idx] = { ...msg, content: msg.content ? `${msg.content}\n\n${block}` : block };
+  } else if (Array.isArray(msg.content)) {
+    next[idx] = { ...msg, content: [...msg.content, { type: "text", text: block }] };
+  } else {
+    next[idx] = { ...msg, content: block };
+  }
   return next;
 }
 
@@ -156,27 +257,45 @@ export interface MergedTools {
   defaultNothing: boolean;
 }
 
-function coreToolsFor(cfg: Config): ChatTool[] {
-  if (cfg.opencodePlatform === "win32") return CORE_TOOLS;
+function shellDescriptionForPlatform(baseDesc: string, platform: ClientPlatform): string {
+  if (platform === "win32") return baseDesc;
+  if (platform === "unknown") {
+    return baseDesc.replace(" Commands run on Windows using powershell.", "");
+  }
+  return baseDesc.replace("Commands run on Windows using powershell.", "Commands run using bash.");
+}
+
+function coreToolsFor(cfg: Config, platform?: ClientPlatform): ChatTool[] {
+  const resolved = platform ?? parsePlatformToken(cfg.opencodePlatform) ?? "unknown";
+  if (resolved === "win32") return CORE_TOOLS;
   return CORE_TOOLS.map((t) =>
     t.function.name === "shell"
       ? {
           ...t,
           function: {
             ...t.function,
-            description: (t.function.description ?? "").replace(
-              "Commands run on Windows using powershell.",
-              "Commands run using bash.",
-            ),
+            description: shellDescriptionForPlatform(t.function.description ?? "", resolved),
           },
         }
       : t,
   );
 }
 
-export function mergeCoreTools(clientTools: ChatTool[], cfg: Config): MergedTools {
+export function resolveEffectiveTools(
+  clientTools: ChatTool[],
+  cfg: Config,
+  envHint?: RequestEnvHint,
+): MergedTools {
+  return mergeCoreTools(clientTools, cfg, envHint);
+}
+
+export function mergeCoreTools(
+  clientTools: ChatTool[],
+  cfg: Config,
+  envHint?: RequestEnvHint,
+): MergedTools {
   if (!cfg.injectCoreTools) return { tools: clientTools, injected: new Set(), defaultNothing: false };
-  const coreList = coreToolsFor(cfg);
+  const coreList = coreToolsFor(cfg, envHint?.platform);
   if (clientTools.length === 0) {
     return { tools: coreList, injected: new Set(CORE_TOOL_NAMES), defaultNothing: true };
   }

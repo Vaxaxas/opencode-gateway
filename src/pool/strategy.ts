@@ -1,3 +1,6 @@
+import type { Config } from "../config.ts";
+import type { AcquireOptions, Route, UsableCheck } from "./types.ts";
+
 export interface RouteMetrics {
   tier: number;
   sessions: number;
@@ -21,6 +24,136 @@ export interface ScoringConfig {
 export interface BlockInfo {
   reason: string;
   waitMs?: number;
+}
+
+export interface UsabilityContext {
+  cfg: Pick<
+    Config,
+    "probeFailureThreshold" | "probeIntervalMs" | "maxConcurrentPerRoute" | "maxSessionsPerRoute" | "routeRpm"
+  >;
+  now: number;
+  isPinned: boolean;
+  quotaBlockedUntil: number;
+  sessionCount: number;
+  sameIpSessionCount: number;
+}
+
+export function pruneRpmWindow(route: Route, now: number): number {
+  while (route.rpm.length > 0 && route.rpm[0]! < now - 60_000) route.rpm.shift();
+  return route.rpm.length;
+}
+
+export function candidatePool(
+  routes: Route[],
+  opts: AcquireOptions,
+  cfg: Pick<Config, "egressMode" | "allowDirect" | "lockCountry">,
+): Route[] {
+  let out = routes.filter((r) => !opts.exclude?.has(r.id));
+  if (cfg.egressMode === "direct") {
+    out = out.filter((r) => !r.url);
+  } else if (cfg.egressMode === "proxy_only") {
+    out = out.filter((r) => !!r.url);
+  } else if (!cfg.allowDirect) {
+    out = out.filter((r) => !!r.url);
+  }
+  if (cfg.lockCountry && opts.country && !opts.ignoreCountry) {
+    // Only routes whose probed country is known to match. A null country is
+    // not treated as a wildcard: that would silently move a pinned session
+    // to a different country when the matching routes are unavailable.
+    const wanted = opts.country.toUpperCase();
+    out = out.filter((r) => r.country?.toUpperCase() === wanted);
+  }
+  return out;
+}
+
+export function isRouteUsable(route: Route, ctx: UsabilityContext): UsableCheck {
+  const { cfg, now, isPinned, quotaBlockedUntil, sessionCount, sameIpSessionCount } = ctx;
+  let halfOpen = false;
+  if (route.health === "unhealthy") {
+    // Allow one half-open canary request after cooldown when the route was
+    // quarantined by runtime failures rather than repeated probe failures.
+    if (
+      route.probeFailures < cfg.probeFailureThreshold &&
+      route.cooldownUntil > 0 &&
+      now >= route.cooldownUntil &&
+      !route.halfOpenInFlight
+    ) {
+      halfOpen = true;
+    } else {
+      const waitMs =
+        route.cooldownUntil > now
+          ? route.cooldownUntil - now
+          : Math.max(1000, cfg.probeIntervalMs || 5000);
+      return { ok: false, reason: "unhealthy", waitMs };
+    }
+  }
+  if (route.cooldownUntil > now) {
+    return { ok: false, reason: "cooldown", waitMs: route.cooldownUntil - now };
+  }
+  if (quotaBlockedUntil > now) {
+    return {
+      ok: false,
+      reason: "quota",
+      waitMs: quotaBlockedUntil - now,
+    };
+  }
+  if (route.active >= cfg.maxConcurrentPerRoute) {
+    return { ok: false, reason: "concurrency", waitMs: 150 };
+  }
+  // Check RPM before session-slot limits so balanced LRU eviction never
+  // discards an idle session on a route that is already RPM-exhausted.
+  const rpm = pruneRpmWindow(route, now);
+  if (rpm >= cfg.routeRpm) {
+    const oldest = route.rpm[0] ?? now;
+    return { ok: false, reason: "rpm", waitMs: Math.max(100, oldest + 60_000 - now) };
+  }
+  // Pinned sessions already own an affinity slot on their route; checking
+  // maxSessionsPerRoute against them would fail when another session holds
+  // a sibling slot or when limits change across reloads.
+  if (!isPinned) {
+    if (sessionCount >= cfg.maxSessionsPerRoute) {
+      return { ok: false, reason: "sessions", waitMs: 500 };
+    }
+    if (sameIpSessionCount >= cfg.maxSessionsPerRoute) {
+      return { ok: false, reason: "ip-sessions", waitMs: 500 };
+    }
+  }
+  return { ok: true, halfOpen };
+}
+
+export function hasUsableAlternative(
+  routes: Route[],
+  opts: AcquireOptions,
+  cfg: Pick<Config, "egressMode" | "allowDirect" | "lockCountry">,
+  helpers: {
+    isUsable: (route: Route) => UsableCheck;
+    hasEvictableVictim: (route: Route, matchSameIp: boolean) => boolean;
+    allowDirectFallback?: boolean;
+  },
+): boolean {
+  const candidates = candidatePool(routes, opts, cfg);
+  const proxyCandidates = candidates.filter((r) => !!r.url);
+  let skipDirect = cfg.egressMode === "auto" && routes.some((r) => !!r.url);
+
+  if (skipDirect && helpers.allowDirectFallback && cfg.allowDirect) {
+    const proxiesHardBlocked =
+      proxyCandidates.length === 0 ||
+      proxyCandidates.every((r) => {
+        const u = helpers.isUsable(r);
+        return !u.ok && ["quota", "unhealthy", "cooldown"].includes(u.reason ?? "");
+      });
+    if (proxiesHardBlocked) skipDirect = false;
+  }
+
+  return candidates.some((r) => {
+    if (skipDirect && !r.url) return false;
+    const u = helpers.isUsable(r);
+    if (u.ok) return true;
+    if (u.reason === "sessions" || u.reason === "ip-sessions") {
+      return helpers.hasEvictableVictim(r, u.reason === "ip-sessions");
+    }
+    return false;
+  });
 }
 
 /** Smooth probe/TTFB latency samples while clamping extreme outliers. */

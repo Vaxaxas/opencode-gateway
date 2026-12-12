@@ -1,9 +1,13 @@
 import type { AppContext } from "../context.ts";
+import { linkAbortSignal, trackInflight } from "../context.ts";
 import { buildUpstreamHeaders } from "../identity.ts";
 import type { SessionRecord } from "../store.ts";
 import type { UpstreamMeta } from "../upstream/runner.ts";
-import type { UpstreamRequest } from "../upstream/types.ts";
+import { collectEvents } from "../upstream/stream.ts";
+import type { CollectedCompletion, UpstreamEvent, UpstreamRequest } from "../upstream/types.ts";
+import { toGatewayError, upstreamError } from "../util/errors.ts";
 import { mintProjectId, mintSessionId } from "../util/ids.ts";
+import { sseResponse, type SseWriter } from "../util/sse.ts";
 
 export function extractApiKey(req: Request, preferXApiKey = false): string {
   const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "";
@@ -15,14 +19,19 @@ export function getOrCreateSession(
   ctx: AppContext,
   sessionKey: string,
   requestedModel: string,
+  projectWorkdir?: string | null,
 ): SessionRecord {
   let session = ctx.store.getSession(sessionKey);
   if (!session) {
     const createdAt = Date.now();
+    const projectSeed =
+      projectWorkdir && projectWorkdir.trim() && projectWorkdir.trim() !== "."
+        ? projectWorkdir.trim()
+        : ctx.cfg.opencodeWorkdir;
     session = {
       key: sessionKey,
       upstreamSessionId: mintSessionId(sessionKey, createdAt),
-      projectId: mintProjectId(ctx.cfg.opencodeWorkdir),
+      projectId: mintProjectId(projectSeed),
       createdAt,
       lastUsedAt: createdAt,
       requestedModel,
@@ -72,4 +81,172 @@ export function applyGatewayHeaders(
   }
   if (meta.attempts > 0) headers.set("x-gateway-attempts", String(meta.attempts));
   return headers;
+}
+
+export interface SseStreamAdapter {
+  start(): void;
+  onEvent(ev: UpstreamEvent): void;
+  fail(message: string): void;
+}
+
+export async function collectUpstream(
+  ctx: AppContext,
+  opts: {
+    sessionKey: string;
+    requestedModel: string;
+    projectWorkdir?: string | null;
+    body: Record<string, unknown>;
+    signal?: AbortSignal;
+    meta?: UpstreamMeta;
+    allowQuotaFailover?: boolean;
+  },
+): Promise<{ result: CollectedCompletion; meta: UpstreamMeta; session: SessionRecord }> {
+  const session = getOrCreateSession(ctx, opts.sessionKey, opts.requestedModel, opts.projectWorkdir);
+  const meta: UpstreamMeta = opts.meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
+  const upstreamReq = buildUpstreamRequest(ctx, session, opts.body);
+  const { controller, cleanup } = linkAbortSignal(ctx, opts.signal);
+  try {
+    const events: UpstreamEvent[] = [];
+    for await (const ev of ctx.runner.stream(upstreamReq, {
+      sessionKey: opts.sessionKey,
+      model: opts.requestedModel,
+      signal: controller.signal,
+      meta,
+      allowQuotaFailover: opts.allowQuotaFailover ?? ctx.cfg.quotaFailover,
+      country: session.country,
+    })) {
+      events.push(ev);
+    }
+    const result = collectEvents(events);
+    if (result.error) throw upstreamError(result.error);
+    return { result, meta, session };
+  } finally {
+    cleanup();
+  }
+}
+
+export interface StreamToSseOptions<TAdapter extends SseStreamAdapter> {
+  endpoint: string;
+  requestId: string;
+  started: number;
+  sessionKey: string;
+  requestedModel: string;
+  projectWorkdir?: string | null;
+  upstreamModel?: string;
+  includeAnthropicRequestId?: boolean;
+  body: Record<string, unknown>;
+  reqSignal?: AbortSignal;
+  createAdapter: (writer: SseWriter) => TAdapter;
+  onComplete: (adapter: TAdapter, meta: UpstreamMeta) => { tokensIn?: number; tokensOut?: number } | void;
+}
+
+export async function streamUpstreamToSse<TAdapter extends SseStreamAdapter>(
+  ctx: AppContext,
+  opts: StreamToSseOptions<TAdapter>,
+): Promise<Response> {
+  const session = getOrCreateSession(ctx, opts.sessionKey, opts.requestedModel, opts.projectWorkdir);
+  const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
+  const { controller: abort, cleanup: cleanupAbort } = linkAbortSignal(ctx, opts.reqSignal);
+  const upstreamReq = buildUpstreamRequest(ctx, session, opts.body);
+  const gen = ctx.runner.stream(upstreamReq, {
+    sessionKey: opts.sessionKey,
+    model: opts.requestedModel,
+    signal: abort.signal,
+    meta,
+    allowQuotaFailover: ctx.cfg.quotaFailover,
+    country: session.country,
+  });
+
+  // Pull the first event before committing SSE headers so pre-stream failures
+  // (transport, quota, or in-band first-frame errors) still produce a real HTTP error.
+  let first: IteratorResult<UpstreamEvent>;
+  try {
+    first = await gen.next();
+    if (!first.done && first.value.type === "error") {
+      await gen.return?.(undefined).catch(() => {});
+      throw upstreamError(first.value.message, first.value.status ?? 502);
+    }
+  } catch (err) {
+    cleanupAbort();
+    await gen.return?.(undefined).catch(() => {});
+    const e = toGatewayError(err);
+    ctx.store.logRequest({
+      endpoint: opts.endpoint,
+      model: opts.requestedModel,
+      routeId: meta.routeId ?? undefined,
+      status: e.status,
+      latencyMs: Date.now() - opts.started,
+      error: e.message,
+    });
+    throw e;
+  }
+
+  const base = sseResponse(
+    (writer) =>
+      trackInflight(
+        ctx,
+        (async () => {
+          const adapter = opts.createAdapter(writer);
+          let streamError: string | null = null;
+          let streamStatus: number | null = null;
+          let streamUsage: { tokensIn?: number; tokensOut?: number } | null = null;
+          try {
+            adapter.start();
+            const handleEvent = (ev: UpstreamEvent): boolean => {
+              adapter.onEvent(ev);
+              if (ev.type === "error") {
+                streamError = ev.message;
+                streamStatus = ev.status ?? 502;
+                return false;
+              }
+              return true;
+            };
+            const ok = first.done ? true : handleEvent(first.value);
+            if (ok && !abort.signal.aborted) {
+              for await (const ev of gen) {
+                if (!handleEvent(ev)) break;
+              }
+            }
+            if (!streamError && !abort.signal.aborted) {
+              const usage = opts.onComplete(adapter, meta);
+              if (usage) streamUsage = usage;
+            }
+          } catch (err) {
+            const e = toGatewayError(err);
+            streamError = e.message;
+            streamStatus = e.status;
+            if (!abort.signal.aborted) {
+              adapter.fail(e.expose ? e.message : "Internal server error");
+            }
+          } finally {
+            await gen.return?.(undefined).catch(() => {});
+            ctx.store.touchSession(opts.sessionKey);
+            ctx.store.logRequest({
+              endpoint: opts.endpoint,
+              model: opts.requestedModel,
+              routeId: meta.routeId ?? undefined,
+              status: abort.signal.aborted
+                ? 499
+                : streamError
+                  ? streamStatus && streamStatus >= 400
+                    ? streamStatus
+                    : 502
+                  : (meta.status ?? 200),
+              latencyMs: Date.now() - opts.started,
+              tokensIn: streamUsage?.tokensIn,
+              tokensOut: streamUsage?.tokensOut,
+              error: streamError ?? undefined,
+            });
+            cleanupAbort();
+          }
+        })(),
+      ),
+    { onCancel: () => abort.abort() },
+  );
+  const headers = applyGatewayHeaders(new Headers(base.headers), ctx, meta, {
+    requestId: opts.requestId,
+    upstreamModel: opts.upstreamModel,
+    includeAnthropicRequestId: opts.includeAnthropicRequestId,
+  });
+  return new Response(base.body, { status: base.status, headers });
 }

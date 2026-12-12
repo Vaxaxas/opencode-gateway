@@ -2,122 +2,84 @@ import type { Config, ProxyConfig } from "../config.ts";
 import { DIRECT_ROUTE_ID, maskedProxy } from "../config.ts";
 import type { Store } from "../store.ts";
 import type { Logger } from "../util/log.ts";
-import { normalizeEgressIp, nextUtcMidnight, retryAfterToMs, sleep, utcDay } from "../util/text.ts";
+import { nextUtcMidnight, retryAfterToMs, sleep, utcDay } from "../util/text.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
-import { probeEgress, type ProbeResult } from "./probe.ts";
+import type { TokenUsage } from "../upstream/types.ts";
+import { AffinityManager } from "./affinity.ts";
+import { RouteProber } from "./prober.ts";
 import {
+  candidatePool,
   classifyWait,
+  hasUsableAlternative,
+  isRouteUsable,
   pickCandidate,
+  pruneRpmWindow,
   scoreRoute,
   updateEwmaLatency,
   type BlockInfo,
 } from "./strategy.ts";
-import type { TokenUsage } from "../upstream/types.ts";
+import {
+  LOW_USAGE_ACTIVE_THRESHOLD,
+  QUOTA_EXHAUSTED_CODE,
+  RouteLease,
+  type AcquireOptions,
+  type LeaseReleaser,
+  type LeaseResult,
+  type Route,
+  type RouteHealth,
+  type UsableCheck,
+} from "./types.ts";
 
-export type RouteHealth = "unknown" | "healthy" | "unhealthy";
+export {
+  QUOTA_EXHAUSTED_CODE,
+  RouteLease,
+  type AcquireOptions,
+  type LeaseResult,
+  type Route,
+  type RouteHealth,
+} from "./types.ts";
 
-/** Distinguishes an exhausted IP bucket from RPM/concurrency backpressure. */
-export const QUOTA_EXHAUSTED_CODE = "egress_quota_exhausted";
-
-const LOW_USAGE_ACTIVE_THRESHOLD = 30;
-
-export interface Route {
-  id: string;
-  url: string | null;
-  label: string;
-  tier: number;
-  configuredCountry: string | null;
-  egressIp: string | null;
-  egressKey: string | null;
-  country: string | null;
-  latencyMs: number | null;
-  ewmaLatencyMs: number | null;
-  health: RouteHealth;
-  failures: number;
-  probeFailures: number;
-  halfOpenInFlight: boolean;
-  lastSuccessAt: number;
-  cooldownUntil: number;
-  cooldownReason: "rate_limit" | "error" | null;
-  quotaUntil: number;
-  active: number;
-  lastRequestAt: number;
-  lastProbeAt: number;
-  lastError: string | null;
-  rpm: number[];
+function cancelledGatewayError(): GatewayError {
+  return new GatewayError({ status: 499, type: "api_error", message: "Request cancelled", code: "cancelled" });
 }
 
-export interface LeaseResult {
-  ok: boolean;
-  status: number;
-  retryAfterMs?: number;
-  usage?: TokenUsage;
-  latencyMs?: number;
-  quotaExhausted?: boolean;
-  /** Count the request against the IP bucket even though the attempt failed. */
-  countQuota?: boolean;
-  error?: string;
-}
-
-export interface AcquireOptions {
-  sessionKey: string;
-  requestedModel?: string;
-  country?: string | null;
-  allowQuotaFailover?: boolean;
-  exclude?: Set<string>;
-  /** Internal: the country pin was already lifted for this acquisition. */
-  ignoreCountry?: boolean;
-}
-
-interface UsableCheck {
-  ok: boolean;
-  reason?: string;
-  waitMs?: number;
-  halfOpen?: boolean;
-}
-
-interface Assignment {
-  routeId: string;
-  expiresAt: number;
-  lastUsedAt: number;
-}
-
-export class RouteLease {
-  private released = false;
-  readonly route: Route;
-  private readonly pool: EgressPool;
-  private readonly sessionKey: string;
-  private readonly halfOpen: boolean;
-
-  constructor(pool: EgressPool, route: Route, sessionKey: string, halfOpen = false) {
-    this.pool = pool;
-    this.route = route;
-    this.sessionKey = sessionKey;
-    this.halfOpen = halfOpen;
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw cancelledGatewayError();
+  if (!signal) {
+    await sleep(ms);
+    return;
   }
-
-  release(result: LeaseResult): void {
-    if (this.released) return;
-    this.released = true;
-    this.pool.release(this.route, result, this.sessionKey, this.halfOpen);
-  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(cancelledGatewayError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
-export class EgressPool {
+export class EgressPool implements LeaseReleaser {
   private routes: Route[] = [];
-  private assignments = new Map<string, Assignment>();
-  private activeSessions = new Map<string, number>();
-  private probeTimer?: ReturnType<typeof setInterval>;
-  private lastProbePass = 0;
-  private probing = false;
-  private pendingProbe = false;
+  private readonly affinity: AffinityManager;
+  private readonly prober: RouteProber;
 
   constructor(
-    private readonly cfg: Config,
+    private cfg: Config,
     private readonly store: Store,
     private readonly log: Logger,
   ) {
+    this.affinity = new AffinityManager(store);
+    this.prober = new RouteProber(cfg, store, log, () => this.routes, () => this.isReady);
     this.loadRoutes();
+  }
+
+  setConfig(cfg: Config): void {
+    this.cfg = cfg;
+    this.prober.setConfig(cfg);
   }
 
   private loadRoutes(): void {
@@ -171,21 +133,7 @@ export class EgressPool {
     }
 
     this.routes = next;
-    const byId = new Map(next.map((r) => [r.id, r]));
-    for (const a of this.store.listAffinities()) {
-      const target = byId.get(a.routeId);
-      if (!target || this.isQuotaBlocked(target)) {
-        // Drop affinities pointing to removed or already-blocked routes so
-        // restart state starts clean and routes are not artificially pinned.
-        this.store.clearAffinity(a.sessionKey);
-        continue;
-      }
-      this.assignments.set(a.sessionKey, {
-        routeId: a.routeId,
-        expiresAt: a.expiresAt,
-        lastUsedAt: a.lastUsedAt,
-      });
-    }
+    this.affinity.loadFromStore(next, (r) => this.isQuotaBlocked(r));
     const counts = this.store.affinityCounts();
     this.log.info("egress routes loaded", {
       routes: this.routes.length,
@@ -197,9 +145,8 @@ export class EgressPool {
 
   reload(proxies: ProxyConfig[], mode: Config["egressMode"], allowDirect: boolean): void {
     const previous = new Map(this.routes.map((r) => [r.url ?? "direct", r]));
-    this.cfg.proxies = proxies;
-    this.cfg.egressMode = mode;
-    this.cfg.allowDirect = allowDirect;
+    this.cfg = { ...this.cfg, proxies, egressMode: mode, allowDirect };
+    this.prober.setConfig(this.cfg);
     const saved = new Map(this.store.loadRouteStates().map((s) => [s.routeId, s]));
     const next: Route[] = [];
     const push = (
@@ -252,32 +199,21 @@ export class EgressPool {
     if (mode !== "proxy_only") push(DIRECT_ROUTE_ID, null, "direct", null, 1);
     for (const p of proxies) push(p.id, p.url, p.label, p.country ?? null, p.tier ?? 1);
     this.routes = next;
-    const byId = new Map(next.map((r) => [r.id, r]));
-    for (const [key, assignment] of this.assignments) {
-      const target = byId.get(assignment.routeId);
-      if (!target || this.isQuotaBlocked(target)) {
-        this.assignments.delete(key);
-        this.store.clearAffinity(key);
-      }
-    }
+    this.affinity.pruneInvalid(next, (r) => this.isQuotaBlocked(r));
     this.log.info("egress routes reloaded", { routes: next.length });
-    if (this.cfg.probeIntervalMs > 0) void this.probeAll();
+    if (this.cfg.probeIntervalMs > 0) void this.prober.probeAll();
   }
 
   start(): void {
-    if (this.probeTimer) return;
-    if (this.cfg.probeIntervalMs <= 0) {
-      this.log.info("egress probing disabled by config");
-      return;
-    }
-    void this.probeAll();
-    this.probeTimer = setInterval(() => void this.probeAll(), this.cfg.probeIntervalMs);
-    this.probeTimer.unref?.();
+    this.prober.start();
   }
 
   stop(): void {
-    if (this.probeTimer) clearInterval(this.probeTimer);
-    this.probeTimer = undefined;
+    this.prober.stop();
+  }
+
+  async drain(timeoutMs = 5_000): Promise<void> {
+    await this.prober.drain(timeoutMs);
   }
 
   get isReady(): boolean {
@@ -290,7 +226,7 @@ export class EgressPool {
     if (activePool.length === 0) return false;
     if (this.cfg.probeIntervalMs <= 0) return activePool.some((r) => r.health !== "unhealthy");
     return (
-      (this.lastProbePass > 0 || activePool.some((r) => r.health === "healthy")) &&
+      (this.prober.lastProbePass > 0 || activePool.some((r) => r.health === "healthy")) &&
       activePool.some((r) => r.health !== "unhealthy")
     );
   }
@@ -322,174 +258,11 @@ export class EgressPool {
   }
 
   async probeAll(): Promise<void> {
-    if (this.probing) {
-      this.pendingProbe = true;
-      return;
-    }
-    this.probing = true;
-    try {
-      do {
-        this.pendingProbe = false;
-        const queue = this.routes.filter((r) => r.url);
-        // Direct is probed once as well; it is the baseline for the host IP.
-        const direct = this.routes.find((r) => !r.url);
-        if (direct) queue.unshift(direct);
-
-        let cursor = 0;
-        const workers = Array.from({ length: Math.max(1, this.cfg.probeConcurrency) }, async () => {
-          while (cursor < queue.length) {
-            const route = queue[cursor++]!;
-            await this.probe(route);
-          }
-        });
-        await Promise.allSettled(workers);
-        this.lastProbePass = Date.now();
-      } while (this.pendingProbe);
-    } finally {
-      this.probing = false;
-    }
+    await this.prober.probeAll();
   }
 
-  /**
-   * Probe one egress. A single failed probe is not enough to take a route out
-   * of service: probes share the tunnel with real traffic, so a timeout during
-   * a burst can be a false negative. Two consecutive failures are required,
-   * and a failure is discarded when a real request succeeded while the probe
-   * was still in flight.
-   */
-  private async probe(route: Route): Promise<void> {
-    const startedAt = Date.now();
-    const proxy: ProxyConfig | null = route.url
-      ? {
-          id: route.id,
-          url: route.url,
-          label: route.label,
-          country: route.configuredCountry ?? undefined,
-          tier: route.tier,
-        }
-      : null;
-    const result = await this.probeWithTimeout(proxy);
-    route.lastProbeAt = Date.now();
-    route.latencyMs = result.latencyMs;
-    route.lastError = result.error;
-    if (result.ok) {
-      const recovered = route.health === "unhealthy";
-      route.health = "healthy";
-      route.failures = 0;
-      route.probeFailures = 0;
-      route.halfOpenInFlight = false;
-      if (route.cooldownReason !== "rate_limit") {
-        route.cooldownUntil = 0;
-        route.cooldownReason = null;
-      }
-      route.ewmaLatencyMs = updateEwmaLatency(route.ewmaLatencyMs, result.latencyMs);
-      if (result.ip) {
-        route.egressIp = result.ip;
-        route.egressKey = result.egressKey ?? normalizeEgressIp(result.ip).key;
-        const fallbackKey = `route:${route.id}`;
-        if (route.egressKey !== fallbackKey) {
-          // A 429 can arrive before the first probe and be recorded under the
-          // route-level fallback key. Move that block to the real IP bucket so
-          // the exhausted IP is not immediately used again.
-          this.store.mergeQuota(fallbackKey, route.egressKey);
-        }
-      }
-      route.country = (result.country ?? route.country)?.toUpperCase() ?? null;
-      if (recovered) {
-        this.log.info("egress recovered", {
-          route: route.id,
-          egress: route.egressIp,
-          country: route.country,
-          latencyMs: result.latencyMs,
-        });
-      }
-    } else if (route.lastSuccessAt > startedAt) {
-      // The probe was slow, but a live request completed after it began. The
-      // tunnel is demonstrably working; do not punish the route for a stale
-      // probe result.
-      route.probeFailures = 0;
-      route.lastError = null;
-      this.log.debug("ignoring stale probe failure; traffic succeeded meanwhile", {
-        route: route.id,
-        probeLatencyMs: result.latencyMs,
-        error: result.error,
-      });
-    } else {
-      route.probeFailures++;
-      if (route.probeFailures >= this.cfg.probeFailureThreshold) {
-        const wasHealthy = route.health === "healthy";
-        route.health = "unhealthy";
-        route.cooldownUntil = Math.max(route.cooldownUntil, Date.now() + this.cfg.quarantineMs);
-        route.cooldownReason = "error";
-        if (wasHealthy) {
-          this.log.warn("egress marked unhealthy after repeated probe failures", {
-            route: route.id,
-            egress: route.egressIp,
-            failures: route.probeFailures,
-            latencyMs: result.latencyMs,
-            error: result.error,
-          });
-        }
-      } else {
-        this.log.warn("egress probe failed; keeping route in service", {
-          route: route.id,
-          egress: route.egressIp,
-          failures: route.probeFailures,
-          threshold: this.cfg.probeFailureThreshold,
-          latencyMs: result.latencyMs,
-          error: result.error,
-        });
-      }
-    }
-    this.store.saveRouteState({
-      routeId: route.id,
-      egressIp: route.egressIp,
-      egressKey: route.egressKey,
-      country: route.country,
-      latencyMs: route.latencyMs,
-      healthy: route.health === "healthy" ? 1 : 0,
-      checkedAt: route.lastProbeAt,
-      lastError: route.lastError,
-    });
-    this.log.debug("egress probe", {
-      route: route.id,
-      ok: result.ok,
-      egress: route.egressIp,
-      country: route.country,
-      latencyMs: result.latencyMs,
-      error: result.error,
-    });
-  }
-
-  /**
-   * Bun's proxy fetch does not always honour `AbortSignal.timeout` when a
-   * tunnel stalls. Race the probe against a hard deadline so one stuck route
-   * cannot leave `probeAll()` (and the next sweep) blocked indefinitely.
-   */
-  private async probeWithTimeout(proxy: ProxyConfig | null): Promise<ProbeResult> {
-    const started = Date.now();
-    const deadlineMs = Math.max(5_000, this.cfg.probeTimeoutMs * 3 + 2_000);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<ProbeResult>((resolve) => {
-      timer = setTimeout(() => {
-        resolve({
-          ok: false,
-          ip: null,
-          egressKey: null,
-          country: null,
-          latencyMs: Date.now() - started,
-          upstreamOk: false,
-          error: "probe hard timeout",
-        });
-      }, deadlineMs);
-    });
-    try {
-      const probe = probeEgress(proxy, this.cfg);
-      probe.catch(() => {});
-      return await Promise.race([probe, timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+  async waitForReady(maxMs = 20_000): Promise<boolean> {
+    return this.prober.waitForReady(maxMs);
   }
 
   private quotaKey(route: Route): string {
@@ -507,143 +280,17 @@ export class EgressPool {
     return this.quotaBlockedUntil(route, now) > now;
   }
 
-  private sessionCountFor(route: Route, excludeSession?: string): number {
-    const now = Date.now();
-    let count = 0;
-    for (const [key, a] of this.assignments) {
-      if (key === excludeSession) continue;
-      if (a.routeId === route.id && a.expiresAt > now) count++;
-    }
-    return count;
-  }
-
-  private sessionsOnSameIp(route: Route, excludeSession?: string): number {
-    if (!route.egressKey) return 0;
-    let count = 0;
-    const now = Date.now();
-    const routeById = new Map(this.routes.map((r) => [r.id, r]));
-    for (const [key, a] of this.assignments) {
-      if (key === excludeSession) continue;
-      if (a.expiresAt <= now) continue;
-      const r = routeById.get(a.routeId);
-      if (r?.egressKey === route.egressKey) count++;
-    }
-    return count;
-  }
-
-  private rpmCount(route: Route, now: number): number {
-    while (route.rpm.length > 0 && route.rpm[0]! < now - 60_000) route.rpm.shift();
-    return route.rpm.length;
-  }
-
-  private expireAssignments(): void {
-    const now = Date.now();
-    for (const [key, value] of this.assignments) {
-      if (value.expiresAt <= now) this.assignments.delete(key);
-    }
-  }
-
-  private candidatePool(opts: AcquireOptions): Route[] {
-    let routes = this.routes.filter((r) => !opts.exclude?.has(r.id));
-    if (this.cfg.egressMode === "direct") {
-      routes = routes.filter((r) => !r.url);
-    } else if (this.cfg.egressMode === "proxy_only") {
-      routes = routes.filter((r) => !!r.url);
-    } else if (!this.cfg.allowDirect) {
-      routes = routes.filter((r) => !!r.url);
-    }
-    if (this.cfg.lockCountry && opts.country && !opts.ignoreCountry) {
-      // Only routes whose probed country is known to match. A null country is
-      // not treated as a wildcard: that would silently move a pinned session
-      // to a different country when the matching routes are unavailable.
-      const wanted = opts.country.toUpperCase();
-      routes = routes.filter((r) => r.country?.toUpperCase() === wanted);
-    }
-    return routes;
-  }
-
-  private isUsable(route: Route, opts: AcquireOptions, isPinned = false): UsableCheck {
-    const now = Date.now();
-    let halfOpen = false;
-    if (route.health === "unhealthy") {
-      // Allow one half-open canary request after cooldown when the route was
-      // quarantined by runtime failures rather than repeated probe failures.
-      if (
-        route.probeFailures < this.cfg.probeFailureThreshold &&
-        route.cooldownUntil > 0 &&
-        now >= route.cooldownUntil &&
-        !route.halfOpenInFlight
-      ) {
-        halfOpen = true;
-      } else {
-        const waitMs =
-          route.cooldownUntil > now
-            ? route.cooldownUntil - now
-            : Math.max(1000, this.cfg.probeIntervalMs || 5000);
-        return { ok: false, reason: "unhealthy", waitMs };
-      }
-    }
-    if (route.cooldownUntil > now) {
-      return { ok: false, reason: "cooldown", waitMs: route.cooldownUntil - now };
-    }
-    const blockedUntil = this.quotaBlockedUntil(route, now);
-    if (blockedUntil > now) {
-      return {
-        ok: false,
-        reason: "quota",
-        waitMs: blockedUntil - now,
-      };
-    }
-    if (route.active >= this.cfg.maxConcurrentPerRoute) {
-      return { ok: false, reason: "concurrency", waitMs: 150 };
-    }
-    // Pinned sessions already own an affinity slot on their route; checking
-    // maxSessionsPerRoute against them would fail when another session holds
-    // a sibling slot or when limits change across reloads.
-    if (!isPinned) {
-      if (this.sessionCountFor(route, opts.sessionKey) >= this.cfg.maxSessionsPerRoute) {
-        return { ok: false, reason: "sessions", waitMs: 500 };
-      }
-      if (this.sessionsOnSameIp(route, opts.sessionKey) >= this.cfg.maxSessionsPerRoute) {
-        return { ok: false, reason: "ip-sessions", waitMs: 500 };
-      }
-    }
-    const rpm = this.rpmCount(route, now);
-    if (rpm >= this.cfg.routeRpm) {
-      const oldest = route.rpm[0] ?? now;
-      return { ok: false, reason: "rpm", waitMs: Math.max(100, oldest + 60_000 - now) };
-    }
-    return { ok: true, halfOpen };
-  }
-
-  private findEvictableVictim(
-    route: Route,
-    excludeSession: string,
-    matchSameIp: boolean,
-    now: number,
-  ): { sessionKey: string; idleMs: number } | null {
-    if (this.cfg.isolationMode !== "balanced" || this.cfg.sessionIdleEvictMs < 0) return null;
-
-    const targetIds = new Set<string>([route.id]);
-    if (matchSameIp && route.egressKey) {
-      for (const r of this.routes) {
-        if (r.egressKey === route.egressKey) targetIds.add(r.id);
-      }
-    }
-
-    let victim: { sessionKey: string; idleMs: number } | null = null;
-    for (const [key, assignment] of this.assignments) {
-      if (key === excludeSession) continue;
-      if (assignment.expiresAt <= now) continue;
-      if (!targetIds.has(assignment.routeId)) continue;
-      if ((this.activeSessions.get(key) ?? 0) > 0) continue;
-      const idleMs = Math.max(0, now - assignment.lastUsedAt);
-      if (idleMs < this.cfg.sessionIdleEvictMs) continue;
-      if (!victim || idleMs > victim.idleMs) {
-        victim = { sessionKey: key, idleMs };
-      }
-    }
-    return victim;
+  private isUsable(route: Route, opts: AcquireOptions, isPinned = false, now = Date.now()): UsableCheck {
+    return isRouteUsable(route, {
+      cfg: this.cfg,
+      now,
+      isPinned,
+      quotaBlockedUntil: this.quotaBlockedUntil(route, now),
+      sessionCount: isPinned ? 0 : this.affinity.sessionCountFor(route, opts.sessionKey, now),
+      sameIpSessionCount: isPinned
+        ? 0
+        : this.affinity.sessionsOnSameIp(route, this.routes, opts.sessionKey, now),
+    });
   }
 
   private scoreFor(
@@ -656,10 +303,10 @@ export class EgressPool {
     return scoreRoute(
       {
         tier: route.tier,
-        sessions: this.sessionCountFor(route, opts.sessionKey),
-        sameIpSessions: this.sessionsOnSameIp(route, opts.sessionKey),
+        sessions: this.affinity.sessionCountFor(route, opts.sessionKey, now),
+        sameIpSessions: this.affinity.sessionsOnSameIp(route, this.routes, opts.sessionKey, now),
         active: route.active,
-        rpm: this.rpmCount(route, now),
+        rpm: pruneRpmWindow(route, now),
         requestsToday,
         ewmaLatencyMs: route.ewmaLatencyMs ?? route.latencyMs,
         health: route.health,
@@ -698,17 +345,11 @@ export class EgressPool {
     if (halfOpen) route.halfOpenInFlight = true;
     else if (route.health === "unknown") route.health = "healthy";
 
-    this.activeSessions.set(opts.sessionKey, (this.activeSessions.get(opts.sessionKey) ?? 0) + 1);
-
-    const existing = this.assignments.get(opts.sessionKey);
-    const expiresAt = now + this.cfg.sessionTtlMs;
-    this.assignments.set(opts.sessionKey, { routeId: route.id, expiresAt, lastUsedAt: now });
-    this.store.setAffinity(opts.sessionKey, route.id, this.cfg.sessionTtlMs);
-    this.store.setSessionRoute(opts.sessionKey, route.id, route.country);
-    if (existing && existing.routeId !== route.id) {
+    const movedFrom = this.affinity.reserveSession(opts.sessionKey, route, this.cfg.sessionTtlMs, now);
+    if (movedFrom) {
       this.log.info("session moved to a new egress", {
         session: opts.sessionKey,
-        from: existing.routeId,
+        from: movedFrom,
         to: route.id,
       });
     }
@@ -716,10 +357,12 @@ export class EgressPool {
   }
 
   async acquire(opts: AcquireOptions): Promise<RouteLease> {
+    if (opts.signal?.aborted) throw cancelledGatewayError();
     const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
     try {
       return await this.acquireFrom(opts);
     } catch (err) {
+      if (opts.signal?.aborted) throw cancelledGatewayError();
       // Never return 429 or 503 for a pinned country while another healthy,
       // uncooled route exists in another country (unless quota failover is off).
       if (
@@ -731,12 +374,19 @@ export class EgressPool {
         !opts.ignoreCountry
       ) {
         const now = Date.now();
-        const relaxed = this.candidatePool({ ...opts, country: null });
+        const relaxed = candidatePool(this.routes, { ...opts, country: null }, this.cfg);
         const hasCandidate = relaxed.some((route) => {
-          const u = this.isUsable(route, opts, false);
+          const u = this.isUsable(route, opts, false, now);
           if (u.ok) return true;
           if (u.reason === "sessions" || u.reason === "ip-sessions") {
-            return !!this.findEvictableVictim(route, opts.sessionKey, u.reason === "ip-sessions", now);
+            return !!this.affinity.findEvictableVictim(
+              route,
+              this.routes,
+              opts.sessionKey,
+              u.reason === "ip-sessions",
+              this.cfg,
+              now,
+            );
           }
           return false;
         });
@@ -755,13 +405,15 @@ export class EgressPool {
   }
 
   private async acquireFrom(opts: AcquireOptions): Promise<RouteLease> {
-    this.expireAssignments();
+    if (opts.signal?.aborted) throw cancelledGatewayError();
+    this.affinity.expire();
     const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
-    const storedAffinity = this.assignments.get(opts.sessionKey) ?? this.store.getAffinity(opts.sessionKey);
-    let candidates = this.candidatePool(opts);
+    const storedAffinity = this.affinity.get(opts.sessionKey);
+    let candidates = candidatePool(this.routes, opts, this.cfg);
     let quotaPinned = false;
     let pinnedDropReason: string | null = null;
     let pinnedDropWaitMs = 1000;
+    const activeCountry = opts.ignoreCountry ? null : opts.country;
 
     if (storedAffinity) {
       const route = candidates.find((r) => r.id === storedAffinity.routeId);
@@ -770,10 +422,14 @@ export class EgressPool {
         let concurrencyWaited = 0;
         const maxStickWait = Math.min(300, this.cfg.acquireWaitMs);
         while (true) {
+          if (opts.signal?.aborted) throw cancelledGatewayError();
           const usable = this.isUsable(route, opts, true);
           if (usable.ok) {
             const reservation = this.reserve(route, opts, !!usable.halfOpen);
-            if (reservation.waitMs > 0) await sleep(reservation.waitMs);
+            if (reservation.waitMs > 0) await sleepAbortable(reservation.waitMs, opts.signal).catch((err) => {
+              reservation.lease.release({ ok: false, status: 499 });
+              throw err;
+            });
             return reservation.lease;
           }
           const altExclude = new Set([...(opts.exclude ?? []), route.id]);
@@ -796,7 +452,7 @@ export class EgressPool {
             pinnedDropReason = "quota";
             pinnedDropWaitMs = usable.waitMs ?? Math.max(1000, nextUtcMidnight() - Date.now());
             opts = { ...opts, exclude: altExclude };
-            candidates = this.candidatePool(opts);
+            candidates = candidatePool(this.routes, opts, this.cfg);
             break;
           }
           if (usable.reason === "unhealthy" || usable.reason === "cooldown") {
@@ -813,10 +469,10 @@ export class EgressPool {
                 : usable.reason;
             pinnedDropWaitMs = usable.waitMs ?? this.cfg.quarantineMs;
             opts = { ...opts, exclude: altExclude };
-            candidates = this.candidatePool(opts);
+            candidates = candidatePool(this.routes, opts, this.cfg);
             break;
           }
-          if (usable.reason === "rpm" && this.hasAlternative(opts.sessionKey, altExclude)) {
+          if (usable.reason === "rpm" && this.hasAlternative(opts.sessionKey, altExclude, activeCountry)) {
             this.log.info("pinned egress hit RPM limit; moving session to another egress", {
               session: opts.sessionKey,
               route: route.id,
@@ -825,13 +481,13 @@ export class EgressPool {
             pinnedDropReason = "rpm";
             pinnedDropWaitMs = usable.waitMs ?? 1000;
             opts = { ...opts, exclude: altExclude };
-            candidates = this.candidatePool(opts);
+            candidates = candidatePool(this.routes, opts, this.cfg);
             break;
           }
           if (
             usable.reason === "concurrency" &&
             concurrencyWaited >= maxStickWait &&
-            this.hasAlternative(opts.sessionKey, altExclude)
+            this.hasAlternative(opts.sessionKey, altExclude, activeCountry)
           ) {
             this.log.info("pinned egress is busy; moving session to another egress", {
               session: opts.sessionKey,
@@ -841,7 +497,7 @@ export class EgressPool {
             pinnedDropReason = "concurrency";
             pinnedDropWaitMs = usable.waitMs ?? 250;
             opts = { ...opts, exclude: altExclude };
-            candidates = this.candidatePool(opts);
+            candidates = candidatePool(this.routes, opts, this.cfg);
             break;
           }
           const sleepMs = classifyWait(
@@ -854,7 +510,7 @@ export class EgressPool {
               usable.waitMs ?? this.cfg.quarantineMs,
             );
           }
-          await sleep(sleepMs);
+          await sleepAbortable(sleepMs, opts.signal);
           if (usable.reason === "concurrency") concurrencyWaited += sleepMs;
         }
       } else {
@@ -897,6 +553,7 @@ export class EgressPool {
     const deadline = Date.now() + this.cfg.acquireWaitMs;
     const hasProxy = candidates.some((r) => !!r.url);
     while (true) {
+      if (opts.signal?.aborted) throw cancelledGatewayError();
       const now = Date.now();
       const scored: Array<{ route: Route; score: number; halfOpen: boolean }> = [];
       const blocks: BlockInfo[] = [];
@@ -906,7 +563,7 @@ export class EgressPool {
         // the host IP while a proxy is available leaks the operator's IP and
         // spends its quota unnecessarily.
         if (hasProxy && !route.url) continue;
-        const usable = this.isUsable(route, opts, false);
+        const usable = this.isUsable(route, opts, false, now);
         if (usable.ok) {
           const score = this.scoreFor(route, opts, now, {
             isHalfOpen: !!usable.halfOpen,
@@ -921,7 +578,12 @@ export class EgressPool {
       if (scored.length > 0) {
         const pick = pickCandidate(scored);
         const reservation = this.reserve(pick.route, opts, pick.halfOpen);
-        if (reservation.waitMs > 0) await sleep(reservation.waitMs);
+        if (reservation.waitMs > 0) {
+          await sleepAbortable(reservation.waitMs, opts.signal).catch((err) => {
+            reservation.lease.release({ ok: false, status: 499 });
+            throw err;
+          });
+        }
         return reservation.lease;
       }
 
@@ -938,12 +600,14 @@ export class EgressPool {
         }> = [];
         for (const route of candidates) {
           if (hasProxy && !route.url) continue;
-          const usable = this.isUsable(route, opts, false);
+          const usable = this.isUsable(route, opts, false, now);
           if (usable.ok || (usable.reason !== "sessions" && usable.reason !== "ip-sessions")) continue;
-          const victim = this.findEvictableVictim(
+          const victim = this.affinity.findEvictableVictim(
             route,
+            this.routes,
             opts.sessionKey,
             usable.reason === "ip-sessions",
+            this.cfg,
             now,
           );
           if (!victim) continue;
@@ -962,15 +626,26 @@ export class EgressPool {
             evictedSession: pick.victim.sessionKey,
             idleMs: pick.victim.idleMs,
           });
-          const reservation = this.reserve(pick.route, opts, pick.halfOpen);
-          if (reservation.waitMs > 0) await sleep(reservation.waitMs);
-          return reservation.lease;
+          // Re-verify usability after eviction (guards against concurrent
+          // same-IP discovery or lowered maxSessionsPerRoute after reload).
+          const recheck = this.isUsable(pick.route, opts, false, Date.now());
+          if (recheck.ok) {
+            const reservation = this.reserve(pick.route, opts, !!recheck.halfOpen);
+            if (reservation.waitMs > 0) {
+              await sleepAbortable(reservation.waitMs, opts.signal).catch((err) => {
+                reservation.lease.release({ ok: false, status: 499 });
+                throw err;
+              });
+            }
+            return reservation.lease;
+          }
+          continue;
         }
       }
 
       const sleepMs = classifyWait(blocks, deadline - Date.now());
       if (sleepMs == null) break;
-      await sleep(sleepMs);
+      await sleepAbortable(sleepMs, opts.signal);
     }
 
     // Last resort: direct, but only when the proxy routes are hard-blocked
@@ -994,7 +669,12 @@ export class EgressPool {
         const usable = this.isUsable(direct, opts, false);
         if (usable.ok) {
           const reservation = this.reserve(direct, opts, !!usable.halfOpen);
-          if (reservation.waitMs > 0) await sleep(reservation.waitMs);
+          if (reservation.waitMs > 0) {
+            await sleepAbortable(reservation.waitMs, opts.signal).catch((err) => {
+              reservation.lease.release({ ok: false, status: 499 });
+              throw err;
+            });
+          }
           return reservation.lease;
         }
       }
@@ -1046,21 +726,8 @@ export class EgressPool {
     });
   }
 
-  private clearAffinitiesForEgress(route: Route): void {
-    const ids = new Set<string>([route.id]);
-    if (route.egressKey) {
-      for (const r of this.routes) {
-        if (r.egressKey === route.egressKey) ids.add(r.id);
-      }
-    }
-    for (const [key, assignment] of this.assignments) {
-      if (ids.has(assignment.routeId)) {
-        this.assignments.delete(key);
-      }
-    }
-    for (const id of ids) {
-      this.store.clearAffinitiesForRoute(id);
-    }
+  clearAffinitiesForEgress(route: Route): void {
+    this.affinity.clearEgress(route, this.routes);
   }
 
   private recordQuota(route: Route, usage: TokenUsage | undefined, now: number): void {
@@ -1071,22 +738,22 @@ export class EgressPool {
 
   release(route: Route, result: LeaseResult, sessionKey?: string, halfOpen = false): void {
     route.active = Math.max(0, route.active - 1);
-    if (sessionKey) {
-      const nextCount = (this.activeSessions.get(sessionKey) ?? 0) - 1;
-      if (nextCount > 0) this.activeSessions.set(sessionKey, nextCount);
-      else this.activeSessions.delete(sessionKey);
-    }
+    if (sessionKey) this.affinity.releaseSession(sessionKey);
     if (halfOpen) route.halfOpenInFlight = false;
 
     const now = Date.now();
     const status = result.status;
 
     if (result.ok && status >= 200 && status < 300) {
-      route.failures = 0;
-      route.probeFailures = 0;
+      if (!result.error) {
+        route.failures = 0;
+        route.probeFailures = 0;
+        route.lastError = null;
+      } else {
+        route.lastError = result.error;
+      }
       route.lastSuccessAt = now;
       route.health = "healthy";
-      route.lastError = null;
       route.cooldownUntil = 0;
       route.cooldownReason = null;
       if (result.latencyMs != null && result.latencyMs > 0) {
@@ -1106,6 +773,10 @@ export class EgressPool {
     }
 
     if (status === 429) {
+      if (result.gateRejected) {
+        route.lastError = result.error ?? "upstream runtime gate 429";
+        return;
+      }
       const duration =
         result.retryAfterMs && result.retryAfterMs > 0
           ? result.retryAfterMs
@@ -1115,7 +786,9 @@ export class EgressPool {
       if (result.quotaExhausted !== false) {
         route.quotaUntil = Math.max(route.quotaUntil, until);
         this.store.blockQuota(key, utcDay(now), until);
-        this.clearAffinitiesForEgress(route);
+        if (!result.deferClearAffinities) {
+          this.clearAffinitiesForEgress(route);
+        }
         this.log.warn("free-tier quota exhausted on egress", {
           route: route.id,
           egress: route.egressIp,
@@ -1165,32 +838,23 @@ export class EgressPool {
     route.cooldownReason = "rate_limit";
   }
 
-  async waitForReady(maxMs = 20_000): Promise<boolean> {
-    const deadline = Date.now() + maxMs;
-    while (Date.now() < deadline) {
-      if (this.isReady) return true;
-      await sleep(250);
-    }
-    return this.isReady;
-  }
-
   clearSessionAffinity(sessionKey: string): void {
-    this.assignments.delete(sessionKey);
-    this.store.clearAffinity(sessionKey);
+    this.affinity.clearSession(sessionKey);
   }
 
-  hasAlternative(sessionKey: string, exclude: Set<string>, country?: string | null): boolean {
+  hasAlternative(
+    sessionKey: string,
+    exclude: Set<string>,
+    country?: string | null,
+    allowDirectFallback = false,
+  ): boolean {
     const opts: AcquireOptions = { sessionKey, exclude, country };
     const now = Date.now();
-    const hasProxy = this.cfg.egressMode === "auto" && this.routes.some((r) => !!r.url);
-    return this.candidatePool(opts).some((r) => {
-      if (hasProxy && !r.url) return false;
-      const u = this.isUsable(r, opts, false);
-      if (u.ok) return true;
-      if (u.reason === "sessions" || u.reason === "ip-sessions") {
-        return !!this.findEvictableVictim(r, sessionKey, u.reason === "ip-sessions", now);
-      }
-      return false;
+    return hasUsableAlternative(this.routes, opts, this.cfg, {
+      isUsable: (r) => this.isUsable(r, opts, false, now),
+      hasEvictableVictim: (r, matchSameIp) =>
+        !!this.affinity.findEvictableVictim(r, this.routes, sessionKey, matchSameIp, this.cfg, now),
+      allowDirectFallback,
     });
   }
 
@@ -1216,10 +880,10 @@ export class EgressPool {
           latencyMs: r.latencyMs,
           ewmaLatencyMs: r.ewmaLatencyMs,
           active: r.active,
-          rpm: this.rpmCount(r, now),
+          rpm: pruneRpmWindow(r, now),
           failures: r.failures,
           probeFailures: r.probeFailures,
-          sessions: this.sessionCountFor(r),
+          sessions: this.affinity.sessionCountFor(r, undefined, now),
           requestsToday: row?.requests ?? 0,
           blockedUntil: blocked ? new Date(row!.blockedUntil).toISOString() : null,
           cooldownUntil: cooldown ? new Date(r.cooldownUntil).toISOString() : null,

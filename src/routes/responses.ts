@@ -1,17 +1,22 @@
 import type { AppContext } from "../context.ts";
 import { explicitSession, requestId, trackInflight } from "../context.ts";
 import { mintResponseId } from "../util/ids.ts";
-import { badRequest, notFound, toGatewayError, upstreamError } from "../util/errors.ts";
-import { estimateChatTokens } from "../translate/common.ts";
-import { collectEvents } from "../upstream/stream.ts";
+import { badRequest, notFound, toGatewayError } from "../util/errors.ts";
+import { compactHistoryImages, estimateChatTokens } from "../translate/common.ts";
 import { buildResponse, createResponseEnvelope, prepareResponses, ResponsesStream } from "../translate/responses.ts";
 import type { ResponsesPlan } from "../translate/responses.ts";
 import { buildResponsesChat } from "../translate/upstream.ts";
-import type { ChatMessage, TokenUsage, UpstreamEvent } from "../upstream/types.ts";
+import { extractRequestEnvHint } from "../identity.ts";
+import type { ChatMessage, CollectedCompletion, TokenUsage } from "../upstream/types.ts";
 import type { UpstreamMeta } from "../upstream/runner.ts";
-import { sseResponse } from "../util/sse.ts";
 import type { StoredResponse } from "../store.ts";
-import { applyGatewayHeaders, buildUpstreamRequest, extractApiKey, getOrCreateSession } from "./shared.ts";
+import {
+  applyGatewayHeaders,
+  collectUpstream,
+  extractApiKey,
+  getOrCreateSession,
+  streamUpstreamToSse,
+} from "./shared.ts";
 
 function assistantContext(result: {
   text: string;
@@ -51,6 +56,7 @@ function persist(
     result.text || visibleCalls.length > 0
       ? assistantContext({ text: result.text, toolCalls: visibleCalls })
       : null;
+  const rawContext = assistant ? [...plan.messages, assistant] : [...plan.messages];
   const record: StoredResponse = {
     id,
     sessionKey: plan.sessionKey,
@@ -63,7 +69,7 @@ function persist(
     previousResponseId: plan.previousResponseId,
     conversationId: plan.conversationId,
     response,
-    context: assistant ? [...plan.messages, assistant] : [...plan.messages],
+    context: compactHistoryImages(rawContext, 2),
     inputItems: plan.inputItems,
     outputItems: (response.output as unknown[]) ?? [],
     usage: result.usage,
@@ -83,30 +89,22 @@ async function execute(
   fixed?: { id: string; createdAt: number; allowQuotaFailover?: boolean; skipPersist?: boolean },
 ): Promise<{
   response: Record<string, unknown>;
-  result: ReturnType<typeof collectEvents>;
+  result: CollectedCompletion;
   meta: UpstreamMeta;
   id: string;
   createdAt: number;
 }> {
-  const session = getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
   const id = fixed?.id ?? mintResponseId();
   const createdAt = fixed?.createdAt ?? Math.floor(Date.now() / 1000);
-  const m: UpstreamMeta = meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
-  const req = buildUpstreamRequest(ctx, session, buildResponsesChat(plan, ctx.cfg));
-  const allowQuotaFailover = fixed?.allowQuotaFailover ?? ctx.cfg.quotaFailover;
-  const events: UpstreamEvent[] = [];
-  for await (const ev of ctx.runner.stream(req, {
+  const { result, meta: resolvedMeta } = await collectUpstream(ctx, {
     sessionKey: plan.sessionKey,
-    model: plan.requestedModel,
+    requestedModel: plan.requestedModel,
+    projectWorkdir: plan.envHint?.workdir,
+    body: buildResponsesChat(plan, ctx.cfg),
     signal,
-    meta: m,
-    allowQuotaFailover,
-    country: session.country,
-  })) {
-    events.push(ev);
-  }
-  const result = collectEvents(events);
-  if (result.error) throw upstreamError(result.error);
+    meta,
+    allowQuotaFailover: fixed?.allowQuotaFailover ?? ctx.cfg.quotaFailover,
+  });
   const response = buildResponse({
     plan,
     id,
@@ -120,7 +118,7 @@ async function execute(
   if (!fixed?.skipPersist) {
     persist(ctx, plan, response, result, createdAt, String(response.status));
   }
-  return { response, result, meta: m, id, createdAt };
+  return { response, result, meta: resolvedMeta, id, createdAt };
 }
 
 function responseHeaders(
@@ -147,6 +145,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       store: ctx.store,
       apiKey,
       explicitSession: explicitSession(req),
+      envHint: extractRequestEnvHint(req.headers, ctx.cfg),
     });
     if (plan.background && !plan.store) {
       throw badRequest("background responses require store=true", "store");
@@ -158,7 +157,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
   }
 
   if (plan.background) {
-    getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
+    getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel, plan.envHint?.workdir);
     const id = mintResponseId();
     const createdAt = Math.floor(Date.now() / 1000);
     const envelope = createResponseEnvelope(plan, id, "queued", createdAt);
@@ -174,7 +173,7 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       previousResponseId: plan.previousResponseId,
       conversationId: plan.conversationId,
       response: envelope,
-      context: plan.messages,
+      context: compactHistoryImages(plan.messages, 2),
       inputItems: plan.inputItems,
       outputItems: [],
       usage: null,
@@ -242,118 +241,36 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
   }
 
   if (plan.stream) {
-    const session = getOrCreateSession(ctx, plan.sessionKey, plan.requestedModel);
     const id = mintResponseId();
     const createdAt = Math.floor(Date.now() / 1000);
-    const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
-    const abort = new AbortController();
-    const onReqAbort = () => abort.abort();
-    req.signal.addEventListener("abort", onReqAbort, { once: true });
-    if (req.signal.aborted) abort.abort();
-
-    const upstreamReq = buildUpstreamRequest(ctx, session, buildResponsesChat(plan, ctx.cfg));
-    const gen = ctx.runner.stream(upstreamReq, {
-      sessionKey: plan.sessionKey,
-      model: plan.requestedModel,
-      signal: abort.signal,
-      meta,
-      allowQuotaFailover: ctx.cfg.quotaFailover,
-      country: session.country,
-    });
-
-    // Pull the first event before committing SSE headers so pre-stream
-    // failures (quota, auth, transport) still produce a real HTTP error.
-    let first: IteratorResult<UpstreamEvent>;
-    try {
-      first = await gen.next();
-    } catch (err) {
-      req.signal.removeEventListener("abort", onReqAbort);
-      const e = toGatewayError(err);
-      ctx.store.logRequest({
-        endpoint: "responses.stream",
-        model: plan.requestedModel,
-        routeId: meta.routeId ?? undefined,
-        status: e.status,
-        latencyMs: Date.now() - started,
-        error: e.message,
-      });
-      throw e;
-    }
-
-    const base = sseResponse(
-      (writer) =>
-        trackInflight(
-          ctx,
-          (async () => {
-            const adapter = new ResponsesStream(plan, id, writer);
-            let streamError: string | null = null;
-            let streamStatus: number | null = null;
-            let streamUsage: { inputTokens: number; outputTokens: number } | null = null;
-            try {
-              adapter.start();
-              const handleEvent = (ev: UpstreamEvent): boolean => {
-                adapter.onEvent(ev);
-                if (ev.type === "error") {
-                  streamError = ev.message;
-                  streamStatus = 502;
-                  return false;
-                }
-                return true;
-              };
-              const ok = first.done ? true : handleEvent(first.value);
-              if (ok) {
-                for await (const ev of gen) {
-                  if (!handleEvent(ev)) break;
-                }
-              }
-              const response = adapter.finish();
-              const result = adapter.getResult();
-              const respUsage = response.usage as Record<string, number> | undefined;
-              streamUsage = {
-                inputTokens: result.usage.inputTokens || Number(respUsage?.input_tokens ?? 0),
-                outputTokens: result.usage.outputTokens || Number(respUsage?.output_tokens ?? 0),
-              };
-              persist(ctx, plan, response, {
-                text: result.text,
-                toolCalls: result.toolCalls,
-                usage: result.usage,
-              }, createdAt, String(response.status));
-            } catch (err) {
-              const e = toGatewayError(err);
-              streamError = e.message;
-              streamStatus = e.status;
-              if (!abort.signal.aborted) {
-                adapter.fail(e.expose ? e.message : "Internal server error");
-              }
-            } finally {
-              await gen.return?.(undefined).catch(() => {});
-              ctx.store.logRequest({
-                endpoint: "responses.stream",
-                model: plan.requestedModel,
-                routeId: meta.routeId ?? undefined,
-                status: abort.signal.aborted
-                  ? 499
-                  : streamError
-                    ? streamStatus && streamStatus >= 400
-                      ? streamStatus
-                      : 502
-                    : (meta.status ?? 200),
-                latencyMs: Date.now() - started,
-                tokensIn: streamUsage?.inputTokens,
-                tokensOut: streamUsage?.outputTokens,
-                error: streamError ?? undefined,
-              });
-              req.signal.removeEventListener("abort", onReqAbort);
-            }
-          })(),
-        ),
-      { onCancel: () => abort.abort() },
-    );
-    const headers = applyGatewayHeaders(new Headers(base.headers), ctx, meta, {
+    return streamUpstreamToSse(ctx, {
+      endpoint: "responses.stream",
       requestId: rid,
+      started,
+      sessionKey: plan.sessionKey,
+      requestedModel: plan.requestedModel,
+      projectWorkdir: plan.envHint?.workdir,
       upstreamModel: plan.upstreamModel,
+      body: buildResponsesChat(plan, ctx.cfg),
+      reqSignal: req.signal,
+      createAdapter: (writer) => new ResponsesStream(plan, id, writer, createdAt),
+      onComplete: (adapter) => {
+        const response = adapter.finish();
+        const result = adapter.getResult();
+        const respUsage = response.usage as Record<string, number> | undefined;
+        const tokensIn = result.usage.inputTokens || Number(respUsage?.input_tokens ?? 0);
+        const tokensOut = result.usage.outputTokens || Number(respUsage?.output_tokens ?? 0);
+        persist(
+          ctx,
+          plan,
+          response,
+          { text: result.text, toolCalls: result.toolCalls, usage: result.usage },
+          createdAt,
+          String(response.status),
+        );
+        return { tokensIn, tokensOut };
+      },
     });
-    return new Response(base.body, { status: base.status, headers });
   }
 
   const meta: UpstreamMeta = { routeId: null, status: null, attempts: 0, quotaExhausted: false };
@@ -442,6 +359,7 @@ export async function handleInputTokens(req: Request, ctx: AppContext, body: Rec
     store: ctx.store,
     apiKey,
     explicitSession: explicitSession(req),
+    envHint: extractRequestEnvHint(req.headers, ctx.cfg),
   });
   const inputTokens = estimateChatTokens(plan.messages) + 2;
   return Response.json({ object: "response.input_tokens", input_tokens: inputTokens });

@@ -1,8 +1,10 @@
 import type { Config } from "../config.ts";
+import { CORE_TOOL_NAMES, hasEnvBlockInMessages } from "../identity.ts";
 import type { EgressPool, Route, RouteLease } from "../pool/pool.ts";
 import { retryAfterFromHeader } from "../pool/pool.ts";
 import type { Logger } from "../util/log.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
+import { nextUtcMidnight } from "../util/text.ts";
 import { parseChatStream, UpstreamStreamError } from "./stream.ts";
 import type { TokenUsage, UpstreamCallOptions, UpstreamEvent, UpstreamRequest } from "./types.ts";
 import { EMPTY_USAGE } from "./types.ts";
@@ -42,17 +44,67 @@ function proxyOption(url: string | null): any {
   return { url, respectNoProxy: false };
 }
 
+function cancelledError(): GatewayError {
+  return new GatewayError({ status: 499, type: "api_error", message: "Request cancelled", code: "cancelled" });
+}
+
+const GATE_MIDNIGHT_TOLERANCE_MS = 5_000;
+const GATE_RETRY_BACKOFF_MS = 15_000;
+
+/**
+ * Check whether the actual outgoing upstream request body carries both an
+ * `<env>` block (`Working directory:`) and the 5 OpenCode core tool schemas,
+ * regardless of whether they came from gateway injection or the client itself.
+ */
+export function bodyHasCliFingerprint(body: Record<string, unknown>): boolean {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  if (!hasEnvBlockInMessages(messages as any)) return false;
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  const names = new Set<string>();
+  for (const t of tools) {
+    const fn = t && typeof t === "object" ? (t as Record<string, any>).function : null;
+    if (fn && typeof fn.name === "string") names.add(fn.name);
+  }
+  for (const required of CORE_TOOL_NAMES) {
+    if (!names.has(required)) return false;
+  }
+  return true;
+}
+
+/**
+ * Upstream's free-tier runtime gate emits a synthetic `429 FreeUsageLimitError`
+ * whose `Retry-After` equals the exact remaining seconds until UTC 00:00:00
+ * (0s jitter), whereas real per-IP quota exhaustion carries deterministic
+ * per-IP jitter past UTC midnight. Only evaluate when the header is explicitly
+ * present so missing headers do not falsely trigger gate detection.
+ */
+export function isExactMidnightGate429(
+  rawRetryAfter: string | null,
+  retryAfterMs: number,
+  quota: boolean,
+  now = Date.now(),
+): boolean {
+  if (!quota || !rawRetryAfter || !rawRetryAfter.trim()) return false;
+  const msToMidnight = Math.max(0, nextUtcMidnight(now) - now);
+  return msToMidnight > GATE_MIDNIGHT_TOLERANCE_MS && Math.abs(retryAfterMs - msToMidnight) <= GATE_MIDNIGHT_TOLERANCE_MS;
+}
+
 export class UpstreamRunner {
   constructor(
-    private readonly cfg: Config,
+    private cfg: Config,
     private readonly pool: EgressPool,
     private readonly log: Logger,
   ) {}
+
+  setConfig(cfg: Config): void {
+    this.cfg = cfg;
+  }
 
   async *stream(
     req: UpstreamRequest,
     opts: UpstreamCallOptions & { meta?: UpstreamMeta },
   ): AsyncGenerator<UpstreamEvent> {
+    if (opts.signal?.aborted) throw cancelledError();
     const meta: UpstreamMeta =
       opts.meta ?? { routeId: null, status: null, attempts: 0, quotaExhausted: false };
     const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
@@ -60,273 +112,351 @@ export class UpstreamRunner {
     const maxTotalAttempts = Math.max(maxAttempts, this.pool.routeCount);
     const exclude = new Set<string>();
     const activeQuotaHits: Array<{ route: Route; egressId: string }> = [];
+    const midnightGateEgressIds = new Set<string>();
+    const deferredQuotaRoutes: Route[] = [];
     let country = opts.country;
     let errorFailures = 0;
     let lastError: GatewayError | null = null;
     let emittedAny = false;
 
-    for (let attempt = 0; attempt < maxTotalAttempts; attempt++) {
-      meta.attempts = attempt + 1;
-      let lease: RouteLease;
-      try {
-        lease = await this.pool.acquire({
-          sessionKey: opts.sessionKey,
-          requestedModel: opts.model,
-          country,
-          allowQuotaFailover,
-          exclude,
-        });
-      } catch (err) {
-        if (err instanceof GatewayError) throw err;
-        throw upstreamError(err instanceof Error ? err.message : String(err), 503);
+    const flushDeferredAffinities = () => {
+      for (const r of deferredQuotaRoutes) {
+        this.pool.clearAffinitiesForEgress(r);
       }
+      deferredQuotaRoutes.length = 0;
+    };
 
-      const route = lease.route;
-      country = route.country ?? country;
-      const lowUsageActive = this.pool.isLowUsageActive(route);
-      meta.routeId = route.id;
-      exclude.add(route.id);
-
-      const ctrl = new AbortController();
-      let usage: TokenUsage = { ...EMPTY_USAGE };
-      let released = false;
-      let headersReceived = false;
-      const release = (result: Parameters<RouteLease["release"]>[0]) => {
-        if (released) return;
-        released = true;
-        lease.release(result);
-      };
-
-      const onClientAbort = () => ctrl.abort();
-      opts.signal?.addEventListener("abort", onClientAbort, { once: true });
-      if (opts.signal?.aborted) ctrl.abort();
-
-      const headerTimer = setTimeout(() => ctrl.abort(new Error("upstream header timeout")), req.headerTimeoutMs);
-      const totalTimer = setTimeout(() => ctrl.abort(new Error("upstream total timeout")), req.totalTimeoutMs);
-
-      try {
-        const fetchStart = Date.now();
-        const res = await fetch(`${req.baseUrl}/chat/completions`, {
-          method: "POST",
-          headers: {
-            ...(req as any).headers,
-            authorization: `Bearer ${req.apiKey}`,
-            "user-agent": req.userAgent,
-          },
-          body: JSON.stringify(req.body),
-          proxy: proxyOption(route.url),
-          signal: ctrl.signal,
-        } as any);
-        headersReceived = true;
-        const headerLatencyMs = Math.max(1, Date.now() - fetchStart);
-        clearTimeout(headerTimer);
-        meta.status = res.status;
-
-        if (res.status === 429) {
-          const text = await res.text().catch(() => "");
-          const parsed = parseErrorBody(text);
-          const rawRetryAfter = res.headers.get("retry-after");
-          const retryAfterMs =
-            !parsed.quota && !rawRetryAfter ? 15_000 : retryAfterFromHeader(rawRetryAfter);
-          meta.quotaExhausted = parsed.quota;
-          release({
-            ok: false,
-            status: 429,
-            retryAfterMs,
-            quotaExhausted: parsed.quota,
-            error: parsed.message,
+    try {
+      for (let attempt = 0; attempt < maxTotalAttempts; attempt++) {
+        if (opts.signal?.aborted) throw cancelledError();
+        meta.attempts = attempt + 1;
+        let lease: RouteLease;
+        try {
+          lease = await this.pool.acquire({
+            sessionKey: opts.sessionKey,
+            requestedModel: opts.model,
+            country,
+            allowQuotaFailover,
+            exclude,
+            signal: opts.signal,
           });
-          lastError = rateLimited(parsed.message, retryAfterMs);
-          if (parsed.quota) {
-            if (lowUsageActive) {
-              const egressId = route.egressKey ?? route.id;
-              if (!activeQuotaHits.some((h) => h.egressId === egressId)) {
-                activeQuotaHits.push({ route, egressId });
-              }
-            }
-            // If two proven low-usage active IPs both return FreeUsageLimitError
-            // for the same request, the upstream is almost certainly rejecting
-            // the request fingerprint/session rather than actual per-IP quotas.
-            // Revert both midnight blocks to short cooldowns and stop failing
-            // over so one bad request cannot poison the entire pool.
-            if (activeQuotaHits.length >= 2) {
-              for (const hit of activeQuotaHits) {
-                this.pool.revertQuotaBlockToCooldown(hit.route);
-              }
-              this.log.warn("consecutive quota 429s across active egress IPs; reverting midnight blocks to cooldown", {
-                routes: activeQuotaHits.map((h) => h.route.id),
-                session: opts.sessionKey,
-              });
-              throw rateLimited(parsed.message, this.cfg.quarantineMs);
-            }
-          }
-          if (
-            allowQuotaFailover &&
-            attempt < maxTotalAttempts - 1 &&
-            this.pool.hasAlternative(opts.sessionKey, exclude)
-          ) {
-            // Either this IP hit its daily cap or returned a rate-limit 429
-            // (15s cooldown). Fail over to the next lowest-latency available
-            // egress instead of returning 429 while other routes remain usable.
-            this.pool.clearSessionAffinity(opts.sessionKey);
-            if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
-              country = null;
-            }
-            this.log.warn(
-              parsed.quota ? "quota 429; failing over to another egress" : "rate-limit 429; failing over to another egress",
-              {
-                route: route.id,
-                attempt: attempt + 1,
-                session: opts.sessionKey,
-                retryAfterMs,
-              },
-            );
-            continue;
-          }
-          throw lastError;
+        } catch (err) {
+          if (err instanceof GatewayError) throw err;
+          throw upstreamError(err instanceof Error ? err.message : String(err), 503);
         }
 
-        if (!res.ok) {
-          const text = await res.text().catch(() => "");
-          const parsed = parseErrorBody(text);
-          release({ ok: false, status: res.status, error: parsed.message });
-          if (res.status >= 500) {
-            errorFailures++;
-            lastError = upstreamError(parsed.message, 502);
-            if (errorFailures < maxAttempts && this.pool.hasAlternative(opts.sessionKey, exclude)) {
+        const route = lease.route;
+        country = route.country ?? country;
+        const lowUsageActive = this.pool.isLowUsageActive(route);
+        meta.routeId = route.id;
+        exclude.add(route.id);
+
+        const ctrl = new AbortController();
+        let usage: TokenUsage = { ...EMPTY_USAGE };
+        let released = false;
+        let headersReceived = false;
+        const release = (result: Parameters<RouteLease["release"]>[0]) => {
+          if (released) return;
+          released = true;
+          lease.release(result);
+        };
+
+        const onClientAbort = () => ctrl.abort();
+        opts.signal?.addEventListener("abort", onClientAbort, { once: true });
+        if (opts.signal?.aborted) ctrl.abort();
+
+        const headerTimer = setTimeout(() => ctrl.abort(new Error("upstream header timeout")), req.headerTimeoutMs);
+        const totalTimer = setTimeout(() => ctrl.abort(new Error("upstream total timeout")), req.totalTimeoutMs);
+
+        try {
+          const fetchStart = Date.now();
+          const apiKey = req.apiKey.trim() || "public";
+          const res = await fetch(`${req.baseUrl}/chat/completions`, {
+            method: "POST",
+            headers: {
+              ...(req as any).headers,
+              authorization: `Bearer ${apiKey}`,
+              "user-agent": req.userAgent,
+            },
+            body: JSON.stringify(req.body),
+            proxy: proxyOption(route.url),
+            signal: ctrl.signal,
+          } as any);
+          headersReceived = true;
+          const headerLatencyMs = Math.max(1, Date.now() - fetchStart);
+          clearTimeout(headerTimer);
+          meta.status = res.status;
+
+          if (res.status === 429) {
+            const text = await res.text().catch(() => "");
+            const parsed = parseErrorBody(text);
+            const rawRetryAfter = res.headers.get("retry-after");
+            const now = Date.now();
+            const retryAfterMs =
+              !parsed.quota && !rawRetryAfter ? 15_000 : retryAfterFromHeader(rawRetryAfter);
+            const isFreeTier = apiKey === "public" && parsed.type !== "GoUsageLimitError";
+            const exactMidnightGate =
+              isFreeTier && isExactMidnightGate429(rawRetryAfter, retryAfterMs, parsed.quota, now);
+            const hasPayloadFields = Array.isArray(req.body?.messages) || Array.isArray(req.body?.tools);
+            const fingerprintIncomplete = hasPayloadFields
+              ? !bodyHasCliFingerprint(req.body)
+              : !this.cfg.injectEnvBlock || !this.cfg.injectCoreTools;
+            meta.quotaExhausted = parsed.quota && !exactMidnightGate;
+            const canFailover =
+              (!parsed.quota || allowQuotaFailover) &&
+              attempt < maxTotalAttempts - 1 &&
+              this.pool.hasAlternative(opts.sessionKey, exclude, undefined, true);
+
+            if (exactMidnightGate) {
+              const egressId = route.egressKey ?? route.id;
+              midnightGateEgressIds.add(egressId);
+              release({
+                ok: false,
+                status: 429,
+                gateRejected: true,
+                error: parsed.message,
+              });
+              if (fingerprintIncomplete || midnightGateEgressIds.size >= 2 || !canFailover) {
+                this.log.warn(
+                  "suspected upstream runtime gate 429 (exact UTC midnight retry-after); halting failover without blocking egress",
+                  {
+                    route: route.id,
+                    hits: midnightGateEgressIds.size,
+                    fingerprintIncomplete,
+                    session: opts.sessionKey,
+                    retryAfterMs,
+                  },
+                );
+                throw new GatewayError({
+                  status: 429,
+                  type: "rate_limit_error",
+                  code: "free_tier_gate_429",
+                  retryAfterMs: GATE_RETRY_BACKOFF_MS,
+                  message: fingerprintIncomplete
+                    ? `${parsed.message} (suspected upstream runtime gate rejection: request missing <env> or core tools)`
+                    : parsed.message,
+                });
+              }
+              if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+                country = null;
+              }
+              this.log.warn(
+                "exact UTC midnight 429 on first route; probing one alternate egress before declaring gate rejection",
+                {
+                  route: route.id,
+                  attempt: attempt + 1,
+                  session: opts.sessionKey,
+                  retryAfterMs,
+                },
+              );
+              continue;
+            }
+
+            const deferClear = parsed.quota && lowUsageActive;
+            release({
+              ok: false,
+              status: 429,
+              retryAfterMs,
+              quotaExhausted: parsed.quota,
+              deferClearAffinities: deferClear,
+              error: parsed.message,
+            });
+            if (deferClear) {
+              deferredQuotaRoutes.push(route);
+            }
+            lastError = rateLimited(parsed.message, retryAfterMs);
+            if (parsed.quota) {
+              if (lowUsageActive) {
+                const egressId = route.egressKey ?? route.id;
+                if (!activeQuotaHits.some((h) => h.egressId === egressId)) {
+                  activeQuotaHits.push({ route, egressId });
+                }
+              }
+              // If two proven low-usage active IPs both return FreeUsageLimitError
+              // for the same request, the upstream is almost certainly rejecting
+              // the request fingerprint/session rather than actual per-IP quotas.
+              // Revert both midnight blocks to short cooldowns and stop failing
+              // over so one bad request cannot poison the entire pool.
+              if (activeQuotaHits.length >= 2) {
+                deferredQuotaRoutes.length = 0;
+                for (const hit of activeQuotaHits) {
+                  this.pool.revertQuotaBlockToCooldown(hit.route);
+                }
+                this.log.warn("consecutive quota 429s across active egress IPs; reverting midnight blocks to cooldown", {
+                  routes: activeQuotaHits.map((h) => h.route.id),
+                  session: opts.sessionKey,
+                });
+                throw rateLimited(parsed.message, this.cfg.quarantineMs);
+              }
+            }
+            if (canFailover) {
+              // Either this IP hit its daily cap or returned a rate-limit 429
+              // (15s cooldown). Fail over to the next lowest-latency available
+              // egress instead of returning 429 while other routes remain usable.
               this.pool.clearSessionAffinity(opts.sessionKey);
               if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
                 country = null;
               }
+              this.log.warn(
+                parsed.quota ? "quota 429; failing over to another egress" : "rate-limit 429; failing over to another egress",
+                {
+                  route: route.id,
+                  attempt: attempt + 1,
+                  session: opts.sessionKey,
+                  retryAfterMs,
+                },
+              );
               continue;
             }
             throw lastError;
           }
-          if (res.status === 403 && /FreeTierError|only be used from within OpenCode/i.test(text)) {
-            throw new GatewayError({
-              status: 403,
-              type: "permission_error",
-              message:
-                "Upstream rejected the client fingerprint (FreeTierError). The gateway needs a current OpenCode version/identity; see docs/ANTI-FLAG.md.",
-              code: "free_tier_gate",
-            });
-          }
-          if (res.status === 400 || res.status === 404 || res.status === 422) {
-            throw new GatewayError({
-              status: res.status,
-              type: "invalid_request_error",
-              message: parsed.message,
-              code: parsed.type ?? "upstream_rejected",
-            });
-          }
-          throw upstreamError(parsed.message, res.status === 401 ? 401 : 502);
-        }
 
-        let streamError: string | null = null;
-        let streamFailed = false;
-        let streamCompleted = false;
-        let streamCountQuota = false;
-        let emittedContent = false;
-        try {
-          for await (const ev of parseChatStream(res, {
-            signal: ctrl.signal,
-            chunkTimeoutMs: req.chunkTimeoutMs,
-            totalTimeoutMs: req.totalTimeoutMs,
-            abort: () => ctrl.abort(),
-          })) {
-            if (ev.type === "usage") usage = ev.usage;
-            if (ev.type === "error") streamError = ev.message;
-            if (ev.type === "text" || ev.type === "reasoning" || ev.type === "tool_start") {
-              emittedContent = true;
+          if (!res.ok) {
+            const text = await res.text().catch(() => "");
+            const parsed = parseErrorBody(text);
+            release({ ok: false, status: res.status, error: parsed.message });
+            if (res.status >= 500) {
+              errorFailures++;
+              lastError = upstreamError(parsed.message, 502);
+              if (errorFailures < maxAttempts && this.pool.hasAlternative(opts.sessionKey, exclude, undefined, true)) {
+                this.pool.clearSessionAffinity(opts.sessionKey);
+                if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+                  country = null;
+                }
+                continue;
+              }
+              throw lastError;
             }
-            emittedAny = true;
-            yield ev;
+            if (res.status === 403 && /FreeTierError|only be used from within OpenCode/i.test(text)) {
+              throw new GatewayError({
+                status: 403,
+                type: "permission_error",
+                message:
+                  "Upstream rejected the client fingerprint (FreeTierError). The gateway needs a current OpenCode version/identity; see docs/ANTI-FLAG.md.",
+                code: "free_tier_gate",
+              });
+            }
+            if (res.status === 400 || res.status === 404 || res.status === 422) {
+              throw new GatewayError({
+                status: res.status,
+                type: "invalid_request_error",
+                message: parsed.message,
+                code: parsed.type ?? "upstream_rejected",
+              });
+            }
+            throw upstreamError(parsed.message, res.status === 401 ? 401 : 502);
           }
-          streamCompleted = true;
-        } catch (err) {
-          // A 200 followed by HTML, a truncated SSE body, or a broken transport
-          // is not a successful completion. Quarantine the egress so the next
-          // request can fail over instead of reusing a broken proxy.
-          streamFailed = true;
-          streamCountQuota =
-            err instanceof UpstreamStreamError ? err.countQuota : headersReceived;
-          throw err;
-        } finally {
-          if (streamFailed) {
-            release({
-              ok: false,
-              status: opts.signal?.aborted ? 499 : 0,
-              countQuota: streamCountQuota,
-              error: "upstream stream failed",
-            });
-          } else if (streamError && !emittedContent) {
-            if (!streamCompleted) ctrl.abort();
-            release({
-              ok: false,
-              status: 502,
-              countQuota: false,
-              error: streamError,
-            });
-          } else if (!streamCompleted && !streamError) {
-            ctrl.abort();
-            release({
-              ok: false,
-              status: 499,
-              countQuota: headersReceived,
-              error: "stream aborted by consumer",
-            });
-          } else {
-            if (!streamCompleted) ctrl.abort();
-            // The upstream counts a 200 as soon as headers arrive, even if the
-            // client disconnects or the stream is truncated.
-            release({
-              ok: true,
-              status: 200,
-              usage,
-              latencyMs: headerLatencyMs,
-              error: streamError ?? undefined,
-            });
-          }
-        }
-        return;
-      } catch (err) {
-        if (err instanceof GatewayError) throw err;
-        const message = err instanceof Error ? err.message : String(err);
-        const aborted = ctrl.signal.aborted || opts.signal?.aborted;
-        release({
-          ok: false,
-          status: aborted && opts.signal?.aborted ? 499 : 0,
-          error: aborted ? "client or gateway aborted the request" : message,
-        });
-        if (aborted && opts.signal?.aborted) {
-          throw new GatewayError({ status: 499, type: "api_error", message: "Request cancelled", code: "cancelled" });
-        }
-        errorFailures++;
-        lastError = upstreamError(
-          headersReceived ? `upstream stream failed: ${message}` : `upstream connection failed: ${message}`,
-          502,
-        );
-        if (!emittedAny && errorFailures < maxAttempts && this.pool.hasAlternative(opts.sessionKey, exclude)) {
-          this.pool.clearSessionAffinity(opts.sessionKey);
-          if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
-            country = null;
-          }
-          this.log.warn("upstream attempt failed; trying another egress", {
-            route: route.id,
-            attempt: attempt + 1,
-            error: message,
-          });
-          continue;
-        }
-        throw lastError;
-      } finally {
-        clearTimeout(headerTimer);
-        clearTimeout(totalTimer);
-        opts.signal?.removeEventListener("abort", onClientAbort);
-        if (!released) release({ ok: false, status: 499, error: "request abandoned" });
-      }
-    }
 
-    throw lastError ?? upstreamError("All upstream attempts failed", 502);
+          let streamError: string | null = null;
+          let streamFailed = false;
+          let streamFailureMessage: string | null = null;
+          let streamCompleted = false;
+          let streamCountQuota = false;
+          let emittedContent = false;
+          try {
+            for await (const ev of parseChatStream(res, {
+              signal: ctrl.signal,
+              chunkTimeoutMs: req.chunkTimeoutMs,
+              totalTimeoutMs: req.totalTimeoutMs,
+              abort: () => ctrl.abort(),
+            })) {
+              if (ev.type === "usage") usage = ev.usage;
+              if (ev.type === "error") streamError = ev.message;
+              if (ev.type === "text" || ev.type === "reasoning" || ev.type === "tool_start") {
+                emittedContent = true;
+              }
+              emittedAny = true;
+              yield ev;
+            }
+            streamCompleted = true;
+          } catch (err) {
+            // A 200 followed by HTML, a truncated SSE body, or a broken transport
+            // is not a successful completion. Quarantine the egress so the next
+            // request can fail over instead of reusing a broken proxy.
+            streamFailed = true;
+            streamFailureMessage = err instanceof Error ? err.message : String(err);
+            streamCountQuota =
+              err instanceof UpstreamStreamError ? err.countQuota : headersReceived;
+            throw err;
+          } finally {
+            if (streamFailed) {
+              release({
+                ok: false,
+                status: opts.signal?.aborted ? 499 : 0,
+                countQuota: streamCountQuota,
+                error: streamFailureMessage ?? "upstream stream failed",
+              });
+            } else if (streamError && !emittedContent) {
+              if (!streamCompleted) ctrl.abort();
+              release({
+                ok: false,
+                status: 502,
+                countQuota: false,
+                error: streamError,
+              });
+            } else if (!streamCompleted && !streamError) {
+              ctrl.abort();
+              release({
+                ok: false,
+                status: 499,
+                countQuota: headersReceived,
+                error: "stream aborted by consumer",
+              });
+            } else {
+              if (!streamCompleted) ctrl.abort();
+              // The upstream counts a 200 as soon as headers arrive, even if the
+              // client disconnects or the stream is truncated.
+              release({
+                ok: true,
+                status: 200,
+                usage,
+                latencyMs: headerLatencyMs,
+                error: streamError ?? undefined,
+              });
+            }
+          }
+          return;
+        } catch (err) {
+          if (err instanceof GatewayError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          const aborted = ctrl.signal.aborted || opts.signal?.aborted;
+          release({
+            ok: false,
+            status: aborted && opts.signal?.aborted ? 499 : 0,
+            error: aborted ? "client or gateway aborted the request" : message,
+          });
+          if (aborted && opts.signal?.aborted) {
+            throw cancelledError();
+          }
+          errorFailures++;
+          lastError = upstreamError(
+            headersReceived ? `upstream stream failed: ${message}` : `upstream connection failed: ${message}`,
+            502,
+          );
+          if (!emittedAny && errorFailures < maxAttempts && this.pool.hasAlternative(opts.sessionKey, exclude, undefined, true)) {
+            this.pool.clearSessionAffinity(opts.sessionKey);
+            if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+              country = null;
+            }
+            this.log.warn("upstream attempt failed; trying another egress", {
+              route: route.id,
+              attempt: attempt + 1,
+              error: message,
+            });
+            continue;
+          }
+          throw lastError;
+        } finally {
+          clearTimeout(headerTimer);
+          clearTimeout(totalTimer);
+          opts.signal?.removeEventListener("abort", onClientAbort);
+          if (!released) release({ ok: false, status: 499, error: "request abandoned" });
+        }
+      }
+
+      throw lastError ?? upstreamError("All upstream attempts failed", 502);
+    } finally {
+      flushDeferredAffinities();
+    }
   }
 }

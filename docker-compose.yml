@@ -6,7 +6,7 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     env_file:
-      - .env
+      - ./config/.env
     environment:
       HOST: 0.0.0.0
       DB_PATH: /data/gateway.db
@@ -15,7 +15,9 @@ services:
       OPENCODE_WORKDIR: /workspace
       OPENCODE_PLATFORM: linux
     volumes:
-      - ./data:/data
+      - gateway_data:/data
+      # Optional host bind mount (must be writable by uid 1000 `bun`, e.g. `mkdir -p data && chown 1000:1000 data`):
+      # - ./data:/data
       # Mount a config directory instead of single files so a missing proxies.txt
       # is not created as a host directory and /admin/reload sees .env/proxies.txt edits.
       - ./config:/config:ro
@@ -26,3 +28,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+
+volumes:
+  gateway_data:

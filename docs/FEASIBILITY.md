@@ -62,12 +62,12 @@
 |---|---|---|
 | `message`（user/assistant/system/developer） | ✅ | developer → system；content 支援 text/image/file（有限）。 |
 | `input_text` / `output_text` / `text` | ✅ | 合併成文字。 |
-| `input_image`（URL/base64） | 🟡 | 轉成 Chat `image_url`；只有模型 catalog 標示 image 才真正可用。 |
-| `input_file` | 🟡/❌ | 純文字檔可內嵌；PDF/二進位檔回 400（請客戶端先抽文字）。 |
+| `input_image`（URL/base64） | 🟡 | 轉成 Chat `image_url`；僅支援 `image/png`、`image/jpeg`、`image/gif`、`image/webp`，且需模型具 vision 能力。 |
+| `input_file` | 🟡/❌ | 純文字檔與支援格式的 `data:image/*` 可內嵌；PDF/二進位檔或 `file_id` 回 400（請客戶端先抽文字）。 |
 | `input_audio` | ❌ | 不支援。 |
 | `function_call` | ✅ | 轉成 assistant `tool_calls`。 |
-| `function_call_output` | ✅ | 轉成 `tool` message。 |
-| `custom_tool_call(_output)` | 🟡 | 以 JSON `{input}` 包裝。 |
+| `function_call_output` | ✅ | 轉成 `tool` message；內含的圖片會抽離並合併到緊接的 `user` 多模態訊息。 |
+| `custom_tool_call(_output)` | 🟡 | 以 JSON `{input}` 包裝；輸出內的圖片同樣抽離為緊接的 `user` 訊息。 |
 | `reasoning` | 🟡 | 不會回放給上游；只在輸出時把 `reasoning_content` 轉成 reasoning item。 |
 | `item_reference` | 🟡 | 只能解析目前 `previous_response_id`/conversation 已知的 item。 |
 | `local_shell_call` / `computer_call` / `web_search_call` / `file_search_call` / `image_generation_call` | ❌ | 沒有對應執行環境。 |
@@ -149,10 +149,10 @@
 | Block | 狀態 | 備註 |
 |---|---|---|
 | `text` | ✅ | 直接轉。 |
-| `image`（base64/url） | 🟡 | 轉成 `image_url`；模型需支援 image。 |
+| `image`（base64/url） | 🟡 | 轉成 `image_url`；僅支援 `png`/`jpeg`/`gif`/`webp`，且需模型具 vision 能力。 |
 | `document`（text/base64 text/url） | 🟡 | 文字可內嵌；PDF/二進位回 400。 |
 | `tool_use` | ✅ | 轉成 assistant `tool_calls`。 |
-| `tool_result` | ✅ | 轉成 `tool` message；`is_error` 加 `Error:` 前綴。 |
+| `tool_result` | ✅ | 轉成 `tool` message；`is_error` 加 `Error:` 前綴；內含的 `image` 區塊會抽離到緊接的 `user` 多模態訊息。 |
 | `thinking` / `redacted_thinking` | 🟡/❌ | 不回放；輸出 thinking 的 signature 是合成的。 |
 | `server_tool_use` / `web_search_tool_result` / `web_fetch_tool_result` / `code_execution_tool_result` / `bash_code_execution_tool_result` / `text_editor_code_execution_tool_result` / `container_upload` | ❌ | 沒有伺服器端工具。 |
 | `citations` | ❌ | 上游沒有 citation 產生器。 |
@@ -189,7 +189,7 @@
 
 ## 3. 免費模型能力（2026-12 目錄）
 
-Gateway 會從 `https://opencode.ai/zen/v1/models` 動態抓取；以下是本次抓到的免費模型。`tools` 幾乎都是 true；`vision` 依 catalog 的 `capabilities.input` 判斷，名稱有 `VL` 不代表 catalog 一定開 image。
+Gateway 會從 `https://opencode.ai/zen/v1/models` 動態抓取；以下是本次抓到的免費模型。`tools` 幾乎都是 true；`vision` 依 catalog 的 `modalities.input`（優先）或 `capabilities.input` 是否列出 `image`／`image/*` 判斷，名稱有 `VL` 不代表 catalog 一定開 image。
 
 | 模型 | Context | Output | Tools | Vision | Reasoning |
 |---|---:|---:|---|---|---|
@@ -206,7 +206,7 @@ Gateway 會從 `https://opencode.ai/zen/v1/models` 動態抓取；以下是本�
 | `seaglass-alpha-free` | 1M | 131k | ✅ | ❌ | ✅ |
 | `subq-savant-1.4-free` | 4M | 4M | ✅ | ❌ | ✅ |
 
-\* 名稱有 VL，但 catalog 的 `capabilities.input` 只列 text；Gateway 以 catalog 為準。若之後 catalog 加入 `image`，`input_image` 會自動可用。
+\* 名稱有 VL，但 catalog 當時只列 text；Gateway 以 catalog 的 `modalities.input`／`capabilities.input` 為準。若 catalog 加入 `image` 或 `image/*` MIME，`input_image` 會自動可用。
 
 免費模型清單與限額是動態的；不要把上表當成長期合約。
 

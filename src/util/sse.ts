@@ -104,19 +104,21 @@ export async function* readSse(
   const decoder = new TextDecoder();
   let buffer = "";
   const deadline = Date.now() + opts.totalTimeoutMs;
+  let completed = false;
 
   try {
     while (true) {
       if (opts.signal?.aborted) throw new Error("aborted");
       const remainingTotal = deadline - Date.now();
       if (remainingTotal <= 0) throw new Error("upstream total timeout");
-      const timeout = Math.max(1, Math.min(opts.chunkTimeoutMs, remainingTotal));
+      const isTotal = remainingTotal <= opts.chunkTimeoutMs;
+      const timeout = Math.max(1, isTotal ? remainingTotal : opts.chunkTimeoutMs);
 
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           opts.abort?.();
-          reject(new Error("upstream chunk timeout"));
+          reject(new Error(isTotal ? "upstream total timeout" : "upstream chunk timeout"));
         }, timeout);
       });
 
@@ -151,7 +153,11 @@ export async function* readSse(
       const parsed = parseSseBlock(buffer);
       if (parsed) yield parsed;
     }
+    completed = true;
   } finally {
+    if (!completed) {
+      void reader.cancel().catch(() => {});
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -167,7 +173,10 @@ function parseSseBlock(block: string): WireEvent | null {
   for (const line of block.split("\n")) {
     if (line.startsWith(":")) continue;
     if (line.startsWith("event:")) event = line.slice(6).trim();
-    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    else if (line.startsWith("data:")) {
+      const raw = line.slice(5);
+      dataLines.push(raw.startsWith(" ") ? raw.slice(1) : raw);
+    }
   }
   return dataLines.length > 0 ? { event, data: dataLines.join("\n") } : null;
 }

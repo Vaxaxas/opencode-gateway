@@ -14,8 +14,8 @@
  *   bun scripts/ipvanish-wg.ts serve --dir wg-nodes --bin bin/wireproxy
  */
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const IPVANISH_API_KEY = "185f600f32cee535b0bef41ad77c1acd";
 const IPVANISH_BASE = "https://api.ipvanish.com/api/v3";
@@ -65,27 +65,48 @@ export function nextRestartDelayMs(currentDelayMs: number, uptimeMs: number): {
   return { waitMs, nextDelayMs: Math.min(60_000, waitMs * 2) };
 }
 
-/** Extract existing proxy lines, highest loopback port, and existing host exclusions for --append. */
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return clean === "127.0.0.1" || clean === "localhost" || clean === "::1";
+}
+
+/** Extract existing proxy lines, highest loopback port, occupied local ports, and existing host exclusions for --append. */
 export function parseAppendLines(text: string): {
   existing: string[];
+  rawLines: string[];
   maxPort: number | null;
+  usedPorts: Set<number>;
   existingHosts: string[];
 } {
-  const existing = text
-    .split(/\r?\n/)
+  const rawLines = text.split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines.at(-1)?.trim() === "") rawLines.pop();
+  const existing = rawLines
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith("#"));
   let maxPort: number | null = null;
+  const usedPorts = new Set<number>();
   const existingHosts: string[] = [];
 
   for (const line of existing) {
     const parts = line.split("|").map((s) => s.trim());
-    const label = parts.length >= 2 ? parts[0]! : "";
-    const urlStr = parts.length >= 2 ? parts[1]! : parts[0]!;
+    let label = "";
+    let urlStr = parts[0] ?? "";
+    if (parts.length === 2) {
+      if (/^https?:\/\//i.test(parts[0]!)) {
+        urlStr = parts[0]!;
+      } else {
+        label = parts[0]!;
+        urlStr = parts[1]!;
+      }
+    } else if (parts.length >= 3) {
+      label = parts[0]!;
+      urlStr = parts[1]!;
+    }
     try {
       const u = new URL(urlStr);
       const p = Number(u.port);
-      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+      if (Number.isInteger(p) && p >= 1 && p <= 65535 && (isLoopbackHost(u.hostname) || label.startsWith("wg-"))) {
+        usedPorts.add(p);
         maxPort = maxPort === null ? p : Math.max(maxPort, p);
       }
     } catch {
@@ -96,7 +117,7 @@ export function parseAppendLines(text: string): {
       existingHosts.push(shortName, `${shortName}.ipvanish.com`);
     }
   }
-  return { existing, maxPort, existingHosts };
+  return { existing, rawLines, maxPort, usedPorts, existingHosts };
 }
 
 function generateWgKeypair(): { privateKey: string; publicKey: string } {
@@ -211,11 +232,14 @@ async function provision(): Promise<void> {
   );
   const append = hasFlag("append");
 
-  const proxyLines: string[] = [];
+  const appendLines: string[] = [];
+  let preservedRawLines: string[] = [];
+  let usedPorts = new Set<number>();
   let nextPort = basePort;
   if (append && existsSync(proxiesFile)) {
     const parsed = parseAppendLines(readFileSync(proxiesFile, "utf8"));
-    proxyLines.push(...parsed.existing);
+    preservedRawLines = parsed.rawLines;
+    usedPorts = parsed.usedPorts;
     if (parsed.maxPort !== null) nextPort = Math.max(basePort, parsed.maxPort + 1);
     for (const h of parsed.existingHosts) excludeHosts.add(h);
   }
@@ -252,15 +276,23 @@ async function provision(): Promise<void> {
     process.exit(1);
   }
 
-  mkdirSync(outDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(outDir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod support
+  }
   let added = 0;
 
   for (const [i, srv] of chosen.entries()) {
-    const port = nextPort + added;
+    while (usedPorts.has(nextPort) && nextPort <= 65535) nextPort++;
+    const port = nextPort;
     if (port > 65535) {
       console.error(`[ipvanish-wg] port ${port} exceeds 65535; stopping`);
       break;
     }
+    nextPort++;
+    usedPorts.add(port);
     const shortName = srv.name.replace(/\.ipvanish\.com$/i, "");
     const label = `wg-${shortName}`;
     const keys = generateWgKeypair();
@@ -322,6 +354,11 @@ async function provision(): Promise<void> {
       ].join("\n"),
       { mode: 0o600 },
     );
+    try {
+      chmodSync(wgConfPath, 0o600);
+    } catch {
+      // ignore on non-POSIX filesystems
+    }
 
     writeFileSync(
       wpConfPath,
@@ -334,8 +371,13 @@ async function provision(): Promise<void> {
       ].join("\n"),
       { mode: 0o600 },
     );
+    try {
+      chmodSync(wpConfPath, 0o600);
+    } catch {
+      // ignore on non-POSIX filesystems
+    }
 
-    proxyLines.push(`${label}|http://127.0.0.1:${port}|${srv.country.toUpperCase()}|1`);
+    appendLines.push(`${label}|http://127.0.0.1:${port}|${srv.country.toUpperCase()}|1`);
     added++;
     console.log(
       `[ipvanish-wg] ${label} -> 127.0.0.1:${port} (${srv.country}/${srv.city}, cap=${srv.capacity}, endpoint=${peer.Endpoint})`,
@@ -346,18 +388,90 @@ async function provision(): Promise<void> {
     }
   }
 
-  if (added === 0 || proxyLines.length === 0) {
+  if (added === 0 || (appendLines.length === 0 && preservedRawLines.length === 0)) {
     console.error("[ipvanish-wg] no WireGuard routes provisioned; leaving proxies file untouched");
     process.exit(1);
   }
 
-  writeFileSync(proxiesFile, `# Managed by scripts/ipvanish-wg.ts\n${proxyLines.join("\n")}\n`);
-  console.log(`[ipvanish-wg] wrote ${proxyLines.length} routes to ${proxiesFile}`);
+  mkdirSync(dirname(proxiesFile), { recursive: true });
+  const finalLines =
+    preservedRawLines.length > 0
+      ? preservedRawLines.some((l) => l.trim().startsWith("# Managed by scripts/ipvanish-wg.ts"))
+        ? [...preservedRawLines, ...appendLines]
+        : ["# Managed by scripts/ipvanish-wg.ts", ...preservedRawLines, ...appendLines]
+      : ["# Managed by scripts/ipvanish-wg.ts", ...appendLines];
+  writeFileSync(proxiesFile, `${finalLines.join("\n")}\n`);
+  console.log(`[ipvanish-wg] wrote ${appendLines.length} new route(s) to ${proxiesFile}`);
+}
+
+/** Resolve and validate the wireproxy executable path upfront. */
+export function resolveWireproxyBin(
+  rawBin: string,
+  whichFn: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
+): string {
+  const hasSep = rawBin.includes("/") || rawBin.includes("\\");
+  const resolved = resolve(rawBin);
+  if (hasSep) {
+    if (!existsSync(resolved)) {
+      throw new Error(`wireproxy binary not found: ${resolved}`);
+    }
+    return resolved;
+  }
+  if (existsSync(resolved)) return resolved;
+  const fromPath = whichFn(rawBin);
+  if (fromPath && existsSync(fromPath)) return fromPath;
+  throw new Error(`wireproxy binary not found: ${rawBin}`);
+}
+
+/** Gracefully stop all supervised child processes with SIGKILL escalation after graceMs. */
+export async function stopSupervisedChildren(
+  procs: Set<Pick<Bun.Subprocess, "kill" | "exited">>,
+  restartTimers: Set<ReturnType<typeof setTimeout>>,
+  graceMs = 2_000,
+): Promise<void> {
+  for (const timer of restartTimers) clearTimeout(timer);
+  restartTimers.clear();
+  if (procs.size === 0) return;
+
+  const snapshot = [...procs];
+  for (const proc of snapshot) {
+    try {
+      proc.kill();
+    } catch {
+      // already exited
+    }
+  }
+  await Promise.race([
+    Promise.allSettled(snapshot.map((proc) => proc.exited)),
+    Bun.sleep(graceMs),
+  ]);
+
+  const survivors = [...procs];
+  if (survivors.length > 0) {
+    for (const proc of survivors) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+    await Promise.race([
+      Promise.allSettled(survivors.map((proc) => proc.exited)),
+      Bun.sleep(500),
+    ]);
+  }
 }
 
 async function serve(): Promise<void> {
   const dir = resolve(flag("dir", "wg-nodes")!);
-  const bin = resolve(flag("bin", process.platform === "win32" ? "wireproxy.exe" : "bin/wireproxy")!);
+  const rawBin = flag("bin", process.platform === "win32" ? "wireproxy.exe" : "bin/wireproxy")!;
+  let bin: string;
+  try {
+    bin = resolveWireproxyBin(rawBin);
+  } catch (err) {
+    console.error(`[ipvanish-wg] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
   if (!existsSync(dir)) {
     console.error(`[ipvanish-wg] directory not found: ${dir}`);
     process.exit(1);
@@ -375,43 +489,67 @@ async function serve(): Promise<void> {
   const procs = new Set<Bun.Subprocess>();
   const restartTimers = new Set<ReturnType<typeof setTimeout>>();
 
+  const scheduleRestart = (conf: string, currentDelayMs: number, uptimeMs: number) => {
+    if (stopping) return;
+    const { waitMs, nextDelayMs } = nextRestartDelayMs(currentDelayMs, uptimeMs);
+    const timer = setTimeout(() => {
+      restartTimers.delete(timer);
+      startOne(conf, nextDelayMs);
+    }, waitMs);
+    restartTimers.add(timer);
+    return waitMs;
+  };
+
   const startOne = (conf: string, currentDelayMs = 3_000) => {
     if (stopping) return;
     const startedAt = Date.now();
-    const proc = Bun.spawn([bin, "-c", conf], {
-      stdout: "ignore",
-      stderr: "inherit",
-    });
-    procs.add(proc);
-    void proc.exited.then((code) => {
-      procs.delete(proc);
-      if (stopping) return;
-      const { waitMs, nextDelayMs } = nextRestartDelayMs(currentDelayMs, Date.now() - startedAt);
+    let proc: Bun.Subprocess;
+    try {
+      proc = Bun.spawn([bin, "-c", conf], {
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+    } catch (err) {
+      const waitMs = scheduleRestart(conf, currentDelayMs, 0);
       console.error(
-        `[ipvanish-wg] wireproxy ${conf} exited (${code}); restarting in ${Math.round(waitMs / 1000)}s`,
+        `[ipvanish-wg] failed to spawn ${bin} for ${conf}: ${
+          err instanceof Error ? err.message : String(err)
+        }${waitMs !== undefined ? `; retrying in ${Math.round(waitMs / 1000)}s` : ""}`,
       );
-      const timer = setTimeout(() => {
-        restartTimers.delete(timer);
-        startOne(conf, nextDelayMs);
-      }, waitMs);
-      restartTimers.add(timer);
-    });
+      return;
+    }
+    procs.add(proc);
+    void proc.exited
+      .then((code) => {
+        procs.delete(proc);
+        if (stopping) return;
+        const waitMs = scheduleRestart(conf, currentDelayMs, Date.now() - startedAt);
+        console.error(
+          `[ipvanish-wg] wireproxy ${conf} exited (${code}); restarting in ${Math.round((waitMs ?? 3_000) / 1000)}s`,
+        );
+      })
+      .catch((err) => {
+        procs.delete(proc);
+        if (stopping) return;
+        const waitMs = scheduleRestart(conf, currentDelayMs, Date.now() - startedAt);
+        console.error(
+          `[ipvanish-wg] wireproxy ${conf} wait error (${err instanceof Error ? err.message : String(err)}); restarting in ${Math.round((waitMs ?? 3_000) / 1000)}s`,
+        );
+      });
   };
 
   for (const conf of configs) startOne(conf);
   console.log(`[ipvanish-wg] supervising ${configs.length} wireproxy tunnels from ${dir}`);
 
-  const shutdown = (sig: string) => {
+  const shutdown = async (sig: string) => {
     if (stopping) return;
     stopping = true;
     console.log(`[ipvanish-wg] stopping ${procs.size} wireproxy tunnels (${sig})`);
-    for (const timer of restartTimers) clearTimeout(timer);
-    restartTimers.clear();
-    for (const proc of procs) proc.kill();
-    setTimeout(() => process.exit(0), 200);
+    await stopSupervisedChildren(procs, restartTimers);
+    process.exit(0);
   };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
   await new Promise(() => {});
 }
 

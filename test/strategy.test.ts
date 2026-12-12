@@ -1,5 +1,44 @@
 import { describe, expect, test } from "bun:test";
-import { classifyWait, pickCandidate, scoreRoute, updateEwmaLatency } from "../src/pool/strategy.ts";
+import {
+  candidatePool,
+  classifyWait,
+  hasUsableAlternative,
+  isRouteUsable,
+  pickCandidate,
+  pruneRpmWindow,
+  scoreRoute,
+  updateEwmaLatency,
+} from "../src/pool/strategy.ts";
+import type { Route } from "../src/pool/types.ts";
+
+function makeRoute(overrides: Partial<Route> = {}): Route {
+  return {
+    id: "r1",
+    url: "http://127.0.0.1:19001",
+    label: "r1",
+    tier: 1,
+    configuredCountry: "US",
+    egressIp: null,
+    egressKey: null,
+    country: "US",
+    latencyMs: 100,
+    ewmaLatencyMs: 100,
+    health: "healthy",
+    failures: 0,
+    probeFailures: 0,
+    halfOpenInFlight: false,
+    lastSuccessAt: 0,
+    cooldownUntil: 0,
+    cooldownReason: null,
+    quotaUntil: 0,
+    active: 0,
+    lastRequestAt: 0,
+    lastProbeAt: 0,
+    lastError: null,
+    rpm: [],
+    ...overrides,
+  };
+}
 
 describe("routing strategy", () => {
   const baseMetrics = {
@@ -75,5 +114,50 @@ describe("routing strategy", () => {
     expect(classifyWait([{ reason: "concurrency", waitMs: 150 }], 2500)).toBe(150);
     expect(classifyWait([{ reason: "rpm", waitMs: 800 }], 2500)).toBe(250);
     expect(classifyWait([{ reason: "cooldown", waitMs: 10 }], 2500)).toBe(25);
+  });
+
+  test("isRouteUsable checks RPM before session-slot limits", () => {
+    const now = Date.now();
+    const r = makeRoute({ rpm: [now - 1000, now - 500] });
+    const check = isRouteUsable(r, {
+      cfg: {
+        probeFailureThreshold: 2,
+        probeIntervalMs: 0,
+        maxConcurrentPerRoute: 2,
+        maxSessionsPerRoute: 1,
+        routeRpm: 2,
+      },
+      now,
+      isPinned: false,
+      quotaBlockedUntil: 0,
+      sessionCount: 1,
+      sameIpSessionCount: 1,
+    });
+    expect(check.ok).toBe(false);
+    expect(check.reason).toBe("rpm");
+    expect(pruneRpmWindow(makeRoute({ rpm: [now - 70_000, now - 100] }), now)).toBe(1);
+  });
+
+  test("candidatePool and hasUsableAlternative respect country lock and allowDirectFallback", () => {
+    const p1 = makeRoute({ id: "p1", country: "US", quotaUntil: Date.now() + 60_000 });
+    const p2 = makeRoute({ id: "p2", country: "DE" });
+    const direct = makeRoute({ id: "direct", url: null, country: null });
+    const cfg = { egressMode: "auto" as const, allowDirect: true, lockCountry: true };
+
+    expect(candidatePool([p1, p2, direct], { sessionKey: "s1", country: "US" }, cfg).map((r) => r.id)).toEqual(["p1"]);
+    expect(
+      hasUsableAlternative([p1, direct], { sessionKey: "s1", exclude: new Set(["p1"]) }, cfg, {
+        isUsable: (r) => ({ ok: r.id === "direct" }),
+        hasEvictableVictim: () => false,
+        allowDirectFallback: false,
+      }),
+    ).toBe(false);
+    expect(
+      hasUsableAlternative([p1, direct], { sessionKey: "s1", exclude: new Set(["p1"]) }, cfg, {
+        isUsable: (r) => ({ ok: r.id === "direct" }),
+        hasEvictableVictim: () => false,
+        allowDirectFallback: true,
+      }),
+    ).toBe(true);
   });
 });

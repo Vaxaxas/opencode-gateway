@@ -257,6 +257,7 @@ export class AnthropicStream {
   fail(message: string): void {
     if (this.failed) return;
     this.failed = true;
+    this.closeBlock();
     this.writer.send({ type: "error", error: { type: "api_error", message } }, "error");
   }
 

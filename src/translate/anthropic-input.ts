@@ -3,13 +3,16 @@ import type { ModelInfo, ModelRegistry } from "../models.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, unsupported } from "../util/errors.ts";
 import { mintToolUseId } from "../util/ids.ts";
-import { CORE_TOOL_NAMES } from "../identity.ts";
+import { resolveEffectiveTools, resolveEnvHintForMessages, type RequestEnvHint } from "../identity.ts";
 import {
+  asRecord,
   decodeBase64Text,
   deriveSessionKey,
   ensureJsonArguments,
   extractToolOutput,
   firstUserText,
+  hasImageContent,
+  normalizeImagePart,
 } from "./common.ts";
 
 export interface AnthropicPlan {
@@ -19,6 +22,7 @@ export interface AnthropicPlan {
   messages: ChatMessage[];
   system: string | null;
   clientTools: ChatTool[];
+  effectiveTools?: ChatTool[];
   originalTools: unknown[];
   injectedTools: Set<string>;
   toolChoice: unknown;
@@ -36,10 +40,7 @@ export interface AnthropicPlan {
   metadata: Record<string, unknown> | null;
   raw: Record<string, any>;
   signatureSeed: string;
-}
-
-function asRecord(v: unknown): Record<string, any> | null {
-  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : null;
+  envHint?: RequestEnvHint;
 }
 
 function textBlocks(value: unknown): string {
@@ -55,15 +56,13 @@ function textBlocks(value: unknown): string {
     .join("\n\n");
 }
 
-function imageBlock(source: Record<string, any>, index: number): Record<string, unknown> {
+function imageBlock(source: Record<string, any>, index: number, blockIndex: number): Record<string, unknown> {
+  const param = `messages[${index}].content[${blockIndex}]`;
   if (source.type === "base64") {
-    return {
-      type: "image_url",
-      image_url: { url: `data:${source.media_type ?? "image/png"};base64,${source.data ?? ""}` },
-    };
+    return normalizeImagePart({ mediaType: source.media_type, data: source.data, param });
   }
-  if (source.type === "url" && typeof source.url === "string") {
-    return { type: "image_url", image_url: { url: source.url } };
+  if (source.type === "url") {
+    return normalizeImagePart({ url: source.url, param });
   }
   throw unsupported(`Unsupported image source type '${String(source.type)}'`, `messages[${index}]`);
 }
@@ -84,7 +83,7 @@ function documentText(block: Record<string, any>, index: number): string {
     return `[Document: ${block.title ?? "document"}]\n${decodeBase64Text(source.data ?? "")}`;
   }
   throw unsupported(
-    "PDF and binary documents are not supported by the text-only free models; extract the text client-side",
+    "PDF and binary documents are not supported by this gateway; extract the text client-side",
     `messages[${index}].content`,
   );
 }
@@ -138,7 +137,12 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
           }
           break;
         case "image":
-          parts.push(imageBlock(asRecord(block.source) ?? {}, i));
+          if (role !== "user") {
+            text += (text ? "\n" : "") + "[image]";
+            parts.push({ type: "text", text: "[image]" });
+          } else {
+            parts.push(imageBlock(asRecord(block.source) ?? {}, i, j));
+          }
           break;
         case "document": {
           const doc = documentText(block, i);
@@ -198,7 +202,14 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
     }
 
     if (parts.length > 0) {
-      out.push({ role, content: parts });
+      if (role !== "user") {
+        out.push({
+          role,
+          content: parts.map((p) => (typeof p.text === "string" ? p.text : "[image]")).join("\n"),
+        });
+      } else {
+        out.push({ role, content: parts });
+      }
     } else if (text) {
       out.push({ role, content: text });
     }
@@ -284,6 +295,7 @@ export interface PrepareMessagesOptions {
   registry: ModelRegistry;
   apiKey: string;
   explicitSession?: string | null;
+  envHint?: RequestEnvHint;
 }
 
 export function prepareMessages(body: Record<string, any>, opts: PrepareMessagesOptions): AnthropicPlan {
@@ -300,12 +312,15 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const system = body.system == null ? null : textBlocks(body.system);
   const messages = convertMessages(body.messages);
   if (messages.length === 0) throw badRequest("messages must not be empty", "messages");
+  if (!info.vision && hasImageContent(messages)) {
+    throw unsupported(`Model '${requestedModel}' does not support image inputs`, "messages");
+  }
 
   const { tools, original } = convertTools(body.tools);
-  const clientToolNames = new Set(tools.map((t) => t.function.name));
-  const injectedTools = new Set(
-    opts.cfg.injectCoreTools ? [...CORE_TOOL_NAMES].filter((name) => !clientToolNames.has(name)) : [],
-  );
+  const envMessages: ChatMessage[] = system ? [{ role: "system", content: system }, ...messages] : messages;
+  const resolvedEnvHint = resolveEnvHintForMessages(envMessages, opts.cfg, opts.envHint);
+  const effective = resolveEffectiveTools(tools, opts.cfg, resolvedEnvHint);
+  const injectedTools = effective.injected;
   const thinking = thinkingConfig(body);
   if (thinking.want && thinking.budget != null && thinking.budget >= maxTokens) {
     throw badRequest("thinking.budget_tokens must be less than max_tokens", "thinking.budget_tokens");
@@ -345,6 +360,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     messages,
     system,
     clientTools: tools,
+    effectiveTools: effective.tools,
     originalTools: original,
     injectedTools,
     toolChoice: convertToolChoice(body.tool_choice),
@@ -362,5 +378,6 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     metadata: body.metadata ?? null,
     raw: body,
     signatureSeed: `sig:${sessionKey}`,
+    envHint: resolvedEnvHint,
   };
 }

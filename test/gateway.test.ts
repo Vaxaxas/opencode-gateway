@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/app.ts";
 import type { App } from "../src/app.ts";
-import { loadConfig, parseEnvFile, reloadConfig } from "../src/config.ts";
+import { ConfigReloader, loadConfig, parseEnvFile, reloadConfig } from "../src/config.ts";
 import type { Config } from "../src/config.ts";
 import { ModelRegistry } from "../src/models.ts";
 import { Logger } from "../src/util/log.ts";
+import { raceWithAbort } from "../src/util/http.ts";
 import { startMockUpstream } from "./mock-upstream.ts";
 
 let mock: ReturnType<typeof startMockUpstream>;
@@ -15,7 +16,7 @@ let app: App;
 
 function cfgFor(mockUrl: string, modelsUrl: string): Config {
   return {
-    ...loadConfig(),
+    ...loadConfig({}),
     upstreamBaseUrl: mockUrl,
     upstreamModelsUrl: modelsUrl,
     dbPath: ":memory:",
@@ -189,17 +190,149 @@ describe("OpenAI Responses", () => {
     expect(events.some((e) => e.type === "response.function_call_arguments.done")).toBe(true);
   });
 
-  test("injected core tools do not leak", async () => {
-    const res = await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "phantom" });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as any;
-    expect(body.output.some((i: any) => i.type === "function_call")).toBe(false);
+  test("multi-OS headers align <env> and shell tool without cross-OS pollution", async () => {
+    const linuxRes = await app.fetch(
+      new Request("http://local/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test",
+          "x-stainless-os": "Linux",
+        },
+        body: JSON.stringify({
+          model: "deepseek-v4.1-flash-free",
+          instructions: "Linux client instructions",
+          input: "where am I?",
+        }),
+      }),
+    );
+    expect(linuxRes.status).toBe(200);
+    const linuxSent = mock.bodies.at(-1)!;
+    expect(linuxSent.messages[0].content).toContain("Linux client instructions");
+    expect(linuxSent.messages[0].content).toContain("Working directory: .");
+    expect(linuxSent.messages[0].content).toContain("Platform: linux");
+    expect(linuxSent.messages[0].content).not.toMatch(/win32|C:\\workspace/i);
+    const linuxShell = (linuxSent.tools as any[]).find((t) => t.function.name === "shell");
+    expect(linuxShell.function.description).toContain("Commands run using bash.");
+    expect(linuxShell.function.description).not.toMatch(/Windows|powershell/i);
+
+    const macRes = await app.fetch(
+      new Request("http://local/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "test",
+          "anthropic-version": "2023-06-01",
+          "x-stainless-os": "MacOS",
+          "x-gateway-workdir": "/Users/alice/repo",
+        },
+        body: JSON.stringify({
+          model: "deepseek-v4.1-flash-free",
+          max_tokens: 64,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+    expect(macRes.status).toBe(200);
+    const macSent = mock.bodies.at(-1)!;
+    expect(macSent.messages[0].content).toContain("Working directory: /Users/alice/repo");
+    expect(macSent.messages[0].content).toContain("Platform: darwin");
+
+    const winRes = await app.fetch(
+      new Request("http://local/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test",
+          "x-stainless-os": "Windows",
+          "x-gateway-workdir": "C:\\Users\\bob\\repo",
+        },
+        body: JSON.stringify({ model: "deepseek-v4.1-flash-free", input: "hi" }),
+      }),
+    );
+    expect(winRes.status).toBe(200);
+    const winSent = mock.bodies.at(-1)!;
+    expect(winSent.messages[0].content).toContain("Working directory: C:\\Users\\bob\\repo");
+    expect(winSent.messages[0].content).toContain("Platform: win32");
+    const winShell = (winSent.tools as any[]).find((t) => t.function.name === "shell");
+    expect(winShell.function.description).toContain("Windows using powershell");
+
+    // Headerless request stays OS-neutral.
+    const neutralRes = await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "hi" });
+    expect(neutralRes.status).toBe(200);
+    const neutralSent = mock.bodies.at(-1)!;
+    expect(neutralSent.messages[0].content).toBe("<env>\n  Working directory: .\n</env>");
+    const neutralShell = (neutralSent.tools as any[]).find((t) => t.function.name === "shell");
+    expect(neutralShell.function.description).not.toMatch(/Windows|powershell|bash/i);
+
+    // Client-provided <env> passes through verbatim AND its Platform overrides conflicting SDK OS headers for shell tool.
+    const selfEnv = "My prompt\n<env>\n  Working directory: /data/termux\n  Platform: linux\n</env>";
+    const passthroughRes = await app.fetch(
+      new Request("http://local/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test",
+          "x-stainless-os": "Windows",
+        },
+        body: JSON.stringify({
+          model: "deepseek-v4.1-flash-free",
+          instructions: selfEnv,
+          input: "hi",
+        }),
+      }),
+    );
+    expect(passthroughRes.status).toBe(200);
+    const passthroughSent = mock.bodies.at(-1)!;
+    expect(passthroughSent.messages[0].content).toBe(selfEnv);
+    const passthroughShell = (passthroughSent.tools as any[]).find((t) => t.function.name === "shell");
+    expect(passthroughShell.function.description).toContain("Commands run using bash.");
+    expect(passthroughShell.function.description).not.toMatch(/Windows|powershell/i);
+
+    // /admin/state exposes reloadable env/tool identity config fields.
+    const adminState = (await (
+      await app.fetch(new Request("http://local/admin/state", { headers: { "x-admin-token": "test-admin" } }))
+    ).json()) as any;
+    expect(adminState.config.opencodeWorkdir).toBe(".");
+    expect(adminState.config.opencodePlatform).toBe("unknown");
+    expect(adminState.config.injectEnvBlock).toBe(true);
+    expect(adminState.config.injectCoreTools).toBe(true);
+
+    // Zero-injection mode (e.g. paid UPSTREAM_API_KEY) forwards verbatim with no <env> or tools.
+    const paidApp = createApp({
+      ...cfgFor(mock.url, mock.modelsUrl),
+      upstreamApiKey: "sk-paid-key",
+      injectEnvBlock: false,
+      injectCoreTools: false,
+    });
+    try {
+      await paidApp.ctx.registry.refresh();
+      const paidRes = await paidApp.fetch(
+        new Request("http://local/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer test" },
+          body: JSON.stringify({ model: "deepseek-v4.1-flash-free", instructions: "Clean only", input: "hi" }),
+        }),
+      );
+      expect(paidRes.status).toBe(200);
+      const paidSent = mock.bodies.at(-1)!;
+      expect(paidSent.messages).toEqual([
+        { role: "system", content: "Clean only" },
+        { role: "user", content: "hi" },
+      ]);
+      expect(paidSent.tools).toBeUndefined();
+    } finally {
+      paidApp.close();
+    }
   });
 
-  test("previous_response_id does not replay injected tool calls", async () => {
-    const first = (await (
-      await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "phantom" })
-    ).json()) as any;
+  test("injected core tools do not leak or replay", async () => {
+    const res = await post("/v1/responses", { model: "deepseek-v4.1-flash-free", input: "phantom" });
+    expect(res.status).toBe(200);
+    const first = (await res.json()) as any;
+    expect(first.output.some((i: any) => i.type === "function_call")).toBe(false);
+    expect(mock.bodies.at(-1)!.tool_choice).toBe("none");
+
     const second = await post("/v1/responses", {
       model: "deepseek-v4.1-flash-free",
       input: "after",
@@ -325,14 +458,26 @@ describe("Anthropic Messages", () => {
 
 describe("quota", () => {
   test("429 is surfaced and the egress is parked", async () => {
-    const res = await post("/v1/responses", { model: "quota-free", input: "hello" });
-    expect(res.status).toBe(429);
-    expect(res.headers.get("retry-after")).toBeTruthy();
-    const body = (await res.json()) as any;
-    expect(body.error.message).toContain("Free usage limit");
-    const stats = app.ctx.pool.stats() as any;
-    const direct = stats.routes.find((r: any) => r.id === "direct");
-    expect(direct.blockedUntil).toBeTruthy();
+    const isolated = createApp(cfgFor(mock.url, mock.modelsUrl));
+    await isolated.ctx.registry.refresh();
+    try {
+      const res = await isolated.fetch(
+        new Request("http://local/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer test" },
+          body: JSON.stringify({ model: "quota-free", input: "hello" }),
+        }),
+      );
+      expect(res.status).toBe(429);
+      expect(res.headers.get("retry-after")).toBeTruthy();
+      const body = (await res.json()) as any;
+      expect(body.error.message).toContain("Free usage limit");
+      const stats = isolated.ctx.pool.stats() as any;
+      const direct = stats.routes.find((r: any) => r.id === "direct");
+      expect(direct.blockedUntil).toBeTruthy();
+    } finally {
+      isolated.close();
+    }
   });
 });
 
@@ -483,7 +628,10 @@ describe("admin console", () => {
     const prevProxyFile = process.env.PROXY_FILE;
     const prevMode = process.env.EGRESS_MODE;
     const prevDirect = process.env.ALLOW_DIRECT;
-    const reloadApp = createApp(cfgFor(mock.url, mock.modelsUrl));
+    const reloadApp = createApp(
+      cfgFor(mock.url, mock.modelsUrl),
+      new ConfigReloader({ envFilePath: join(tmpdir(), "nonexistent-reload.env") }),
+    );
     try {
       process.env.ROUTE_RPM = "42";
       process.env.MAX_CONCURRENT_PER_ROUTE = "5";
@@ -524,16 +672,13 @@ describe("admin console", () => {
   test("POST /admin/reload hot-reloads .env changes and removed keys from disk", async () => {
     const dir = mkdtempSync(join(tmpdir(), "oc-gw-env-"));
     const envPath = join(dir, ".env");
-    const prevEnvFile = process.env.ENV_FILE;
-    const prevProxyFile = process.env.PROXY_FILE;
-    const prevRpm = process.env.ROUTE_RPM;
-    const prevConcurrent = process.env.MAX_CONCURRENT_PER_ROUTE;
-    const reloadApp = createApp(cfgFor(mock.url, mock.modelsUrl));
+    writeFileSync(envPath, "ROUTE_RPM=25\nMAX_CONCURRENT_PER_ROUTE=3\n", "utf8");
+    const reloader = new ConfigReloader({
+      envFilePath: envPath,
+      baseEnv: { PROXY_FILE: join(dir, "missing-proxies.txt") },
+    });
+    const reloadApp = createApp(cfgFor(mock.url, mock.modelsUrl), reloader);
     try {
-      process.env.PROXY_FILE = join(dir, "missing-proxies.txt");
-      process.env.ENV_FILE = envPath;
-      writeFileSync(envPath, "ROUTE_RPM=25\nMAX_CONCURRENT_PER_ROUTE=3\n", "utf8");
-
       const res1 = await reloadApp.fetch(
         new Request("http://local/admin/reload", {
           method: "POST",
@@ -564,14 +709,6 @@ describe("admin console", () => {
     } finally {
       reloadApp.close();
       rmSync(dir, { recursive: true, force: true });
-      if (prevEnvFile === undefined) delete process.env.ENV_FILE;
-      else process.env.ENV_FILE = prevEnvFile;
-      if (prevProxyFile === undefined) delete process.env.PROXY_FILE;
-      else process.env.PROXY_FILE = prevProxyFile;
-      if (prevRpm === undefined) delete process.env.ROUTE_RPM;
-      else process.env.ROUTE_RPM = prevRpm;
-      if (prevConcurrent === undefined) delete process.env.MAX_CONCURRENT_PER_ROUTE;
-      else process.env.MAX_CONCURRENT_PER_ROUTE = prevConcurrent;
     }
   });
 });
@@ -665,6 +802,10 @@ describe("security, CORS, body limit, and admin auth", () => {
         new Request("http://local/v1/models", { headers: { "x-api-key": "sk-1", origin: "https://app.example" } }),
       );
       expect(v1Res.headers.get("access-control-allow-origin")).toBe("*");
+      const allowHeaders = v1Res.headers.get("access-control-allow-headers") ?? "";
+      expect(allowHeaders).toContain("x-gateway-platform");
+      expect(allowHeaders).toContain("x-gateway-workdir");
+      expect(allowHeaders).toContain("x-stainless-os");
 
       const adminRes = await authed.fetch(
         new Request("http://local/admin/state", {
@@ -769,7 +910,12 @@ describe("responses lifecycle, routes, and error logging", () => {
           return Response.json({ object: "list", data: [{ id: "deepseek-v4.1-flash-free" }] });
         }
         return new Response(
-          `data: ${JSON.stringify({ error: { message: "upstream boom" } })}\n\ndata: [DONE]\n\n`,
+          [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" } }] })}`,
+            `data: ${JSON.stringify({ error: { message: "upstream boom" } })}`,
+            "data: [DONE]",
+            "",
+          ].join("\n\n"),
           { headers: { "content-type": "text/event-stream" } },
         );
       },
@@ -870,6 +1016,48 @@ describe("responses lifecycle, routes, and error logging", () => {
       slowServer.stop(true);
     }
   });
+
+  test("shutdown() aborts active SSE streams via shutdownCtrl and drains inflight before closing Store", async () => {
+    const hangServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname.endsWith("/models")) {
+          return Response.json({ object: "list", data: [{ id: "deepseek-v4.1-flash-free" }] });
+        }
+        const stream = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(
+              new TextEncoder().encode(
+                `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" } }] })}\n\n`,
+              ),
+            );
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const isolated = createApp(cfgFor(`http://127.0.0.1:${hangServer.port}/v1`, `http://127.0.0.1:${hangServer.port}/v1/models`));
+    await isolated.ctx.registry.refresh();
+    try {
+      const sseRes = await isolated.fetch(
+        new Request("http://local/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer test" },
+          body: JSON.stringify({ model: "deepseek-v4.1-flash-free", input: "stream", stream: true }),
+        }),
+      );
+      expect(sseRes.status).toBe(200);
+      expect(isolated.ctx.inflight.size).toBeGreaterThan(0);
+      await isolated.shutdown(2000);
+      expect(isolated.ctx.shutdownCtrl.signal.aborted).toBe(true);
+      expect(isolated.ctx.inflight.size).toBe(0);
+      expect(isolated.ctx.store.isClosed).toBe(true);
+      await sseRes.text();
+    } finally {
+      hangServer.stop(true);
+    }
+  });
 });
 
 describe("ModelRegistry and config edge cases", () => {
@@ -955,20 +1143,46 @@ describe("ModelRegistry and config edge cases", () => {
     expect(cfgEmptyProxy.proxyFile).toBeUndefined();
     expect(() => loadConfig({ EGRESS_MODE: "proxy-only", PROXY_FILE: "" })).toThrow();
 
-    // Explicit-path reloadConfig restores process.env fallback when key is removed from file
+    // Explicit-path ConfigReloader restores runtime baseEnv fallback when key is removed from file
     const dir = mkdtempSync(join(tmpdir(), "oc-gw-pin-"));
     const envPath = join(dir, ".env");
-    const prevRpm = process.env.ROUTE_RPM;
     try {
-      process.env.ROUTE_RPM = "55";
+      const reloader = new ConfigReloader({
+        envFilePath: join(dir, "startup.env"),
+        baseEnv: {},
+      });
       writeFileSync(envPath, "ROUTE_RPM=99\n", "utf8");
-      expect(reloadConfig(envPath).routeRpm).toBe(99);
+      expect(reloader.reload(envPath, { ROUTE_RPM: "55" }).routeRpm).toBe(99);
       writeFileSync(envPath, "", "utf8");
-      expect(reloadConfig(envPath).routeRpm).toBe(55);
+      expect(reloader.reload(envPath, { ROUTE_RPM: "55" }).routeRpm).toBe(55);
+
+      // Backward-compatible reloadConfig() in a clean process restores process.env fallback
+      const startupEnv = join(dir, "startup.env");
+      writeFileSync(startupEnv, "ROUTE_RPM=55\n", "utf8");
+      const compatProc = Bun.spawnSync(
+        [
+          "bun",
+          "-e",
+          `import { writeFileSync } from "node:fs";
+           import { reloadConfig } from "./src/config.ts";
+           writeFileSync(${JSON.stringify(envPath)}, "ROUTE_RPM=99\\n", "utf8");
+           const first = reloadConfig(${JSON.stringify(envPath)}).routeRpm;
+           writeFileSync(${JSON.stringify(envPath)}, "", "utf8");
+           const second = reloadConfig(${JSON.stringify(envPath)}).routeRpm;
+           console.log(JSON.stringify({ first, second }));`,
+        ],
+        {
+          cwd: process.cwd(),
+          env: { ...process.env, ENV_FILE: startupEnv, ROUTE_RPM: "55", PROXY_FILE: "" },
+        },
+      );
+      expect(compatProc.exitCode).toBe(0);
+      expect(JSON.parse(new TextDecoder().decode(compatProc.stdout).trim())).toEqual({
+        first: 99,
+        second: 55,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
-      if (prevRpm === undefined) delete process.env.ROUTE_RPM;
-      else process.env.ROUTE_RPM = prevRpm;
     }
 
     // Startup shell-pinned key absent from initial .env is preserved across reloadConfig()
@@ -997,6 +1211,207 @@ describe("ModelRegistry and config edge cases", () => {
     } finally {
       rmSync(subDir, { recursive: true, force: true });
     }
+  });
+
+  test("readJson cancels oversized streaming bodies without Content-Length", async () => {
+    const isolated = createApp({ ...cfgFor(mock.url, mock.modelsUrl), maxBodyBytes: 64 });
+    await isolated.ctx.registry.refresh();
+    try {
+      let pulls = 0;
+      let cancelled = false;
+      const chunk = new TextEncoder().encode("x".repeat(40));
+      const stream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          pulls++;
+          ctrl.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const res = await isolated.fetch(
+        new Request("http://local/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer test" },
+          body: stream,
+        }),
+      );
+      expect(res.status).toBe(413);
+      expect(pulls).toBeLessThanOrEqual(3);
+      expect(cancelled).toBe(true);
+    } finally {
+      isolated.close();
+    }
+  });
+
+  test("ModelRegistry.resolve rejects unknown local IDs even when defaultModel is uncached, and stop() is monotonic", async () => {
+    let hits = 0;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        hits++;
+        return Response.json({
+          data: [{ id: "catalog-free", capabilities: { input: [" text ", " image/png "] } }],
+        });
+      },
+    });
+    try {
+      const cfg: Config = {
+        ...cfgFor(mock.url, `http://127.0.0.1:${srv.port}/v1/models`),
+        defaultModel: "custom-uncached-default",
+        modelFallback: true,
+        modelMap: { "aliased-model": "missing-target" },
+      };
+      const reg = new ModelRegistry(cfg, new Logger("none"));
+      // Unknown non-foreign unmapped model must 404 even when defaultModel is not in catalog
+      expect(() => reg.resolve("unknown-local-model")).toThrow(/not in the free catalog/);
+      // Foreign or explicitly mapped models fall back to defaultModel
+      expect(reg.resolve("claude-sonnet-4-5").upstream).toBe("custom-uncached-default");
+      expect(reg.resolve("aliased-model").upstream).toBe("custom-uncached-default");
+
+      await reg.refresh();
+      expect(hits).toBe(1);
+      expect(reg.get("catalog-free")?.vision).toBe(true);
+
+      reg.stop();
+      await reg.refresh();
+      expect(hits).toBe(1);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("ConfigReloader honors ENV_FILE at startup, num() ignores whitespace, and /admin/reload returns 400 on invalid config", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-gw-boot-"));
+    const envPath = join(dir, "custom.env");
+    writeFileSync(
+      envPath,
+      [
+        "PORT=   ",
+        "ROUTE_RPM=33",
+        `PROXY_FILE=${join(dir, "missing.txt")}`,
+        "EGRESS_MODE=direct",
+      ].join("\n"),
+      "utf8",
+    );
+    try {
+      const reloader = new ConfigReloader({ envFilePath: envPath, baseEnv: {} });
+      const booted = reloader.loadStartup();
+      expect(booted.port).toBe(8787);
+      expect(booted.routeRpm).toBe(33);
+      expect(booted.egressMode).toBe("direct");
+
+      const reloadApp = createApp({ ...cfgFor(mock.url, mock.modelsUrl), adminToken: "adm" }, reloader);
+      try {
+        writeFileSync(envPath, "EGRESS_MODE=bogus\n", "utf8");
+        const badRes = await reloadApp.fetch(
+          new Request("http://local/admin/reload", {
+            method: "POST",
+            headers: { "x-admin-token": "adm" },
+          }),
+        );
+        expect(badRes.status).toBe(400);
+        const badBody = (await badRes.json()) as any;
+        expect(badBody.error.message).toContain("EGRESS_MODE");
+      } finally {
+        reloadApp.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("covers /ready, /metrics CORS restriction, /admin/probe, /admin/quotas, /v1/models/:id, and multimodal e2e", async () => {
+    const isolated = createApp({
+      ...cfgFor(mock.url, mock.modelsUrl),
+      corsOrigin: "*",
+      apiKeys: ["sk-e2e"],
+    });
+    await isolated.ctx.registry.refresh();
+    try {
+      const readyRes = await isolated.fetch(new Request("http://local/ready"));
+      expect(readyRes.status).toBe(200);
+      expect(((await readyRes.json()) as any).ready).toBe(true);
+
+      const metricsRes = await isolated.fetch(
+        new Request("http://local/metrics", { headers: { origin: "https://evil.example" } }),
+      );
+      expect(metricsRes.status).toBe(200);
+      expect(metricsRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(await metricsRes.text()).toContain("opencode_gateway_routes");
+
+      const probeRes = await isolated.fetch(
+        new Request("http://local/admin/probe", {
+          method: "POST",
+          headers: { "x-admin-token": "test-admin" },
+        }),
+      );
+      expect(probeRes.status).toBe(200);
+
+      const quotasRes = await isolated.fetch(
+        new Request("http://local/admin/quotas", { headers: { "x-admin-token": "test-admin" } }),
+      );
+      expect(quotasRes.status).toBe(200);
+      expect(((await quotasRes.json()) as any).pool).toBeTruthy();
+
+      const singleOpenAI = await isolated.fetch(
+        new Request("http://local/v1/models/mock-free", { headers: { "x-api-key": "sk-e2e" } }),
+      );
+      expect(singleOpenAI.status).toBe(200);
+      const mOpenAI = (await singleOpenAI.json()) as any;
+      expect(mOpenAI.type).toBe("chat");
+      expect(mOpenAI.capabilities.input).toEqual(["text", "image"]);
+
+      const singleAnth = await isolated.fetch(
+        new Request("http://local/v1/models/mock-free", {
+          headers: { "x-api-key": "sk-e2e", "anthropic-version": "2023-06-01" },
+        }),
+      );
+      expect(singleAnth.status).toBe(200);
+      const mAnth = (await singleAnth.json()) as any;
+      expect(mAnth.type).toBe("model");
+      expect(typeof mAnth.created_at).toBe("string");
+
+      const imgRes = await isolated.fetch(
+        new Request("http://local/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer sk-e2e" },
+          body: JSON.stringify({
+            model: "mock-free",
+            input: [
+              {
+                role: "user",
+                content: [
+                  { type: "input_text", text: "describe" },
+                  { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+                ],
+              },
+            ],
+          }),
+        }),
+      );
+      expect(imgRes.status).toBe(200);
+      expect(JSON.stringify(mock.bodies.at(-1)?.messages)).toContain("data:image/png;base64,AAAA");
+    } finally {
+      isolated.close();
+    }
+  });
+
+  test("raceWithAbort cleans timers and aborts on parentSignal", async () => {
+    const parent = new AbortController();
+    setTimeout(() => parent.abort(new Error("parent cancelled")), 15);
+    await expect(
+      raceWithAbort(
+        (sig) =>
+          new Promise((_, reject) => {
+            sig.addEventListener("abort", () => reject(sig.reason), { once: true });
+          }),
+        5000,
+        "timed out",
+        parent.signal,
+      ),
+    ).rejects.toThrow(/parent cancelled/);
   });
 });
 

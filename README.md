@@ -75,7 +75,7 @@ OpenAI SDK / Codex / Cursor          Anthropic SDK / Claude Code
 請求流程：
 
 1. 解析 OpenAI / Anthropic 請求，轉成 Chat Completions messages、tools、tool_choice。
-2. 注入 OpenCode CLI 的 `<env>` 區塊與五個 core tools（`shell`、`edit`、`glob`、`grep`、`read`）。
+2. 依請求標頭（`x-gateway-platform`、`x-gateway-workdir`、`x-stainless-os`、`sec-ch-ua-platform`）動態對齊客戶端真實平台，產生無跨平台污染的 `<env>` 與對應的 `shell` 工具描述（客戶端已自帶 `<env>` 時原樣透傳；付費 key 可設 `INJECT_ENV_BLOCK=0`、`INJECT_CORE_TOOLS=0` 完全關閉）。
 3. 以 `Authorization: Bearer public`、`opencode/latest/<version>/cli`、`x-opencode-*` 標頭送出；上游一律 `stream: true`。
 4. egress pool 依 session affinity 選一個出口；同一個 session 不會中途換 IP。
 5. 把上游 SSE 即時翻譯成 Responses / Anthropic 的 SSE 事件。
@@ -155,11 +155,11 @@ mkdir -p config
 cp proxies.example.txt config/proxies.txt
 cp .env.example config/.env
 # 在 config/.env 設定 API_KEYS（Docker 會綁 0.0.0.0，不能留空）與 ADMIN_TOKEN
-cp config/.env .env   # 供 docker compose env_file 啟動載入；config/.env 供 /admin/reload 熱重載
+# 若收緊 config 權限，請確保容器內的 uid 1000（bun）可讀（例如 chgrp 1000 config/* && chmod 640 config/*）
 docker compose up -d --build
 ```
 
-Docker 容器以 non-root 執行，只有 `/data` 可寫；`HOST=0.0.0.0` 時如果 `API_KEYS` 為空，`/v1/*` 會全部回 401（避免變成公開 relay）。
+Docker 容器以 non-root（uid 1000 `bun`）執行，`/data` 預設使用具名 volume `gateway_data`（自動繼承 `bun:bun` 權限），`/config` 唯讀掛載供啟動載入與 `/admin/reload` 熱重載（單一來源 `./config/.env`，不需另複製 `./.env`）。若改用 host bind mount `./data:/data`，請先執行 `mkdir -p data && chown 1000:1000 data`。`HOST=0.0.0.0` 時如果 `API_KEYS` 為空，`/v1/*` 會全部回 401（避免變成公開 relay）。
 
 ---
 
@@ -290,7 +290,7 @@ OpenCode 免費層的計數器是 **exit IP + UTC 日期**（IPv6 取 `/64`）�
 
 Gateway 已內建：
 
-- 重現 OpenCode CLI 2.4.3 的標頭、session ID 格式、project hash、core tools、`<env>` 區塊、`stream: true`。
+- 重現 OpenCode CLI 2.4.3 的標頭、session ID 格式、project hash、`stream: true`，並依請求標頭動態對齊 `<env>` 與 core tools 的平台（Windows / macOS / Linux / 中性預設），避免寫死單一 OS 污染上下文。
 - 用 Bun 發請求（TLS/HTTP 指紋與 OpenCode 的 Bun runtime 一致；Node/curl 容易不同）。
 - session 黏 IP、同國、序列化；不因單次 429 就把會話跳去別的國家。
 - RPM / 併發 / 最小間隔；新 IP 不會被瞬間打滿，不設本地硬性每日上限（以上游實際 429 為準）。
@@ -354,7 +354,7 @@ src/
   index.ts               Bun.serve 入口與 graceful shutdown
   context.ts             AppContext 與 requestId
   config.ts              .env 解析、熱重載與設定載入
-  identity.ts            CLI fingerprint、core tools、<env>
+  identity.ts            CLI 標頭 fingerprint、逐請求多平台 <env> 與 core tools
   models.ts              免費模型目錄與別名
   store.ts               SQLite：session/response/affinity/quota
   admin-ui.ts            /admin / /console 網頁管理台
@@ -397,7 +397,7 @@ bunx tsc --noEmit
 
 `bun test` 使用本機 mock upstream，不會消耗真實 quota；它會驗證：
 
-- CLI fingerprint gate（UA、session、project、core tools、`<env>`、`stream`）。
+- CLI fingerprint gate（UA、session、project、逐請求多平台 `<env>`/core tools、`stream`）與假性午夜 gate-429 保護。
 - Responses 非串流/串流、`previous_response_id`、function call、background。
 - Anthropic 非串流/串流、tool use、count_tokens。
 - 429 `FreeUsageLimitError` → 429 + `Retry-After` + 停用出口。
@@ -412,7 +412,7 @@ GATEWAY_URL=http://127.0.0.1:8787 bun run sdk-smoke
 
 ## 限制與風險
 
-- **不是所有功能都能完整支援**：Responses 的內建工具（web search/file search/code interpreter/computer/image generation/MCP）、音訊、檔案、prompt caching、encrypted reasoning；Anthropic 的 server tools、MCP、container、context management、batches、原生 thinking signature、prompt caching 都無法由 Chat Completions 上游提供。詳見 [docs/FEASIBILITY.md](docs/FEASIBILITY.md)。
+- **不是所有功能都能完整支援**：Responses 的內建工具（web search/file search/code interpreter/computer/image generation/MCP）、音訊、PDF/二進位檔案（純文字與支援格式的 `data:image/*` 可內嵌；圖片需模型目錄具 vision 能力）、prompt caching、encrypted reasoning；Anthropic 的 server tools、MCP、container、context management、batches、原生 thinking signature、prompt caching 都無法由 Chat Completions 上游提供。詳見 [docs/FEASIBILITY.md](docs/FEASIBILITY.md)。
 - **免費層會變**：模型清單、每日上限、gate 規則、`Retry-After` 都可能改。`OPENCODE_VERSION` 要跟上。
 - **TLS 指紋**：請用 Bun；用 Node 或 curl 直接打上游可能得到 403/429。Gateway 本身用 Bun。
 - **Proxy 品質決定成敗**：公開/datacenter proxy 通常已被大量使用；請用專用 residential/mobile，且每個出口有獨立 IPv4 或 IPv6 `/64`。

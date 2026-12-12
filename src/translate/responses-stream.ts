@@ -174,7 +174,6 @@ interface ItemState {
 
 export class ResponsesStream {
   private seq = 0;
-  private readonly createdAt = Math.floor(Date.now() / 1000);
   private readonly items: ItemState[] = [];
   private text = "";
   private reasoning = "";
@@ -192,6 +191,7 @@ export class ResponsesStream {
     private readonly plan: ResponsesPlan,
     private readonly id: string,
     private readonly writer: SseWriter,
+    private readonly createdAt = Math.floor(Date.now() / 1000),
   ) {}
 
   private emit(type: string, fields: Record<string, unknown>): void {
