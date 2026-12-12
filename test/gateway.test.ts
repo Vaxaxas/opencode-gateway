@@ -1190,19 +1190,27 @@ describe("ModelRegistry and config edge cases", () => {
     const subEnv = join(subDir, ".env");
     try {
       writeFileSync(subEnv, "MAX_CONCURRENT_PER_ROUTE=2\n", "utf8");
+      const childEnv: Record<string, string | undefined> = { ...process.env };
+      delete childEnv.MAX_CONCURRENT_PER_ROUTE;
+      delete childEnv.ISOLATION_MODE;
+      childEnv.ENV_FILE = subEnv;
+      childEnv.ROUTE_RPM = "77";
+      childEnv.PROXY_FILE = "";
+      const configModule = join(process.cwd(), "src", "config.ts");
       const proc = Bun.spawnSync(
         [
           "bun",
           "-e",
           `import { writeFileSync } from "node:fs";
-           import { reloadConfig } from "./src/config.ts";
+           import { ConfigReloader } from ${JSON.stringify(configModule)};
+           const reloader = new ConfigReloader();
            writeFileSync(${JSON.stringify(subEnv)}, "ROUTE_RPM=10\\nMAX_CONCURRENT_PER_ROUTE=4\\n", "utf8");
-           const cfg = reloadConfig();
+           const cfg = reloader.reload();
            console.log(JSON.stringify({ rpm: cfg.routeRpm, conc: cfg.maxConcurrentPerRoute }));`,
         ],
         {
-          cwd: process.cwd(),
-          env: { ...process.env, ENV_FILE: subEnv, ROUTE_RPM: "77", PROXY_FILE: "" },
+          cwd: subDir,
+          env: childEnv,
         },
       );
       expect(proc.exitCode).toBe(0);
