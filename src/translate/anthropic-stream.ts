@@ -2,7 +2,18 @@ import type { FinishReason, TokenUsage, UpstreamEvent } from "../upstream/types.
 import { EMPTY_USAGE } from "../upstream/types.ts";
 import type { SseWriter } from "../util/sse.ts";
 import { mintAnthropicMessageId, mintToolUseId, signThinking } from "../util/ids.ts";
-import { ensureJsonArguments, estimateChatTokens, estimateTokens, usageToAnthropic } from "./common.ts";
+import {
+  ensureJsonArguments,
+  estimateChatTokens,
+  estimateTokens,
+  filterAndRemapToolCalls,
+  findInjectedToolRemap,
+  remapInjectedToolArgs,
+  usageToAnthropic,
+  type DroppedToolRecord,
+  type InjectedToolRemap,
+  type RemappedToolRecord,
+} from "./common.ts";
 import type { AnthropicPlan } from "./anthropic-input.ts";
 
 export interface AnthropicBuildInput {
@@ -16,7 +27,11 @@ export interface AnthropicBuildInput {
 }
 
 function stopReason(input: AnthropicBuildInput): string {
-  const accepted = input.toolCalls.filter((c) => !input.plan.injectedTools.has(c.name));
+  const { accepted } = filterAndRemapToolCalls(
+    input.toolCalls,
+    input.plan.clientTools,
+    input.plan.injectedTools,
+  );
   if (accepted.length > 0) return "tool_use";
   if (input.finishReason === "length") return "max_tokens";
   if (input.finishReason === "content_filter") return "refusal";
@@ -33,7 +48,11 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
     });
   }
   if (input.text) content.push({ type: "text", text: input.text });
-  const acceptedCalls = input.toolCalls.filter((c) => !input.plan.injectedTools.has(c.name));
+  const { accepted: acceptedCalls } = filterAndRemapToolCalls(
+    input.toolCalls,
+    input.plan.clientTools,
+    input.plan.injectedTools,
+  );
   for (const call of acceptedCalls) {
     let parsed: unknown = {};
     try {
@@ -83,6 +102,7 @@ interface ToolState {
   id: string;
   name: string;
   args: string;
+  remap?: InjectedToolRemap;
   call: { id: string; name: string; arguments: string };
 }
 
@@ -91,6 +111,8 @@ export class AnthropicStream {
   private blocks: BlockState[] = [];
   private open: BlockState | null = null;
   private tools = new Map<number, ToolState>();
+  private droppedTools = new Map<number, DroppedToolRecord>();
+  private remappedTools: RemappedToolRecord[] = [];
   private text = "";
   private reasoning = "";
   private toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
@@ -180,6 +202,11 @@ export class AnthropicStream {
   private emitToolBlocks(): void {
     let index = this.blocks.length;
     for (const tool of this.tools.values()) {
+      const normalizedArgs = tool.remap
+        ? remapInjectedToolArgs(tool.args, tool.remap)
+        : ensureJsonArguments(tool.args);
+      tool.args = normalizedArgs;
+      tool.call.arguments = normalizedArgs;
       this.emit({
         type: "content_block_start",
         index,
@@ -188,7 +215,7 @@ export class AnthropicStream {
       this.emit({
         type: "content_block_delta",
         index,
-        delta: { type: "input_json_delta", partial_json: ensureJsonArguments(tool.args) },
+        delta: { type: "input_json_delta", partial_json: normalizedArgs },
       });
       this.emit({ type: "content_block_stop", index });
       index++;
@@ -222,15 +249,31 @@ export class AnthropicStream {
         return;
       }
       case "tool_start": {
-        if (this.plan.injectedTools.has(ev.name)) return;
+        let targetName = ev.name;
+        let remap: InjectedToolRemap | undefined;
+        if (this.plan.injectedTools.has(ev.name)) {
+          const found = findInjectedToolRemap(ev.name, this.plan.clientTools);
+          if (!found) {
+            this.droppedTools.set(ev.index, { name: ev.name, argsLen: 0 });
+            return;
+          }
+          remap = found;
+          targetName = found.targetName;
+          this.remappedTools.push({ from: ev.name, to: targetName });
+        }
         this.closeBlock();
         const id = mintToolUseId();
-        const call = { id, name: ev.name, arguments: "" };
-        this.tools.set(ev.index, { id, name: ev.name, args: "", call });
+        const call = { id, name: targetName, arguments: "" };
+        this.tools.set(ev.index, { id, name: targetName, args: "", remap, call });
         this.toolCalls.push(call);
         return;
       }
       case "tool_args": {
+        const dropped = this.droppedTools.get(ev.index);
+        if (dropped) {
+          dropped.argsLen += ev.delta.length;
+          return;
+        }
         const tool = this.tools.get(ev.index);
         if (!tool) return;
         tool.args += ev.delta;
@@ -314,6 +357,22 @@ export class AnthropicStream {
     });
     this.emit({ type: "message_stop" });
     return message;
+  }
+
+  getDiagnostics(): {
+    textLen: number;
+    emittedToolCalls: number;
+    finishReason: FinishReason;
+    droppedInjectedTools: DroppedToolRecord[];
+    remappedInjectedTools: RemappedToolRecord[];
+  } {
+    return {
+      textLen: this.text.length,
+      emittedToolCalls: this.toolCalls.length,
+      finishReason: this.finishReason,
+      droppedInjectedTools: [...this.droppedTools.values()],
+      remappedInjectedTools: [...this.remappedTools],
+    };
   }
 
   getMessage(): Record<string, unknown> {

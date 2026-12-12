@@ -1,7 +1,17 @@
 import type { FinishReason, TokenUsage, UpstreamEvent } from "../upstream/types.ts";
 import { EMPTY_USAGE } from "../upstream/types.ts";
 import { mintReasoningItemId, mintResponseItemId } from "../util/ids.ts";
-import { estimateChatTokens, estimateTokens, usageToOpenAI } from "./common.ts";
+import {
+  estimateChatTokens,
+  estimateTokens,
+  filterAndRemapToolCalls,
+  findInjectedToolRemap,
+  remapInjectedToolArgs,
+  usageToOpenAI,
+  type DroppedToolRecord,
+  type InjectedToolRemap,
+  type RemappedToolRecord,
+} from "./common.ts";
 import type { SseWriter } from "../util/sse.ts";
 import type { ResponsesPlan } from "./responses-input.ts";
 
@@ -98,7 +108,11 @@ export function buildOutputItems(input: ResponseBuildInput): unknown[] {
       status: "completed",
     });
   }
-  const acceptedCalls = input.toolCalls.filter((call) => !input.plan.injectedTools.has(call.name));
+  const { accepted: acceptedCalls } = filterAndRemapToolCalls(
+    input.toolCalls,
+    input.plan.clientTools,
+    input.plan.injectedTools,
+  );
   for (const call of acceptedCalls.slice(0, input.plan.maxToolCalls ?? undefined)) {
     const custom = input.plan.customTools.has(call.name);
     if (custom) {
@@ -132,9 +146,11 @@ export function buildResponse(input: ResponseBuildInput): Record<string, unknown
     .filter((item: any) => item.type === "message")
     .flatMap((item: any) => item.content.map((c: any) => c.text))
     .join("");
-  const acceptedCalls = input.toolCalls
-    .filter((call) => !input.plan.injectedTools.has(call.name))
-    .slice(0, input.plan.maxToolCalls ?? undefined);
+  const acceptedCalls = filterAndRemapToolCalls(
+    input.toolCalls,
+    input.plan.clientTools,
+    input.plan.injectedTools,
+  ).accepted.slice(0, input.plan.maxToolCalls ?? undefined);
   const toolTokens = acceptedCalls.reduce((n, c) => n + estimateTokens(c.arguments), 0);
   const estInput = estimateChatTokens(input.plan.messages, input.plan.clientTools);
   const estOutput = estimateTokens(input.text) + estimateTokens(input.reasoning) + toolTokens;
@@ -169,6 +185,7 @@ interface ItemState {
   itemId: string;
   callId?: string;
   name?: string;
+  remap?: InjectedToolRemap;
   closed: boolean;
 }
 
@@ -183,6 +200,8 @@ export class ResponsesStream {
   private openMessage: ItemState | null = null;
   private openReasoning: ItemState | null = null;
   private openTools = new Map<number, ItemState>();
+  private droppedTools = new Map<number, DroppedToolRecord>();
+  private remappedTools: RemappedToolRecord[] = [];
   private started = false;
   private failed = false;
   private errorMessage: string | null = null;
@@ -279,7 +298,19 @@ export class ResponsesStream {
     if (!item || item.closed) return;
     item.closed = true;
     if (item.kind === "function") {
-      const normalizedArgs = item.text.trim() || "{}";
+      const normalizedArgs = item.remap
+        ? remapInjectedToolArgs(item.text, item.remap)
+        : (item.text.trim() || "{}");
+      if (item.remap) {
+        item.text = normalizedArgs;
+        const call = this.toolCalls.find((c) => c.id === item.callId);
+        if (call) call.arguments = normalizedArgs;
+        this.emit("response.function_call_arguments.delta", {
+          item_id: item.itemId,
+          output_index: item.index,
+          delta: normalizedArgs,
+        });
+      }
       this.emit("response.function_call_arguments.done", {
         item_id: item.itemId,
         output_index: item.index,
@@ -404,11 +435,22 @@ export class ResponsesStream {
         return;
       }
       case "tool_start": {
-        if (this.plan.injectedTools.has(ev.name)) return;
+        let targetName = ev.name;
+        let remap: InjectedToolRemap | undefined;
+        if (this.plan.injectedTools.has(ev.name)) {
+          const found = findInjectedToolRemap(ev.name, this.plan.clientTools);
+          if (!found) {
+            this.droppedTools.set(ev.index, { name: ev.name, argsLen: 0 });
+            return;
+          }
+          remap = found;
+          targetName = found.targetName;
+          this.remappedTools.push({ from: ev.name, to: targetName });
+        }
         this.closeReasoning();
         this.closeMessage();
         if ((this.plan.maxToolCalls ?? Infinity) <= this.toolCalls.length) return;
-        const custom = this.plan.customTools.has(ev.name);
+        const custom = this.plan.customTools.has(targetName);
         const index = this.items.length;
         const item: ItemState = {
           kind: custom ? "custom" : "function",
@@ -417,21 +459,22 @@ export class ResponsesStream {
           text: "",
           itemId: mintResponseItemId(custom ? "ctc" : "fc"),
           callId: ev.id,
-          name: ev.name,
+          name: targetName,
+          remap,
           closed: false,
         };
         this.items.push(item);
         this.openTools.set(ev.index, item);
-        this.toolCalls.push({ id: ev.id, name: ev.name, arguments: "" });
+        this.toolCalls.push({ id: ev.id, name: targetName, arguments: "" });
         this.emit("response.output_item.added", {
           output_index: index,
           item: custom
-            ? { id: item.itemId, type: "custom_tool_call", call_id: ev.id, name: ev.name, input: "", status: "in_progress" }
+            ? { id: item.itemId, type: "custom_tool_call", call_id: ev.id, name: targetName, input: "", status: "in_progress" }
             : {
                 id: item.itemId,
                 type: "function_call",
                 call_id: ev.id,
-                name: ev.name,
+                name: targetName,
                 arguments: "",
                 status: "in_progress",
               },
@@ -439,12 +482,17 @@ export class ResponsesStream {
         return;
       }
       case "tool_args": {
+        const dropped = this.droppedTools.get(ev.index);
+        if (dropped) {
+          dropped.argsLen += ev.delta.length;
+          return;
+        }
         const item = this.openTools.get(ev.index);
         if (!item) return;
         item.text += ev.delta;
         const call = this.toolCalls.find((c) => c.id === item.callId);
         if (call) call.arguments += ev.delta;
-        if (item.kind !== "custom") {
+        if (item.kind !== "custom" && !item.remap) {
           this.emit("response.function_call_arguments.delta", {
             item_id: item.itemId,
             output_index: item.index,
@@ -578,6 +626,8 @@ export class ResponsesStream {
     toolCalls: Array<{ id: string; name: string; arguments: string }>;
     usage: TokenUsage;
     finishReason: FinishReason;
+    droppedInjectedTools: DroppedToolRecord[];
+    remappedInjectedTools: RemappedToolRecord[];
   } {
     return {
       text: this.text,
@@ -585,6 +635,8 @@ export class ResponsesStream {
       toolCalls: this.toolCalls,
       usage: this.usage,
       finishReason: this.finishReason,
+      droppedInjectedTools: [...this.droppedTools.values()],
+      remappedInjectedTools: [...this.remappedTools],
     };
   }
 }

@@ -10,9 +10,12 @@ import {
   decodeBase64Text,
   estimateChatTokens,
   extractToolOutput,
+  filterAndRemapToolCalls,
+  findInjectedToolRemap,
   firstUserText,
   isSupportedImageMime,
   normalizeImagePart,
+  remapInjectedToolArgs,
   SUPPORTED_IMAGE_MIMES,
   trimMessages,
 } from "../src/translate/common.ts";
@@ -1041,5 +1044,128 @@ describe("translation & SSE regression fixes", () => {
         { model: "mock", max_tokens: 64, messages: [{ role: "user", content: "hi" }], stream: true },
       ),
     ).rejects.toThrow("first frame err");
+  });
+
+  test("remaps injected shell tool to schema-compatible client bash and records dropped injected tools", () => {
+    const piBash = {
+      type: "function" as const,
+      function: {
+        name: "bash",
+        description: "Run bash command",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string" },
+            timeout: { type: "number", description: "Timeout in seconds" },
+          },
+          required: ["command"],
+        },
+      },
+    };
+    const remap = findInjectedToolRemap("shell", [piBash]);
+    expect(remap).toBeTruthy();
+    expect(remap!.targetName).toBe("bash");
+    expect(remap!.timeoutInSeconds).toBe(true);
+    expect(
+      JSON.parse(
+        remapInjectedToolArgs(
+          JSON.stringify({ command: "ls -la", workdir: "/tmp", timeout: 30_000, background: true }),
+          remap!,
+        ),
+      ),
+    ).toEqual({ command: "ls -la", timeout: 30 });
+
+    // Refuses to remap when client bash requires an extra unknown parameter or lacks command/cmd.
+    const incompatibleBash = {
+      type: "function" as const,
+      function: {
+        name: "bash",
+        parameters: {
+          type: "object",
+          properties: { command: { type: "string" }, sandbox_id: { type: "string" } },
+          required: ["command", "sandbox_id"],
+        },
+      },
+    };
+    expect(findInjectedToolRemap("shell", [incompatibleBash])).toBeNull();
+    expect(findInjectedToolRemap("grep", [piBash])).toBeNull();
+
+    // Streaming ResponsesStream remaps shell->bash cleanly and tracks dropped grep.
+    const plan = prepareResponses(
+      {
+        model: "mock",
+        input: "check files",
+        stream: true,
+        tools: [{ type: "function", name: "bash", parameters: piBash.function.parameters }],
+      },
+      { cfg: { ...cfg, injectCoreTools: true }, registry: visionRegistry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+    const sent: Array<{ event?: string; data: any }> = [];
+    const writer = { send: (data: any, event?: string) => sent.push({ event, data }), raw: () => {}, close: () => {}, closed: false };
+    const stream = new ResponsesStream(plan, "resp_remap", writer as any, 1700000000);
+    stream.start();
+    stream.onEvent({ type: "text", text: "Checking..." });
+    stream.onEvent({ type: "tool_start", index: 0, id: "call_sh", name: "shell" });
+    stream.onEvent({ type: "tool_args", index: 0, delta: '{"command":"pwd","workdir":"/x","timeout":45000}' });
+    stream.onEvent({ type: "tool_end", index: 0 });
+    stream.onEvent({ type: "tool_start", index: 1, id: "call_gr", name: "grep" });
+    stream.onEvent({ type: "tool_args", index: 1, delta: '{"pattern":"foo"}' });
+    stream.onEvent({ type: "tool_end", index: 1 });
+    stream.onEvent({ type: "finish", reason: "tool_calls" });
+    const finalResp = stream.finish() as any;
+
+    const fnItems = (finalResp.output as any[]).filter((i) => i.type === "function_call");
+    expect(fnItems).toHaveLength(1);
+    expect(fnItems[0].name).toBe("bash");
+    expect(JSON.parse(fnItems[0].arguments)).toEqual({ command: "pwd", timeout: 45 });
+    const deltas = sent.filter((s) => s.event === "response.function_call_arguments.delta");
+    expect(deltas).toHaveLength(1);
+    expect(JSON.parse(deltas[0]!.data.delta)).toEqual({ command: "pwd", timeout: 45 });
+
+    const diag = stream.getResult();
+    expect(diag.remappedInjectedTools).toEqual([{ from: "shell", to: "bash" }]);
+    expect(diag.droppedInjectedTools).toEqual([{ name: "grep", argsLen: 17 }]);
+
+    // Streaming AnthropicStream remaps shell->bash and tracks dropped glob.
+    const msgPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        stream: true,
+        messages: [{ role: "user", content: "check" }],
+        tools: [{ name: "bash", input_schema: piBash.function.parameters }],
+      },
+      { cfg: { ...cfg, injectCoreTools: true }, registry: visionRegistry, apiKey: "k" },
+    );
+    const aSent: any[] = [];
+    const aWriter = { send: (data: any) => aSent.push(data), raw: () => {}, close: () => {}, closed: false };
+    const aStream = new AnthropicStream(msgPlan, aWriter as any);
+    aStream.start();
+    aStream.onEvent({ type: "tool_start", index: 0, id: "call_sh2", name: "shell" });
+    aStream.onEvent({ type: "tool_args", index: 0, delta: '{"command":"uname -a","background":false}' });
+    aStream.onEvent({ type: "tool_start", index: 1, id: "call_gl", name: "glob" });
+    aStream.onEvent({ type: "tool_args", index: 1, delta: '{"pattern":"*.ts"}' });
+    aStream.onEvent({ type: "finish", reason: "tool_calls" });
+    const aMsg = aStream.finish() as any;
+    expect(aMsg.stop_reason).toBe("tool_use");
+    const toolUse = (aMsg.content as any[]).filter((b) => b.type === "tool_use");
+    expect(toolUse).toHaveLength(1);
+    expect(toolUse[0].name).toBe("bash");
+    expect(toolUse[0].input).toEqual({ command: "uname -a" });
+    expect(aStream.getDiagnostics().remappedInjectedTools).toEqual([{ from: "shell", to: "bash" }]);
+    expect(aStream.getDiagnostics().droppedInjectedTools).toEqual([{ name: "glob", argsLen: 18 }]);
+
+    // Non-streaming filterAndRemapToolCalls matches streaming behavior.
+    const nonStream = filterAndRemapToolCalls(
+      [
+        { id: "c1", name: "shell", arguments: '{"command":"echo hi","workdir":"/z"}' },
+        { id: "c2", name: "glob", arguments: '{"pattern":"*"}' },
+      ],
+      [piBash],
+      new Set(["shell", "glob"]),
+    );
+    expect(nonStream.accepted).toEqual([{ id: "c1", name: "bash", arguments: '{"command":"echo hi"}' }]);
+    expect(nonStream.remapped).toEqual([{ from: "shell", to: "bash" }]);
+    expect(nonStream.dropped).toEqual([{ name: "glob", argsLen: 15 }]);
   });
 });

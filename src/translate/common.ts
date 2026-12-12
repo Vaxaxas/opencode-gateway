@@ -415,6 +415,128 @@ export function ensureJsonArguments(value: string): string {
   }
 }
 
+export interface InjectedToolRemap {
+  fromName: string;
+  targetName: string;
+  commandKey: string;
+  allowedProps: Set<string>;
+  timeoutInSeconds: boolean;
+}
+
+export interface DroppedToolRecord {
+  name: string;
+  argsLen: number;
+}
+
+export interface RemappedToolRecord {
+  from: string;
+  to: string;
+}
+
+/**
+ * When the model calls an injected OpenCode core tool (currently `shell`)
+ * instead of an equivalent client tool (`bash`), check whether the client's
+ * `bash` JSON schema safely accepts a `command`/`cmd` string with no other
+ * unsatisfiable required parameters. Never remap if the target schema does not
+ * match cleanly.
+ */
+export function findInjectedToolRemap(
+  injectedName: string,
+  clientTools: ChatTool[],
+): InjectedToolRemap | null {
+  if (injectedName !== "shell") return null;
+  const bashTool = clientTools.find((t) => t.function.name === "bash");
+  if (!bashTool) return null;
+  const params = asRecord(bashTool.function.parameters);
+  const props = asRecord(params?.properties);
+  if (!props) return null;
+
+  const pickStringKey = (key: string): boolean => {
+    const prop = asRecord(props[key]);
+    if (!prop) return false;
+    return prop.type === undefined || prop.type === "string";
+  };
+  const commandKey = pickStringKey("command") ? "command" : pickStringKey("cmd") ? "cmd" : null;
+  if (!commandKey) return null;
+
+  const required = Array.isArray(params?.required) ? params.required.map(String) : [];
+  if (required.some((k) => k !== commandKey)) return null;
+
+  const timeoutProp = asRecord(props.timeout);
+  const timeoutDesc = String(timeoutProp?.description ?? "");
+  const timeoutInSeconds = /second/i.test(timeoutDesc) && !/milli/i.test(timeoutDesc);
+
+  return {
+    fromName: injectedName,
+    targetName: bashTool.function.name,
+    commandKey,
+    allowedProps: new Set(Object.keys(props)),
+    timeoutInSeconds,
+  };
+}
+
+/** Filter and adapt arguments from an injected `shell` call to a client `bash` schema. */
+export function remapInjectedToolArgs(rawArgs: string, remap: InjectedToolRemap): string {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) return "{}";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return ensureJsonArguments(rawArgs);
+  }
+  const obj = asRecord(parsed);
+  if (!obj) return ensureJsonArguments(rawArgs);
+
+  const out: Record<string, unknown> = {};
+  if (typeof obj.command === "string") {
+    out[remap.commandKey] = obj.command;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "command" || k === remap.commandKey) continue;
+    if (!remap.allowedProps.has(k)) continue;
+    if (k === "timeout" && typeof v === "number" && Number.isFinite(v) && remap.timeoutInSeconds && v >= 1000) {
+      out[k] = Math.max(1, Math.round(v / 1000));
+    } else {
+      out[k] = v;
+    }
+  }
+  return JSON.stringify(out);
+}
+
+/** Apply injected-tool filtering and schema-validated remapping consistently for non-streaming/storage paths. */
+export function filterAndRemapToolCalls(
+  toolCalls: Array<{ id: string; name: string; arguments: string }>,
+  clientTools: ChatTool[],
+  injectedTools: Set<string>,
+): {
+  accepted: Array<{ id: string; name: string; arguments: string }>;
+  remapped: RemappedToolRecord[];
+  dropped: DroppedToolRecord[];
+} {
+  const accepted: Array<{ id: string; name: string; arguments: string }> = [];
+  const remapped: RemappedToolRecord[] = [];
+  const dropped: DroppedToolRecord[] = [];
+  for (const call of toolCalls) {
+    if (!injectedTools.has(call.name)) {
+      accepted.push(call);
+      continue;
+    }
+    const remap = findInjectedToolRemap(call.name, clientTools);
+    if (remap) {
+      remapped.push({ from: call.name, to: remap.targetName });
+      accepted.push({
+        id: call.id,
+        name: remap.targetName,
+        arguments: remapInjectedToolArgs(call.arguments, remap),
+      });
+    } else {
+      dropped.push({ name: call.name, argsLen: call.arguments.length });
+    }
+  }
+  return { accepted, remapped, dropped };
+}
+
 export function usageToOpenAI(usage: TokenUsage): Record<string, unknown> {
   return {
     input_tokens: usage.inputTokens,

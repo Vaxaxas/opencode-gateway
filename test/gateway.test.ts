@@ -344,6 +344,29 @@ describe("OpenAI Responses", () => {
       (m) => m.role === "assistant" && (m.tool_calls?.length ?? 0) > 0,
     );
     expect(orphanCalls).toEqual([]);
+
+    // When client declares a compatible `bash` tool, an accidental injected `shell` call remaps to `bash` instead of stalling.
+    const remappedRes = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "phantom",
+      tools: [
+        {
+          type: "function",
+          name: "bash",
+          description: "Run bash command",
+          parameters: {
+            type: "object",
+            properties: { command: { type: "string" } },
+            required: ["command"],
+          },
+        },
+      ],
+    });
+    expect(remappedRes.status).toBe(200);
+    const remappedBody = (await remappedRes.json()) as any;
+    const bashCall = remappedBody.output.find((i: any) => i.type === "function_call");
+    expect(bashCall).toBeTruthy();
+    expect(bashCall.name).toBe("bash");
   });
 
   test("background response", async () => {

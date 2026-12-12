@@ -2,7 +2,7 @@ import type { AppContext } from "../context.ts";
 import { explicitSession, requestId, trackInflight } from "../context.ts";
 import { mintResponseId } from "../util/ids.ts";
 import { badRequest, notFound, toGatewayError } from "../util/errors.ts";
-import { compactHistoryImages, estimateChatTokens } from "../translate/common.ts";
+import { compactHistoryImages, estimateChatTokens, filterAndRemapToolCalls } from "../translate/common.ts";
 import { buildResponse, createResponseEnvelope, prepareResponses, ResponsesStream } from "../translate/responses.ts";
 import type { ResponsesPlan } from "../translate/responses.ts";
 import { buildResponsesChat } from "../translate/upstream.ts";
@@ -51,7 +51,11 @@ function persist(
   // client-visible conversation. Keeping them in the stored context would
   // replay an assistant tool_call with no matching tool result on the next
   // previous_response_id turn.
-  const visibleCalls = result.toolCalls.filter((call) => !plan.injectedTools.has(call.name));
+  const { accepted: visibleCalls } = filterAndRemapToolCalls(
+    result.toolCalls,
+    plan.clientTools,
+    plan.injectedTools,
+  );
   const assistant =
     result.text || visibleCalls.length > 0
       ? assistantContext({ text: result.text, toolCalls: visibleCalls })
@@ -105,6 +109,41 @@ async function execute(
     meta,
     allowQuotaFailover: fixed?.allowQuotaFailover ?? ctx.cfg.quotaFailover,
   });
+  const { accepted, remapped, dropped } = filterAndRemapToolCalls(
+    result.toolCalls,
+    plan.clientTools,
+    plan.injectedTools,
+  );
+  if (dropped.length > 0) {
+    ctx.log.warn("dropped injected core tool call(s)", {
+      endpoint: "responses",
+      session: plan.sessionKey,
+      route: resolvedMeta.routeId,
+      dropped,
+      remapped,
+      emittedToolCalls: accepted.length,
+      textLen: result.text.length,
+      finishReason: result.finishReason,
+      tokensIn: result.usage.inputTokens,
+      tokensOut: result.usage.outputTokens,
+    });
+  } else if (remapped.length > 0) {
+    ctx.log.info("remapped injected core tool call(s) to client tool", {
+      endpoint: "responses",
+      session: plan.sessionKey,
+      route: resolvedMeta.routeId,
+      remapped,
+      emittedToolCalls: accepted.length,
+    });
+  } else if (result.finishReason === "tool_calls" && accepted.length === 0) {
+    ctx.log.warn("upstream finished with tool_calls but 0 client tool calls emitted", {
+      endpoint: "responses",
+      session: plan.sessionKey,
+      route: resolvedMeta.routeId,
+      textLen: result.text.length,
+      tokensOut: result.usage.outputTokens,
+    });
+  }
   const response = buildResponse({
     plan,
     id,
@@ -254,12 +293,42 @@ export async function handleResponses(req: Request, ctx: AppContext, body: Recor
       body: buildResponsesChat(plan, ctx.cfg),
       reqSignal: req.signal,
       createAdapter: (writer) => new ResponsesStream(plan, id, writer, createdAt),
-      onComplete: (adapter) => {
+      onComplete: (adapter, meta) => {
         const response = adapter.finish();
         const result = adapter.getResult();
         const respUsage = response.usage as Record<string, number> | undefined;
         const tokensIn = result.usage.inputTokens || Number(respUsage?.input_tokens ?? 0);
         const tokensOut = result.usage.outputTokens || Number(respUsage?.output_tokens ?? 0);
+        if (result.droppedInjectedTools.length > 0) {
+          ctx.log.warn("dropped injected core tool call(s)", {
+            endpoint: "responses.stream",
+            session: plan.sessionKey,
+            route: meta.routeId,
+            dropped: result.droppedInjectedTools,
+            remapped: result.remappedInjectedTools,
+            emittedToolCalls: result.toolCalls.length,
+            textLen: result.text.length,
+            finishReason: result.finishReason,
+            tokensIn,
+            tokensOut,
+          });
+        } else if (result.remappedInjectedTools.length > 0) {
+          ctx.log.info("remapped injected core tool call(s) to client tool", {
+            endpoint: "responses.stream",
+            session: plan.sessionKey,
+            route: meta.routeId,
+            remapped: result.remappedInjectedTools,
+            emittedToolCalls: result.toolCalls.length,
+          });
+        } else if (result.finishReason === "tool_calls" && result.toolCalls.length === 0) {
+          ctx.log.warn("upstream finished with tool_calls but 0 client tool calls emitted", {
+            endpoint: "responses.stream",
+            session: plan.sessionKey,
+            route: meta.routeId,
+            textLen: result.text.length,
+            tokensOut,
+          });
+        }
         persist(
           ctx,
           plan,
