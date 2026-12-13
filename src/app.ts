@@ -399,16 +399,16 @@ export class App {
         const id = decodeId(responseMatch[1]!);
         const action = responseMatch[2];
         if (action === "input_items" && req.method === "GET") {
-          return this.withCors(req, await handleInputItems(id, this.ctx));
+          return this.withCors(req, await handleInputItems(req, id, this.ctx));
         }
         if (action === "cancel" && req.method === "POST") {
-          return this.withCors(req, await handleCancelResponse(id, this.ctx));
+          return this.withCors(req, await handleCancelResponse(req, id, this.ctx));
         }
         if (!action && req.method === "GET") {
-          return this.withCors(req, await handleGetResponse(id, this.ctx));
+          return this.withCors(req, await handleGetResponse(req, id, this.ctx));
         }
         if (!action && req.method === "DELETE") {
-          return this.withCors(req, await handleDeleteResponse(id, this.ctx));
+          return this.withCors(req, await handleDeleteResponse(req, id, this.ctx));
         }
       }
 

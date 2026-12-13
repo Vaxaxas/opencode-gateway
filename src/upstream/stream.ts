@@ -127,6 +127,14 @@ export async function* parseChatStream(
   let sawFinish = false;
   let emittedToolCount = 0;
   const tools = new Map<number, ToolState>();
+  const wireToLogical = new Map<number, number>();
+  const idToLogical = new Map<string, number>();
+  let nextLogicalIndex = 0;
+  const allocateLogicalIndex = (preferred: number): number => {
+    const idx = !tools.has(preferred) ? preferred : nextLogicalIndex;
+    nextLogicalIndex = Math.max(nextLogicalIndex, idx + 1);
+    return idx;
+  };
 
   for await (const wire of readSse(response.body, opts)) {
     if (wire.data === "[DONE]") {
@@ -173,11 +181,42 @@ export async function* parseChatStream(
           const tc = asRecord(raw);
           if (!tc) continue;
           const rawIndex = Number(tc.index ?? 0);
-          const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0;
+          const wireIndex = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0;
           const fn = asRecord(tc.function) ?? {};
-          let state = tools.get(index);
           const hasExplicitId = typeof tc.id === "string" && tc.id.length > 0;
           const name = typeof fn.name === "string" ? fn.name : "";
+
+          let index: number;
+          let state: ToolState | undefined;
+          if (hasExplicitId && idToLogical.has(tc.id)) {
+            index = idToLogical.get(tc.id)!;
+            state = tools.get(index);
+          } else {
+            const mapped = wireToLogical.get(wireIndex);
+            const existing = mapped !== undefined ? tools.get(mapped) : undefined;
+            if (hasExplicitId) {
+              if (existing && !existing.started && existing.syntheticId) {
+                index = mapped!;
+                state = existing;
+                state.id = tc.id;
+                state.syntheticId = false;
+                idToLogical.set(tc.id, index);
+              } else if (!existing) {
+                index = allocateLogicalIndex(wireIndex);
+              } else {
+                // Upstream reused a wire index (or omitted `index`) for a new
+                // tool call with a distinct id. Allocate a new logical slot so
+                // neither tool_start nor arguments collide with the prior call.
+                index = nextLogicalIndex++;
+              }
+            } else if (existing) {
+              index = mapped!;
+              state = existing;
+            } else {
+              index = allocateLogicalIndex(wireIndex);
+            }
+          }
+
           if (!state) {
             state = {
               id: hasExplicitId ? tc.id : mintCallId(),
@@ -187,13 +226,12 @@ export async function* parseChatStream(
               pendingArgs: "",
             };
             tools.set(index, state);
-          } else {
-            if (hasExplicitId && !state.started && state.syntheticId) {
-              state.id = tc.id;
-              state.syntheticId = false;
-            }
-            if (name) state.name = name;
+            wireToLogical.set(wireIndex, index);
+            if (hasExplicitId) idToLogical.set(tc.id, index);
+          } else if (name && !state.started) {
+            state.name = name;
           }
+
           if (!state.started && state.name) {
             state.started = true;
             emittedToolCount++;
@@ -247,7 +285,11 @@ export async function* parseChatStream(
 export function* parseChatCompletion(json: Record<string, any>): Generator<UpstreamEvent> {
   if (json.error) {
     const err = asRecord(json.error);
-    yield { type: "error", message: String(err?.message ?? json.error) };
+    yield {
+      type: "error",
+      message: String(err?.message ?? json.error),
+      status: Number(err?.status ?? 0) || undefined,
+    };
     return;
   }
   if (!Array.isArray(json.choices) || json.choices.length === 0) {
@@ -287,6 +329,7 @@ export function collectEvents(events: Iterable<UpstreamEvent>): {
   finishReason: FinishReason;
   usage: TokenUsage;
   error?: string;
+  errorStatus?: number;
 } {
   let text = "";
   let reasoning = "";
@@ -294,6 +337,7 @@ export function collectEvents(events: Iterable<UpstreamEvent>): {
   let finishReason: FinishReason = null;
   let usage: TokenUsage = { ...EMPTY_USAGE };
   let error: string | undefined;
+  let errorStatus: number | undefined;
 
   for (const ev of events) {
     switch (ev.type) {
@@ -321,6 +365,7 @@ export function collectEvents(events: Iterable<UpstreamEvent>): {
         break;
       case "error":
         error = ev.message;
+        errorStatus = ev.status;
         break;
       default:
         break;
@@ -335,5 +380,6 @@ export function collectEvents(events: Iterable<UpstreamEvent>): {
     finishReason: finishReason ?? (toolCalls.length > 0 ? "tool_calls" : "stop"),
     usage,
     error,
+    errorStatus,
   };
 }

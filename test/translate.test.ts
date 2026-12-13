@@ -8,6 +8,7 @@ import { buildAnthropicChat } from "../src/translate/upstream.ts";
 import {
   compactHistoryImages,
   decodeBase64Text,
+  deriveSessionKey,
   estimateChatTokens,
   extractToolOutput,
   filterAndRemapToolCalls,
@@ -1167,5 +1168,259 @@ describe("translation & SSE regression fixes", () => {
     expect(nonStream.accepted).toEqual([{ id: "c1", name: "bash", arguments: '{"command":"echo hi"}' }]);
     expect(nonStream.remapped).toEqual([{ from: "shell", to: "bash" }]);
     expect(nonStream.dropped).toEqual([{ name: "glob", argsLen: 15 }]);
+  });
+
+  test("preserves assistant text and tool_calls->tool adjacency in Anthropic and Responses inputs", () => {
+    // Anthropic: interleaved [text, tool_use, text, tool_use, text] followed by tool_result
+    const aPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 256,
+        messages: [
+          { role: "user", content: "run two tools" },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Step 1" },
+              { type: "tool_use", id: "toolu_1", name: "a", input: { x: 1 } },
+              { type: "text", text: "Step 2" },
+              { type: "tool_use", id: "toolu_2", name: "b", input: { y: 2 } },
+              { type: "text", text: "After" },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_1", content: "r1" },
+              { type: "tool_result", tool_use_id: "toolu_2", content: "r2" },
+            ],
+          },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(aPlan.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "tool"]);
+    expect(aPlan.messages[1]!.content).toBe("Step 1\nStep 2\nAfter");
+    expect(aPlan.messages[1]!.tool_calls?.map((c) => c.id)).toEqual(["toolu_1", "toolu_2"]);
+
+    // Responses: [function_call, assistant message, function_call_output] stays contiguous
+    const rPlan = prepareResponses(
+      {
+        model: "mock",
+        input: [
+          { type: "message", role: "user", content: "go" },
+          { type: "function_call", call_id: "call_1", name: "lookup", arguments: '{"q":"x"}' },
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "Working on it" }] },
+          { type: "function_call_output", call_id: "call_1", output: "done" },
+        ],
+      },
+      { cfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+    expect(rPlan.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
+    expect(rPlan.messages[1]!.content).toBe("Working on it");
+    expect(rPlan.messages[1]!.tool_calls?.map((c) => c.id)).toEqual(["call_1"]);
+  });
+
+  test("validates Anthropic thinking.budget_tokens before clamping max_tokens to info.output", () => {
+    const lowOutputRegistry = {
+      resolve: (id: string) => ({
+        requested: id,
+        upstream: id,
+        info: { id, name: id, context: 128_000, output: 32_000, tools: true, vision: false, reasoning: true },
+      }),
+    } as any;
+
+    const valid = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 64_000,
+        thinking: { type: "enabled", budget_tokens: 32_000 },
+        messages: [{ role: "user", content: "think hard" }],
+      },
+      { cfg, registry: lowOutputRegistry, apiKey: "k" },
+    );
+    expect(valid.maxTokens).toBe(32_000);
+    expect(valid.thinkingBudget).toBe(31_999);
+
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 10_000,
+          thinking: { type: "enabled", budget_tokens: 10_000 },
+          messages: [{ role: "user", content: "invalid" }],
+        },
+        { cfg, registry: lowOutputRegistry, apiKey: "k" },
+      ),
+    ).toThrow("budget_tokens");
+  });
+
+  test("coerces non-object Anthropic tool_use.input and emits text block when all injected tools are dropped", () => {
+    const plan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 256,
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ name: "calc", input_schema: { type: "object", properties: {} } }],
+      },
+      { cfg: { ...cfg, injectCoreTools: true }, registry, apiKey: "k" },
+    );
+
+    const nonStream = buildAnthropicMessage({
+      plan,
+      text: "",
+      reasoning: "",
+      toolCalls: [
+        { id: "toolu_null", name: "calc", arguments: "null" },
+        { id: "toolu_arr", name: "calc", arguments: "[1,2]" },
+        { id: "toolu_str", name: "calc", arguments: '"abc"' },
+      ],
+      finishReason: "tool_calls",
+      usage: { inputTokens: 1, outputTokens: 1, reasoningTokens: 0, cachedTokens: 0, totalTokens: 2 },
+      id: "msg_obj",
+    }) as any;
+    expect(nonStream.content.map((b: any) => b.input)).toEqual([
+      { input: null },
+      { input: [1, 2] },
+      { input: "abc" },
+    ]);
+
+    // Streaming: non-object tool args wrapped to object
+    const sent1: any[] = [];
+    const s1 = new AnthropicStream(plan, { send: (d: any) => sent1.push(d) } as any);
+    s1.start();
+    s1.onEvent({ type: "tool_start", index: 0, id: "call_arr", name: "calc" });
+    s1.onEvent({ type: "tool_args", index: 0, delta: "[1,2]" });
+    s1.onEvent({ type: "finish", reason: "tool_calls" });
+    s1.finish();
+    const jsonDelta = sent1.find((e) => e.delta?.type === "input_json_delta");
+    expect(JSON.parse(jsonDelta.delta.partial_json)).toEqual({ input: [1, 2] });
+
+    // Streaming: all-dropped injected tool still emits at least 1 text block
+    const sent2: any[] = [];
+    const s2 = new AnthropicStream(plan, { send: (d: any) => sent2.push(d) } as any);
+    s2.start();
+    s2.onEvent({ type: "tool_start", index: 0, id: "call_drop", name: "grep" });
+    s2.onEvent({ type: "tool_args", index: 0, delta: '{"pattern":"x"}' });
+    s2.onEvent({ type: "finish", reason: "tool_calls" });
+    s2.finish();
+    const starts = sent2.filter((e) => e.type === "content_block_start");
+    expect(starts).toHaveLength(1);
+    expect(starts[0].content_block).toEqual({ type: "text", text: "" });
+  });
+
+  test("remaps Claude Code Bash case-insensitively, preserves cmd input, validates types, and guards ResponsesStream edge cases", () => {
+    // Claude Code "Bash" tool with cmd property + typed optional props
+    const claudeBash = {
+      type: "function" as const,
+      function: {
+        name: "Bash",
+        parameters: {
+          type: "object",
+          properties: {
+            cmd: { type: "string" },
+            timeout: { type: "integer", description: "Timeout in seconds" },
+            background: { type: "boolean" },
+          },
+          required: ["cmd"],
+        },
+      },
+    };
+    const remap = findInjectedToolRemap("shell", [claudeBash]);
+    expect(remap?.targetName).toBe("Bash");
+    expect(remap?.commandKey).toBe("cmd");
+    // Preserves obj.cmd directly, keeps seconds (<1000), converts ms (>=1000), drops wrong-typed background
+    expect(JSON.parse(remapInjectedToolArgs('{"cmd":"ls -la","timeout":30,"background":"yes"}', remap!))).toEqual({
+      cmd: "ls -la",
+      timeout: 30,
+    });
+    expect(JSON.parse(remapInjectedToolArgs('{"command":"ls","timeout":15000,"background":true}', remap!))).toEqual({
+      cmd: "ls",
+      timeout: 15,
+      background: true,
+    });
+
+    // ResponsesStream: maxToolCalls=0 does not close message or record remap; fail() marks tool incomplete;
+    // empty-argument non-remapped tool stores "{}" in getResult().toolCalls
+    const planZero = prepareResponses(
+      {
+        model: "mock",
+        input: "hi",
+        stream: true,
+        max_tool_calls: 0,
+        tools: [{ type: "function", name: "Bash", parameters: claudeBash.function.parameters }],
+      },
+      { cfg: { ...cfg, injectCoreTools: true }, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+    const sentZero: Array<{ event?: string; data: any }> = [];
+    const streamZero = new ResponsesStream(planZero, "resp_zero", { send: (data: any, event?: string) => sentZero.push({ event, data }) } as any);
+    streamZero.start();
+    streamZero.onEvent({ type: "text", text: "hello" });
+    streamZero.onEvent({ type: "tool_start", index: 0, id: "call_sh", name: "shell" });
+    streamZero.onEvent({ type: "text", text: " world" });
+    streamZero.onEvent({ type: "finish", reason: "stop" });
+    const respZero = streamZero.finish() as any;
+    expect(respZero.output_text).toBe("hello world");
+    expect(streamZero.getResult().remappedInjectedTools).toEqual([]);
+
+    // fail() marks open tool item as incomplete
+    const planFail = prepareResponses(
+      { model: "mock", input: "hi", stream: true, tools: [{ type: "function", name: "ping", parameters: { type: "object", properties: {} } }] },
+      { cfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+    const sentFail: Array<{ event?: string; data: any }> = [];
+    const streamFail = new ResponsesStream(planFail, "resp_f", { send: (data: any, event?: string) => sentFail.push({ event, data }) } as any);
+    streamFail.start();
+    streamFail.onEvent({ type: "tool_start", index: 0, id: "call_p", name: "ping" });
+    streamFail.onEvent({ type: "tool_args", index: 0, delta: '{"partial' });
+    streamFail.fail("stream reset");
+    const doneItem = sentFail.find((s) => s.event === "response.output_item.done" && s.data.item.type === "function_call");
+    expect(doneItem?.data.item.status).toBe("incomplete");
+
+    // Empty-argument tool call normalizes to "{}" in getResult().toolCalls, while
+    // streamed non-JSON function_call deltas agree with done.arguments and output
+    const streamEmpty = new ResponsesStream(planFail, "resp_e", { send: () => {} } as any);
+    streamEmpty.start();
+    streamEmpty.onEvent({ type: "tool_start", index: 0, id: "call_empty", name: "ping" });
+    streamEmpty.onEvent({ type: "finish", reason: "tool_calls" });
+    streamEmpty.finish();
+    expect(streamEmpty.getResult().toolCalls).toEqual([{ id: "call_empty", name: "ping", arguments: "{}" }]);
+
+    const sentRaw: Array<{ event?: string; data: any }> = [];
+    const streamRaw = new ResponsesStream(planFail, "resp_raw", { send: (data: any, event?: string) => sentRaw.push({ event, data }) } as any);
+    streamRaw.start();
+    streamRaw.onEvent({ type: "tool_start", index: 0, id: "call_raw", name: "ping" });
+    streamRaw.onEvent({ type: "tool_args", index: 0, delta: "ls " });
+    streamRaw.onEvent({ type: "tool_args", index: 0, delta: "-la" });
+    streamRaw.onEvent({ type: "finish", reason: "tool_calls" });
+    const respRaw = streamRaw.finish() as any;
+    const rawDeltas = sentRaw.filter((s) => s.event === "response.function_call_arguments.delta").map((s) => s.data.delta).join("");
+    const rawDone = sentRaw.find((s) => s.event === "response.function_call_arguments.done")?.data.arguments;
+    expect(rawDeltas).toBe("ls -la");
+    expect(rawDone).toBe("ls -la");
+    expect(respRaw.output[0].arguments).toBe("ls -la");
+    expect(streamRaw.getResult().toolCalls[0]!.arguments).toBe('{"input":"ls -la"}');
+
+    // Uppercase DATA: URL is compacted and token-weighted; deriveSessionKey preserves
+    // single-key hashes when tenantId is null and isolates when tenantId is set
+    const upperData = `DATA:IMAGE/PNG;base64,${"A".repeat(4000)}`;
+    const compacted = compactHistoryImages(
+      [{ role: "user", content: [{ type: "image_url", image_url: { url: upperData } }] }],
+      0,
+    );
+    expect((compacted[0]!.content as any)[0]).toEqual({ type: "text", text: "[previous image omitted]" });
+    const upperTokens = estimateChatTokens([{ role: "user", content: [{ type: "image_url", image_url: { url: upperData } }] }]);
+    expect(upperTokens).toBeGreaterThan(900);
+
+    const kSingle1 = deriveSessionKey({ kind: "responses", explicitSession: "shared", apiKey: "key-a", model: "m", firstUser: "hi" });
+    const kSingle2 = deriveSessionKey({ kind: "responses", explicitSession: "shared", apiKey: "key-b", model: "m", firstUser: "hi" });
+    expect(kSingle1).toBe(kSingle2);
+    const k1 = deriveSessionKey({ kind: "responses", explicitSession: "shared", tenantId: "t-a", apiKey: "key-a", model: "m", firstUser: "hi" });
+    const k2 = deriveSessionKey({ kind: "responses", explicitSession: "shared", tenantId: "t-b", apiKey: "key-b", model: "m", firstUser: "hi" });
+    expect(k1).not.toBe(k2);
+    const c1 = deriveSessionKey({ kind: "responses", conversationId: "conv-1", tenantId: "t-a", apiKey: "key-a", model: "m", firstUser: "hi" });
+    const c2 = deriveSessionKey({ kind: "responses", conversationId: "conv-1", tenantId: "t-b", apiKey: "key-b", model: "m", firstUser: "hi" });
+    expect(c1).not.toBe(c2);
   });
 });

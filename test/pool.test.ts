@@ -1722,4 +1722,136 @@ describe("egress pool", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  test("guards against malformed Retry-After midnight false positive, in-band 4xx quarantine, and direct cross-country pre-check", async () => {
+    // 1. Malformed Retry-After must NOT trigger isExactMidnightGate429
+    const fixedNow = Date.UTC(2026, 11, 12, 6, 10, 0);
+    const msToMid = nextUtcMidnight(fixedNow) - fixedNow;
+    expect(isExactMidnightGate429("not-a-date", msToMid, true, fixedNow)).toBe(false);
+    expect(isExactMidnightGate429("-10", msToMid, true, fixedNow)).toBe(false);
+
+    // 2. In-band first-frame 4xx SSE error does NOT quarantine a healthy route
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    try {
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        quarantineMs: 60_000,
+        minRequestGapMs: 0,
+        proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19951", country: "US" }],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      (globalThis as any).fetch = async () =>
+        new Response('data: {"error":{"message":"invalid prompt","status":400}}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      const events: any[] = [];
+      for await (const ev of runner.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_4xx",
+          projectId: "proj_4xx",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-inband-4xx", model: "m" },
+      )) {
+        events.push(ev);
+      }
+      expect(events).toEqual([{ type: "error", message: "invalid prompt", status: 400 }]);
+      const route = pool.list()[0]!;
+      expect(route.failures).toBe(0);
+      expect(route.cooldownUntil).toBe(0);
+      expect(route.health).not.toBe("unhealthy");
+
+      // 2b. In-band first-frame SSE 429 (even with FreeUsageLimitError text) uses short
+      // 15s cooldown (no midnight block) and fails over to the next egress route
+      const storeInBand429 = new Store(":memory:");
+      const cfg429 = {
+        ...cfg,
+        proxies: [
+          { id: "ib1", label: "ib1", url: "http://127.0.0.1:19953", country: "US" },
+          { id: "ib2", label: "ib2", url: "http://127.0.0.1:19954", country: "US" },
+        ],
+      };
+      const pool429 = new EgressPool(cfg429 as any, storeInBand429, new Logger("none"));
+      const runner429 = new UpstreamRunner(cfg429 as any, pool429, new Logger("none"));
+      let ibCalls = 0;
+      (globalThis as any).fetch = async () => {
+        ibCalls++;
+        if (ibCalls === 1) {
+          return new Response('data: {"error":{"message":"FreeUsageLimitError: limit","status":429}}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response('data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+      const ibEvents: any[] = [];
+      for await (const ev of runner429.stream(
+        {
+          baseUrl: "http://mock-upstream",
+          body: {},
+          sessionId: "ses_ib429",
+          projectId: "proj_ib429",
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-inband-429", model: "m" },
+      )) {
+        ibEvents.push(ev);
+      }
+      expect(ibCalls).toBe(2);
+      expect(ibEvents.some((e) => e.type === "text" && e.text === "recovered")).toBe(true);
+      const cooled = pool429.list().filter((r) => r.cooldownUntil > Date.now());
+      expect(cooled).toHaveLength(1);
+      expect(cooled[0]!.quotaUntil).toBe(0);
+      expect(cooled[0]!.cooldownReason).toBe("rate_limit");
+      storeInBand429.close();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+
+    // 3. Cross-country pre-check in auto mode does not false-trigger on direct when proxy is only RPM-limited
+    const store2 = new Store(":memory:");
+    const pool2 = new EgressPool(
+      {
+        ...testConfig(),
+        egressMode: "auto" as const,
+        allowDirect: true,
+        lockCountry: true,
+        routeRpm: 1,
+        acquireWaitMs: 60,
+        minRequestGapMs: 0,
+        proxies: [{ id: "us-only", label: "us-only", url: "http://127.0.0.1:19952", country: "US" }],
+      } as any,
+      store2,
+      new Logger("none"),
+    );
+    const lease = await pool2.acquire({ sessionKey: "s-auto-us", country: "US" });
+    expect(lease.route.id).toBe("us-only");
+    lease.release({ ok: true, status: 200, latencyMs: 20 });
+
+    const t0 = Date.now();
+    await expect(pool2.acquire({ sessionKey: "s-auto-us", country: "US" })).rejects.toMatchObject({ status: 429 });
+    // Should NOT have waited 2x acquireWaitMs or cleared the session affinity
+    expect(Date.now() - t0).toBeLessThan(110);
+    expect(store2.getAffinity("s-auto-us")?.routeId).toBe("us-only");
+    store2.close();
+  });
 });

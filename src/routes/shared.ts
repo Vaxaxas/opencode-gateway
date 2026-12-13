@@ -4,15 +4,72 @@ import { buildUpstreamHeaders } from "../identity.ts";
 import type { SessionRecord } from "../store.ts";
 import type { UpstreamMeta } from "../upstream/runner.ts";
 import { collectEvents } from "../upstream/stream.ts";
-import type { CollectedCompletion, UpstreamEvent, UpstreamRequest } from "../upstream/types.ts";
-import { toGatewayError, upstreamError } from "../util/errors.ts";
+import type { CollectedCompletion, FinishReason, UpstreamEvent, UpstreamRequest } from "../upstream/types.ts";
+import { rateLimited, toGatewayError, upstreamError } from "../util/errors.ts";
 import { mintProjectId, mintSessionId } from "../util/ids.ts";
 import { sseResponse, type SseWriter } from "../util/sse.ts";
+import {
+  tenantIdForApiKey,
+  type DroppedToolRecord,
+  type RemappedToolRecord,
+} from "../translate/common.ts";
 
 export function extractApiKey(req: Request, preferXApiKey = false): string {
   const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "";
   const xApiKey = req.headers.get("x-api-key")?.trim() ?? "";
   return preferXApiKey ? (xApiKey || bearer) : (bearer || xApiKey);
+}
+
+export function requestTenantId(req: Request, cfg: AppContext["cfg"]): string | null {
+  if (cfg.apiKeys.length <= 1) return null;
+  return tenantIdForApiKey(extractApiKey(req, true) || "anonymous");
+}
+
+export function logToolCallDiagnostics(
+  ctx: AppContext,
+  opts: {
+    endpoint: string;
+    sessionKey: string;
+    routeId: string | null;
+    dropped: DroppedToolRecord[];
+    remapped: RemappedToolRecord[];
+    emittedToolCalls: number;
+    textLen: number;
+    finishReason: FinishReason;
+    tokensIn: number;
+    tokensOut: number;
+  },
+): void {
+  if (opts.dropped.length > 0) {
+    ctx.log.warn("dropped injected core tool call(s)", {
+      endpoint: opts.endpoint,
+      session: opts.sessionKey,
+      route: opts.routeId,
+      dropped: opts.dropped,
+      remapped: opts.remapped,
+      emittedToolCalls: opts.emittedToolCalls,
+      textLen: opts.textLen,
+      finishReason: opts.finishReason,
+      tokensIn: opts.tokensIn,
+      tokensOut: opts.tokensOut,
+    });
+  } else if (opts.remapped.length > 0) {
+    ctx.log.info("remapped injected core tool call(s) to client tool", {
+      endpoint: opts.endpoint,
+      session: opts.sessionKey,
+      route: opts.routeId,
+      remapped: opts.remapped,
+      emittedToolCalls: opts.emittedToolCalls,
+    });
+  } else if (opts.finishReason === "tool_calls" && opts.emittedToolCalls === 0) {
+    ctx.log.warn("upstream finished with tool_calls but 0 client tool calls emitted", {
+      endpoint: opts.endpoint,
+      session: opts.sessionKey,
+      route: opts.routeId,
+      textLen: opts.textLen,
+      tokensOut: opts.tokensOut,
+    });
+  }
 }
 
 export function getOrCreateSession(
@@ -118,7 +175,10 @@ export async function collectUpstream(
       events.push(ev);
     }
     const result = collectEvents(events);
-    if (result.error) throw upstreamError(result.error);
+    if (result.error) {
+      if (result.errorStatus === 429) throw rateLimited(result.error, 15_000);
+      throw upstreamError(result.error, result.errorStatus ?? 502);
+    }
     return { result, meta, session };
   } finally {
     cleanup();
@@ -164,6 +224,7 @@ export async function streamUpstreamToSse<TAdapter extends SseStreamAdapter>(
     first = await gen.next();
     if (!first.done && first.value.type === "error") {
       await gen.return?.(undefined).catch(() => {});
+      if (first.value.status === 429) throw rateLimited(first.value.message, 15_000);
       throw upstreamError(first.value.message, first.value.status ?? 502);
     }
   } catch (err) {

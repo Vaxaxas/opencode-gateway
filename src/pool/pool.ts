@@ -373,23 +373,7 @@ export class EgressPool implements LeaseReleaser {
         opts.country &&
         !opts.ignoreCountry
       ) {
-        const now = Date.now();
-        const relaxed = candidatePool(this.routes, { ...opts, country: null }, this.cfg);
-        const hasCandidate = relaxed.some((route) => {
-          const u = this.isUsable(route, opts, false, now);
-          if (u.ok) return true;
-          if (u.reason === "sessions" || u.reason === "ip-sessions") {
-            return !!this.affinity.findEvictableVictim(
-              route,
-              this.routes,
-              opts.sessionKey,
-              u.reason === "ip-sessions",
-              this.cfg,
-              now,
-            );
-          }
-          return false;
-        });
+        const hasCandidate = this.hasAlternative(opts.sessionKey, opts.exclude ?? new Set(), null, true);
         if (hasCandidate) {
           this.log.warn("country pin has no usable egress; failing over across countries", {
             session: opts.sessionKey,

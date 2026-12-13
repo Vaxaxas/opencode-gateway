@@ -56,8 +56,8 @@ export class Store {
     this.responses.putResponse(r);
   }
 
-  getResponse(id: string): StoredResponse | null {
-    return this.responses.getResponse(id);
+  getResponse(id: string, tenantId?: string | null): StoredResponse | null {
+    return this.responses.getResponse(id, tenantId);
   }
 
   patchResponse(
@@ -67,8 +67,8 @@ export class Store {
     this.responses.patchResponse(id, patch);
   }
 
-  deleteResponse(id: string): boolean {
-    return this.responses.deleteResponse(id);
+  deleteResponse(id: string, tenantId?: string | null): boolean {
+    return this.responses.deleteResponse(id, tenantId);
   }
 
   cleanup(opts: CleanupOptions = {}): CleanupCounts {
@@ -86,16 +86,16 @@ export class Store {
 
   // ---- conversations -----------------------------------------------------
 
-  ensureConversation(id: string): void {
-    this.responses.ensureConversation(id);
+  ensureConversation(id: string, tenantId?: string | null): void {
+    this.responses.ensureConversation(id, tenantId);
   }
 
-  getConversationItems(id: string): unknown[] {
-    return this.responses.getConversationItems(id);
+  getConversationItems(id: string, tenantId?: string | null): unknown[] {
+    return this.responses.getConversationItems(id, tenantId);
   }
 
-  appendConversationItems(id: string, items: unknown[], ttlMs?: number): void {
-    this.responses.appendConversationItems(id, items, ttlMs);
+  appendConversationItems(id: string, items: unknown[], ttlMs?: number, tenantId?: string | null): void {
+    this.responses.appendConversationItems(id, items, ttlMs, tenantId);
   }
 
   // ---- affinity ----------------------------------------------------------

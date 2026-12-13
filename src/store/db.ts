@@ -67,6 +67,7 @@ export class StoreDb {
       CREATE TABLE IF NOT EXISTS responses (
         id TEXT PRIMARY KEY,
         session_key TEXT NOT NULL,
+        tenant_id TEXT,
         requested_model TEXT NOT NULL,
         upstream_model TEXT NOT NULL,
         created_at INTEGER NOT NULL,
@@ -96,6 +97,7 @@ export class StoreDb {
 
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
+        tenant_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -154,6 +156,15 @@ export class StoreDb {
       );
       CREATE INDEX IF NOT EXISTS idx_request_log_at ON request_log(at);
     `);
+    this.ensureColumn("responses", "tenant_id", "TEXT");
+    this.ensureColumn("conversations", "tenant_id", "TEXT");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   checkpoint(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "TRUNCATE"): void {

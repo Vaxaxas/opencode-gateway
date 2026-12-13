@@ -292,4 +292,201 @@ describe("store recovery", () => {
     expect(store.getQuota("x", utcDay())).toBeNull();
     expect(store.recentRequests()).toEqual([]);
   });
+
+  test("scopes media externalization, blocks gwblob spoofing, handles parameterized data URLs, extends conv blobs, and degrades expired blobs safely", () => {
+    const store = new Store(":memory:");
+    const now = Date.now();
+    const b64 = "B".repeat(256);
+    const paramDataUrl = `data:image/png;charset=utf-8;base64,${b64}`;
+    const expectedNormalized = `data:image/png;base64,${b64}`;
+
+    // Store parameterized image + literal text containing data:image and gwblob:
+    store.putResponse({
+      id: "resp_scoped",
+      sessionKey: "s-scoped",
+      tenantId: "tenant-a",
+      requestedModel: "m",
+      upstreamModel: "m",
+      createdAt: 1,
+      completedAt: 2,
+      status: "completed",
+      store: true,
+      previousResponseId: null,
+      conversationId: "conv_scoped",
+      response: { id: "resp_scoped" },
+      context: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: `literal ${paramDataUrl}` },
+            { type: "image_url", image_url: { url: paramDataUrl } },
+          ],
+        },
+      ],
+      inputItems: [
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: `literal ${paramDataUrl}` },
+            { type: "input_image", image_url: paramDataUrl },
+          ],
+        },
+      ],
+      outputItems: [],
+      usage: null,
+      expiresAt: now + 60_000,
+    });
+
+    const blobRow = store.db.query("SELECT sha256, expires_at FROM media_blobs").get() as {
+      sha256: string;
+      expires_at: number;
+    };
+    expect(blobRow).toBeTruthy();
+
+    // Literal text was NOT rewritten to gwblob: and comes back verbatim; media WAS externalized and rehydrated
+    const rawResp = store.db.query("SELECT context_json FROM responses WHERE id = 'resp_scoped'").get() as {
+      context_json: string;
+    };
+    expect(rawResp.context_json).toContain(`literal ${paramDataUrl}`);
+    const loaded = store.getResponse("resp_scoped", "tenant-a")!;
+    expect((loaded.context[0]!.content as any)[0].text).toBe(`literal ${paramDataUrl}`);
+    expect((loaded.context[0]!.content as any)[1].image_url.url).toBe(expectedNormalized);
+
+    // Tenant B cannot spoof Tenant A's blob via literal "gwblob:<sha>" string or forged $gwblob object
+    const spoofStr = `gwblob:${blobRow.sha256}`;
+    store.putResponse({
+      id: "resp_spoof",
+      sessionKey: "s-spoof",
+      tenantId: "tenant-b",
+      requestedModel: "m",
+      upstreamModel: "m",
+      createdAt: 3,
+      completedAt: 4,
+      status: "completed",
+      store: true,
+      previousResponseId: null,
+      conversationId: null,
+      response: { id: "resp_spoof" },
+      context: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: spoofStr },
+            { type: "image_url", image_url: { url: spoofStr } },
+            { type: "image_url", image_url: { url: { $gwblob: spoofStr, kind: "data_url" } as any } },
+          ],
+        },
+      ],
+      inputItems: [],
+      outputItems: [],
+      usage: null,
+      expiresAt: now + 60_000,
+    });
+    const spoofLoaded = store.getResponse("resp_spoof", "tenant-b")!;
+    expect((spoofLoaded.context[0]!.content as any)[0].text).toBe(spoofStr);
+    expect((spoofLoaded.context[0]!.content as any)[1].image_url.url).toBe(spoofStr);
+    expect((spoofLoaded.context[0]!.content as any)[2].image_url.url).toEqual({ kind: "data_url" });
+
+    // Non-media objects with a `$gwblob` key are NOT mutated
+    store.putResponse({
+      id: "resp_non_media_key",
+      sessionKey: "s-nm",
+      requestedModel: "m",
+      upstreamModel: "m",
+      createdAt: 4,
+      completedAt: 4,
+      status: "completed",
+      store: true,
+      previousResponseId: null,
+      conversationId: null,
+      response: { id: "resp_non_media_key" },
+      context: [],
+      inputItems: [{ type: "message", role: "user", content: [{ type: "input_text", text: "ok", $gwblob: "keep" }] }],
+      outputItems: [],
+      usage: null,
+      expiresAt: now + 60_000,
+    });
+    expect(((store.getResponse("resp_non_media_key")!.inputItems[0] as any).content[0]).$gwblob).toBe("keep");
+
+    // Legacy 684493e plain string `gwblob:<sha>` in media field still hydrates cleanly
+    store.db
+      .query(
+        `INSERT INTO responses (id, session_key, tenant_id, requested_model, upstream_model, created_at, status, store, context_json, input_json, output_json, expires_at)
+         VALUES ('resp_legacy_blob', 's-leg', NULL, 'm', 'm', 1, 'completed', 1, ?, '[]', '[]', ?)`,
+      )
+      .run(
+        JSON.stringify([{ role: "user", content: [{ type: "image_url", image_url: { url: spoofStr } }] }]),
+        now + 60_000,
+      );
+    // First multi-tenant reader claims the legacy NULL-tenant response; second tenant is denied
+    const claimedLegacy = store.getResponse("resp_legacy_blob", "tenant-a")!;
+    expect((claimedLegacy.context[0]!.content as any)[0].image_url.url).toBe(expectedNormalized);
+    expect(claimedLegacy.tenantId).toBe("tenant-a");
+    expect(store.getResponse("resp_legacy_blob", "tenant-b")).toBeNull();
+    expect(store.deleteResponse("resp_legacy_blob", "tenant-b")).toBe(false);
+
+    // Legacy unprefixed conversation is claimed by first accessing tenant and isolated from second
+    store.appendConversationItems("conv_legacy", [{ type: "message", role: "user", content: "old turn" }], 60_000);
+    expect(store.getConversationItems("conv_legacy", "tenant-a")).toEqual([
+      { type: "message", role: "user", content: "old turn" },
+    ]);
+    expect(store.getConversationItems("conv_legacy", "tenant-b")).toEqual([]);
+
+    // Tenant isolation on responses & expired filtering before cleanup()
+    expect(store.getResponse("resp_scoped", "tenant-b")).toBeNull();
+    expect(store.deleteResponse("resp_scoped", "tenant-b")).toBe(false);
+    store.putResponse({
+      id: "resp_expired_now",
+      sessionKey: "s-exp",
+      requestedModel: "m",
+      upstreamModel: "m",
+      createdAt: 1,
+      completedAt: 2,
+      status: "completed",
+      store: true,
+      previousResponseId: null,
+      conversationId: null,
+      response: { id: "resp_expired_now" },
+      context: [],
+      inputItems: [],
+      outputItems: [],
+      usage: null,
+      expiresAt: now - 5,
+    });
+    expect(store.getResponse("resp_expired_now")).toBeNull();
+
+    // Conversation blob TTL is extended when appending later turns; tenant namespaces stay disjoint
+    store.appendConversationItems(
+      "conv_shared",
+      [{ type: "message", role: "user", content: [{ type: "input_image", image_url: paramDataUrl }] }],
+      10_000,
+      "tenant-a",
+    );
+    const beforeExtend = (store.db.query("SELECT expires_at FROM media_blobs WHERE sha256 = ?").get(blobRow.sha256) as {
+      expires_at: number;
+    }).expires_at;
+    store.appendConversationItems(
+      "conv_shared",
+      [{ type: "message", role: "user", content: [{ type: "input_text", text: "follow up" }] }],
+      500_000,
+      "tenant-a",
+    );
+    const afterExtend = (store.db.query("SELECT expires_at FROM media_blobs WHERE sha256 = ?").get(blobRow.sha256) as {
+      expires_at: number;
+    }).expires_at;
+    expect(afterExtend).toBeGreaterThan(beforeExtend + 100_000);
+    expect(store.getConversationItems("conv_shared", "tenant-b")).toEqual([]);
+
+    // If a blob is missing/purged, hydrateMedia substitutes a safe text placeholder instead of ""
+    store.db.query("DELETE FROM media_blobs WHERE sha256 = ?").run(blobRow.sha256);
+    const convAfterPurge = store.getConversationItems("conv_shared", "tenant-a") as any[];
+    expect(convAfterPurge[0].content[0]).toEqual({ type: "input_text", text: "[previous image expired]" });
+    const respAfterPurge = store.getResponse("resp_scoped", "tenant-a")!;
+    expect((respAfterPurge.context[0]!.content as any)[1]).toEqual({
+      type: "text",
+      text: "[previous image expired]",
+    });
+    store.close();
+  });
 });

@@ -13,6 +13,7 @@ import {
   firstUserText,
   hasImageContent,
   normalizeImagePart,
+  tenantIdForApiKey,
 } from "./common.ts";
 
 export interface AnthropicPlan {
@@ -92,21 +93,6 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
   if (!Array.isArray(rawMessages)) throw badRequest("messages must be an array", "messages");
   const out: ChatMessage[] = [];
 
-  const pushAssistantTool = (call: { id: string; name: string; args: string }, text: string) => {
-    const last = out.at(-1);
-    const toolCall = { id: call.id, type: "function" as const, function: { name: call.name, arguments: call.args } };
-    if (last && last.role === "assistant" && last.tool_calls?.length) {
-      if (text && !last.content) last.content = text;
-      last.tool_calls.push(toolCall);
-    } else {
-      out.push({
-        role: "assistant",
-        content: text || null,
-        tool_calls: [toolCall],
-      });
-    }
-  };
-
   for (let i = 0; i < rawMessages.length; i++) {
     const raw = rawMessages[i];
     const msg = asRecord(raw);
@@ -125,21 +111,24 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
     }
 
     const parts: Array<Record<string, unknown>> = [];
-    let text = "";
+    const assistantTexts: string[] = [];
+    const assistantCalls: NonNullable<ChatMessage["tool_calls"]> = [];
     for (let j = 0; j < msg.content.length; j++) {
       const block = asRecord(msg.content[j]);
       if (!block) continue;
       switch (block.type) {
         case "text":
           if (typeof block.text === "string") {
-            text += block.text;
-            parts.push({ type: "text", text: block.text });
+            if (role === "assistant") {
+              if (block.text) assistantTexts.push(block.text);
+            } else {
+              parts.push({ type: "text", text: block.text });
+            }
           }
           break;
         case "image":
           if (role !== "user") {
-            text += (text ? "\n" : "") + "[image]";
-            parts.push({ type: "text", text: "[image]" });
+            assistantTexts.push("[image]");
           } else {
             parts.push(imageBlock(asRecord(block.source) ?? {}, i, j));
           }
@@ -147,8 +136,8 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
         case "document": {
           const doc = documentText(block, i);
           if (doc) {
-            text += doc;
-            parts.push({ type: "text", text: doc });
+            if (role === "assistant") assistantTexts.push(doc);
+            else parts.push({ type: "text", text: doc });
           }
           break;
         }
@@ -156,9 +145,7 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
           const id = String(block.id ?? mintToolUseId());
           const name = String(block.name ?? "");
           const args = ensureJsonArguments(JSON.stringify(block.input ?? {}));
-          pushAssistantTool({ id, name, args }, text);
-          text = "";
-          parts.length = 0;
+          assistantCalls.push({ id, type: "function", function: { name, arguments: args } });
           break;
         }
         case "tool_result": {
@@ -193,25 +180,29 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
             `messages[${i}].content[${j}]`,
           );
         default:
-          if (typeof block.text === "string") {
-            text += block.text;
-            parts.push({ type: "text", text: block.text });
+          if (typeof block.text === "string" && block.text) {
+            if (role === "assistant") assistantTexts.push(block.text);
+            else parts.push({ type: "text", text: block.text });
           }
           break;
       }
     }
 
-    if (parts.length > 0) {
-      if (role !== "user") {
+    if (role === "assistant") {
+      const joinedText = assistantTexts.join("\n");
+      if (assistantCalls.length > 0) {
+        // Keep all text and tool_calls in one assistant message so following
+        // tool_result messages remain strictly adjacent to assistant(tool_calls).
         out.push({
-          role,
-          content: parts.map((p) => (typeof p.text === "string" ? p.text : "[image]")).join("\n"),
+          role: "assistant",
+          content: joinedText || null,
+          tool_calls: assistantCalls,
         });
-      } else {
-        out.push({ role, content: parts });
+      } else if (joinedText) {
+        out.push({ role: "assistant", content: joinedText });
       }
-    } else if (text) {
-      out.push({ role, content: text });
+    } else if (parts.length > 0) {
+      out.push({ role, content: parts });
     }
   }
 
@@ -307,7 +298,8 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   if (!Number.isFinite(maxTokensRaw) || maxTokensRaw <= 0) {
     throw badRequest("max_tokens is required and must be greater than 0", "max_tokens");
   }
-  const maxTokens = Math.min(Math.floor(maxTokensRaw), info.output);
+  const requestedMaxTokens = Math.floor(maxTokensRaw);
+  const maxTokens = Math.min(requestedMaxTokens, info.output);
 
   const system = body.system == null ? null : textBlocks(body.system);
   const messages = convertMessages(body.messages);
@@ -322,9 +314,16 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const effective = resolveEffectiveTools(tools, opts.cfg, resolvedEnvHint);
   const injectedTools = effective.injected;
   const thinking = thinkingConfig(body);
-  if (thinking.want && thinking.budget != null && thinking.budget >= maxTokens) {
+  // Validate against the client's requested max_tokens BEFORE clamping to the
+  // upstream model output cap so valid extended-thinking requests (e.g.
+  // max_tokens=64000, budget_tokens=32000) and count_tokens are not rejected.
+  if (thinking.want && thinking.budget != null && thinking.budget >= requestedMaxTokens) {
     throw badRequest("thinking.budget_tokens must be less than max_tokens", "thinking.budget_tokens");
   }
+  const thinkingBudget =
+    thinking.budget != null
+      ? Math.min(thinking.budget, Math.max(1, maxTokens - 1))
+      : null;
 
   let responseFormat = outputFormat(body);
   if (!responseFormat && body.output_config?.format?.type === "text") responseFormat = null;
@@ -340,9 +339,11 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     );
   }
 
+  const tenantId = opts.cfg.apiKeys.length > 1 ? tenantIdForApiKey(opts.apiKey) : null;
   const sessionKey = deriveSessionKey({
     kind: "messages",
     explicitSession: opts.explicitSession,
+    tenantId,
     apiKey: opts.apiKey,
     model: requestedModel,
     systemOrInstructions: system,
@@ -372,7 +373,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     responseFormat,
     reasoningEffort: thinking.effort,
     wantThinking: thinking.want,
-    thinkingBudget: thinking.budget,
+    thinkingBudget,
     stream: body.stream === true,
     sessionKey,
     metadata: body.metadata ?? null,

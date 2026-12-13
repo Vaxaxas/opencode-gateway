@@ -38,7 +38,35 @@ describe("SSE parser", () => {
     for await (const event of readSse(body, opts)) events.push(event);
     expect(events).toHaveLength(2);
     expect(JSON.parse(events[0]!.data)).toEqual({ a: 1 });
-    expect(JSON.parse(events[1]!.data)).toEqual({ b: 2 });
+    expect(events[1]!.data).toBe('{"b":2}');
+  });
+
+  test("aborts blocked reader immediately when opts.signal fires without waiting for chunkTimeoutMs", async () => {
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const ctrl = new AbortController();
+    setTimeout(() => ctrl.abort(), 20);
+    const started = Date.now();
+    await expect(
+      (async () => {
+        for await (const _ of readSse(stalled, {
+          signal: ctrl.signal,
+          chunkTimeoutMs: 30_000,
+          totalTimeoutMs: 60_000,
+        })) {
+          // noop
+        }
+      })(),
+    ).rejects.toThrow("aborted");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(cancelled).toBe(true);
   });
 });
 
@@ -124,5 +152,40 @@ describe("Chat Completions stream validation", () => {
     expect(start).toBeDefined();
     expect(start!.id.length).toBeGreaterThan(0);
     expect(start!.id.startsWith("call_")).toBe(true);
+  });
+
+  test("separates multiple tool calls when upstream omits index or reuses index 0 with distinct ids", async () => {
+    // Omitted index with two distinct tool call ids
+    const resOmitted = sseResponse([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ id: "call_a", function: { name: "read", arguments: '{"path":"a.ts"}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ id: "call_b", function: { name: "grep", arguments: '{"pattern":' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '"foo"}' } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    const collectedOmitted = collectEvents(await collect(parseChatStream(resOmitted, opts)));
+    expect(collectedOmitted.toolCalls).toEqual([
+      { id: "call_a", name: "read", arguments: '{"path":"a.ts"}' },
+      { id: "call_b", name: "grep", arguments: '{"pattern":"foo"}' },
+    ]);
+
+    // Explicit reused index: 0 with distinct ids
+    const resReused = sseResponse([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "fn1", arguments: '{"a":1}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_2", function: { name: "fn2", arguments: '{"b":2}' } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    const collectedReused = collectEvents(await collect(parseChatStream(resReused, opts)));
+    expect(collectedReused.toolCalls).toEqual([
+      { id: "call_1", name: "fn1", arguments: '{"a":1}' },
+      { id: "call_2", name: "fn2", arguments: '{"b":2}' },
+    ]);
+  });
+
+  test("parseChatCompletion and collectEvents preserve in-band error.status", () => {
+    const events = Array.from(parseChatCompletion({ error: { message: "bad input", status: 400 } }));
+    expect(events).toEqual([{ type: "error", message: "bad input", status: 400 }]);
+    const collected = collectEvents(events);
+    expect(collected.error).toBe("bad input");
+    expect(collected.errorStatus).toBe(400);
   });
 });

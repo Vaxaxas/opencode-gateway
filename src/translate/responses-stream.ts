@@ -2,6 +2,7 @@ import type { FinishReason, TokenUsage, UpstreamEvent } from "../upstream/types.
 import { EMPTY_USAGE } from "../upstream/types.ts";
 import { mintReasoningItemId, mintResponseItemId } from "../util/ids.ts";
 import {
+  ensureJsonArguments,
   estimateChatTokens,
   estimateTokens,
   filterAndRemapToolCalls,
@@ -186,6 +187,8 @@ interface ItemState {
   callId?: string;
   name?: string;
   remap?: InjectedToolRemap;
+  call?: { id: string; name: string; arguments: string };
+  status: "in_progress" | "completed" | "incomplete";
   closed: boolean;
 }
 
@@ -235,10 +238,11 @@ export class ResponsesStream {
     this.emit("response.in_progress", { response: snap });
   }
 
-  private closeMessage(): void {
+  private closeMessage(status: "completed" | "incomplete" = "completed"): void {
     const item = this.openMessage;
     if (!item) return;
     item.closed = true;
+    item.status = status;
     this.emit("response.output_text.done", {
       item_id: item.itemId,
       output_index: item.index,
@@ -259,16 +263,17 @@ export class ResponsesStream {
         type: "message",
         role: "assistant",
         content: [{ type: "output_text", text: item.text, annotations: [] }],
-        status: "completed",
+        status,
       },
     });
     this.openMessage = null;
   }
 
-  private closeReasoning(): void {
+  private closeReasoning(status: "completed" | "incomplete" = "completed"): void {
     const item = this.openReasoning;
     if (!item) return;
     item.closed = true;
+    item.status = status;
     this.emit("response.reasoning_summary_text.done", {
       item_id: item.itemId,
       output_index: item.index,
@@ -287,34 +292,35 @@ export class ResponsesStream {
         id: item.itemId,
         type: "reasoning",
         summary: [{ type: "summary_text", text: item.text }],
-        status: "completed",
+        status,
       },
     });
     this.openReasoning = null;
   }
 
-  private closeTool(index: number): void {
+  private closeTool(index: number, status: "completed" | "incomplete" = "completed"): void {
     const item = this.openTools.get(index);
     if (!item || item.closed) return;
     item.closed = true;
+    item.status = status;
     if (item.kind === "function") {
-      const normalizedArgs = item.remap
+      const displayArgs = item.remap
         ? remapInjectedToolArgs(item.text, item.remap)
         : (item.text.trim() || "{}");
+      const storedArgs = item.remap ? displayArgs : ensureJsonArguments(item.text);
       if (item.remap) {
-        item.text = normalizedArgs;
-        const call = this.toolCalls.find((c) => c.id === item.callId);
-        if (call) call.arguments = normalizedArgs;
+        item.text = displayArgs;
         this.emit("response.function_call_arguments.delta", {
           item_id: item.itemId,
           output_index: item.index,
-          delta: normalizedArgs,
+          delta: displayArgs,
         });
       }
+      if (item.call) item.call.arguments = storedArgs;
       this.emit("response.function_call_arguments.done", {
         item_id: item.itemId,
         output_index: item.index,
-        arguments: normalizedArgs,
+        arguments: displayArgs,
       });
       this.emit("response.output_item.done", {
         output_index: item.index,
@@ -323,8 +329,8 @@ export class ResponsesStream {
           type: "function_call",
           call_id: item.callId,
           name: item.name,
-          arguments: normalizedArgs,
-          status: "completed",
+          arguments: displayArgs,
+          status,
         },
       });
     } else {
@@ -352,7 +358,7 @@ export class ResponsesStream {
           call_id: item.callId,
           name: item.name,
           input,
-          status: "completed",
+          status,
         },
       });
     }
@@ -373,6 +379,7 @@ export class ResponsesStream {
             index,
             text: "",
             itemId: mintReasoningItemId(),
+            status: "in_progress",
             closed: false,
           };
           this.items.push(item);
@@ -408,6 +415,7 @@ export class ResponsesStream {
             index,
             text: "",
             itemId: mintResponseItemId("msg"),
+            status: "in_progress",
             closed: false,
           };
           this.items.push(item);
@@ -445,13 +453,14 @@ export class ResponsesStream {
           }
           remap = found;
           targetName = found.targetName;
-          this.remappedTools.push({ from: ev.name, to: targetName });
         }
+        if ((this.plan.maxToolCalls ?? Infinity) <= this.toolCalls.length) return;
+        if (remap) this.remappedTools.push({ from: ev.name, to: targetName });
         this.closeReasoning();
         this.closeMessage();
-        if ((this.plan.maxToolCalls ?? Infinity) <= this.toolCalls.length) return;
         const custom = this.plan.customTools.has(targetName);
         const index = this.items.length;
+        const call = { id: ev.id, name: targetName, arguments: "" };
         const item: ItemState = {
           kind: custom ? "custom" : "function",
           id: `tool-${index}`,
@@ -461,11 +470,13 @@ export class ResponsesStream {
           callId: ev.id,
           name: targetName,
           remap,
+          call,
+          status: "in_progress",
           closed: false,
         };
         this.items.push(item);
         this.openTools.set(ev.index, item);
-        this.toolCalls.push({ id: ev.id, name: targetName, arguments: "" });
+        this.toolCalls.push(call);
         this.emit("response.output_item.added", {
           output_index: index,
           item: custom
@@ -490,8 +501,7 @@ export class ResponsesStream {
         const item = this.openTools.get(ev.index);
         if (!item) return;
         item.text += ev.delta;
-        const call = this.toolCalls.find((c) => c.id === item.callId);
-        if (call) call.arguments += ev.delta;
+        if (item.call) item.call.arguments += ev.delta;
         if (item.kind !== "custom" && !item.remap) {
           this.emit("response.function_call_arguments.delta", {
             item_id: item.itemId,
@@ -519,9 +529,9 @@ export class ResponsesStream {
     if (this.failed) return;
     this.failed = true;
     this.errorMessage = message;
-    this.closeReasoning();
-    this.closeMessage();
-    for (const index of [...this.openTools.keys()]) this.closeTool(index);
+    this.closeReasoning("incomplete");
+    this.closeMessage("incomplete");
+    for (const index of [...this.openTools.keys()]) this.closeTool(index, "incomplete");
     const response = this.snapshot("failed");
     response.error = { code: "upstream_error", message };
     this.emit("response.failed", { response });
@@ -582,12 +592,13 @@ export class ResponsesStream {
   private buildOutput(): unknown[] {
     const output: unknown[] = [];
     for (const item of this.items) {
+      const status = item.status === "incomplete" ? "incomplete" : "completed";
       if (item.kind === "reasoning") {
         output.push({
           id: item.itemId,
           type: "reasoning",
           summary: [{ type: "summary_text", text: item.text }],
-          status: "completed",
+          status,
         });
       } else if (item.kind === "message") {
         output.push({
@@ -595,7 +606,7 @@ export class ResponsesStream {
           type: "message",
           role: "assistant",
           content: [{ type: "output_text", text: item.text, annotations: [] }],
-          status: "completed",
+          status,
         });
       } else if (item.kind === "function") {
         output.push({
@@ -604,7 +615,7 @@ export class ResponsesStream {
           call_id: item.callId,
           name: item.name,
           arguments: item.text.trim() || "{}",
-          status: "completed",
+          status,
         });
       } else {
         output.push({
@@ -613,7 +624,7 @@ export class ResponsesStream {
           call_id: item.callId,
           name: item.name,
           input: customToolInput(item.text),
-          status: "completed",
+          status,
         });
       }
     }

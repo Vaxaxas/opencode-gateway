@@ -15,8 +15,8 @@ ENV HOST=0.0.0.0 \
     PORT=8787 \
     DB_PATH=/data/gateway.db \
     PROXY_FILE=/app/proxies.txt \
-    OPENCODE_WORKDIR=/workspace \
-    OPENCODE_PLATFORM=linux \
+    OPENCODE_WORKDIR=. \
+    OPENCODE_PLATFORM=unknown \
     LOG_LEVEL=info
 
 RUN mkdir -p /data && chown -R bun:bun /app /data

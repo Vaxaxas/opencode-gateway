@@ -159,6 +159,29 @@ export function startMockUpstream(port = 0): {
           ]);
         }
 
+        const wantsTwoTools = toolNames.includes("lookup") && JSON.stringify(lastUser?.content ?? "").includes("two_tools");
+        if (wantsTwoTools) {
+          return sse([
+            chunk(body.model, { role: "assistant", content: "" }),
+            chunk(body.model, {
+              tool_calls: [
+                { index: 0, id: "call_keep", type: "function", function: { name: "lookup", arguments: '{"k":1}' } },
+                { index: 1, id: "call_drop", type: "function", function: { name: "lookup", arguments: '{"k":2}' } },
+              ],
+            }),
+            chunk(body.model, {}, "tool_calls", { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 }),
+          ]);
+        }
+
+        const wantsNoUsage = JSON.stringify(lastUser?.content ?? "").includes("no_usage");
+        if (wantsNoUsage) {
+          return sse([
+            chunk(body.model, { role: "assistant", content: "" }),
+            chunk(body.model, { content: "estimated tokens reply" }),
+            chunk(body.model, {}, "stop"),
+          ]);
+        }
+
         const wantsReasoning = JSON.stringify(body.messages).includes("reason");
         return sse([
           chunk(body.model, { role: "assistant", content: "" }),

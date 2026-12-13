@@ -1444,6 +1444,192 @@ describe("ModelRegistry and config edge cases", () => {
       ),
     ).rejects.toThrow(/parent cancelled/);
   });
+
+  test("enforces multi-API_KEYS tenant isolation, max_tool_calls context truncation, accurate token endpoints, single reload probe, and OS-neutral Docker defaults", async () => {
+    const isolated = createApp({
+      ...cfgFor(mock.url, mock.modelsUrl),
+      apiKeys: ["sk-tenant-a", "sk-tenant-b"],
+      allowNoAuth: false,
+      adminToken: "admin-secret",
+      probeIntervalMs: 0,
+    });
+    await isolated.ctx.registry.refresh();
+    const call = (path: string, key: string, body?: unknown, method = "POST") =>
+      isolated.fetch(
+        new Request(`http://local${path}`, {
+          method,
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${key}`,
+          },
+          body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
+        }),
+      );
+    try {
+      // 1. Multi-API_KEYS tenant isolation on responses, previous_response_id, and conversations
+      const rA = await call("/v1/responses", "sk-tenant-a", {
+        model: "deepseek-v4.1-flash-free",
+        input: "tenant-a-secret-turn",
+        conversation: "shared-conv",
+      });
+      expect(rA.status).toBe(200);
+      const bA = (await rA.json()) as any;
+
+      expect((await call(`/v1/responses/${bA.id}`, "sk-tenant-b", undefined, "GET")).status).toBe(404);
+      expect((await call(`/v1/responses/${bA.id}/input_items`, "sk-tenant-b", undefined, "GET")).status).toBe(404);
+      expect((await call(`/v1/responses/${bA.id}/cancel`, "sk-tenant-b", undefined, "POST")).status).toBe(404);
+      expect((await call(`/v1/responses/${bA.id}`, "sk-tenant-b", undefined, "DELETE")).status).toBe(404);
+      expect(
+        (
+          await call("/v1/responses", "sk-tenant-b", {
+            model: "deepseek-v4.1-flash-free",
+            previous_response_id: bA.id,
+            input: "steal",
+          })
+        ).status,
+      ).toBe(404);
+
+      // Tenant B using the same conversation ID must not see Tenant A's history
+      const rB = await call("/v1/responses", "sk-tenant-b", {
+        model: "deepseek-v4.1-flash-free",
+        input: "tenant-b-turn",
+        conversation: "shared-conv",
+      });
+      expect(rB.status).toBe(200);
+      expect(JSON.stringify(mock.bodies.at(-1)?.messages)).not.toContain("tenant-a-secret-turn");
+
+      // 2. max_tool_calls truncates persisted context so next previous_response_id turn has no orphan tool_calls
+      const rMax = await call("/v1/responses", "sk-tenant-a", {
+        model: "deepseek-v4.1-flash-free",
+        input: "two_tools please",
+        max_tool_calls: 1,
+        tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: { k: { type: "number" } } } }],
+      });
+      expect(rMax.status).toBe(200);
+      const bMax = (await rMax.json()) as any;
+      expect((bMax.output as any[]).filter((i) => i.type === "function_call")).toHaveLength(1);
+      const storedMax = isolated.ctx.store.getResponse(bMax.id)!;
+      const lastAssistant = storedMax.context.findLast((m) => m.role === "assistant");
+      expect(lastAssistant?.tool_calls?.map((c) => c.id)).toEqual(["call_keep"]);
+
+      // 3. Token counting endpoints include tools and allow high thinking.budget_tokens on count_tokens
+      const tokNoTools = (
+        (await (
+          await call("/v1/responses/input_tokens", "sk-tenant-a", {
+            model: "deepseek-v4.1-flash-free",
+            input: "hello",
+          })
+        ).json()) as any
+      ).input_tokens;
+      const tokWithTools = (
+        (await (
+          await call("/v1/responses/input_tokens", "sk-tenant-a", {
+            model: "deepseek-v4.1-flash-free",
+            input: "hello",
+            tools: [
+              {
+                type: "function",
+                name: "very_detailed_tool",
+                description: "A long tool description to ensure tool definitions contribute to input token estimation",
+                parameters: { type: "object", properties: { query: { type: "string" } } },
+              },
+            ],
+          })
+        ).json()) as any
+      ).input_tokens;
+      expect(tokWithTools).toBeGreaterThan(tokNoTools);
+
+      const countHighBudget = await call("/v1/messages/count_tokens", "sk-tenant-a", {
+        model: "deepseek-v4.1-flash-free",
+        thinking: { type: "enabled", budget_tokens: 40_000 },
+        messages: [{ role: "user", content: "你好世界" }],
+      });
+      expect(countHighBudget.status).toBe(200);
+      expect(((await countHighBudget.json()) as any).input_tokens).toBeGreaterThan(0);
+
+      // 4. Non-streaming request_log records fallback estimated tokens when upstream omits usage
+      const rNoUsage = await call("/v1/responses", "sk-tenant-a", {
+        model: "deepseek-v4.1-flash-free",
+        input: "no_usage estimate me",
+      });
+      expect(rNoUsage.status).toBe(200);
+      const latestLog = isolated.ctx.store.recentRequests(1)[0] as any;
+      expect(latestLog.tokens_in).toBeGreaterThan(0);
+      expect(latestLog.tokens_out).toBeGreaterThan(0);
+
+      // 5. /admin/reload transitioning probeIntervalMs 0 -> >0 invokes probeAll once (not twice)
+      let probeCalls = 0;
+      const origProbeAll = (isolated.ctx.pool as any).prober.probeAll.bind((isolated.ctx.pool as any).prober);
+      (isolated.ctx.pool as any).prober.probeAll = async () => {
+        probeCalls++;
+      };
+      (isolated.ctx.reloader as any).reload = () => ({
+        ...isolated.ctx.cfg,
+        probeIntervalMs: 60_000,
+      });
+      const reloadRes = await isolated.fetch(
+        new Request("http://local/admin/reload", {
+          method: "POST",
+          headers: { "x-admin-token": "admin-secret" },
+        }),
+      );
+      expect(reloadRes.status).toBe(200);
+      expect(probeCalls).toBe(1);
+      (isolated.ctx.pool as any).prober.probeAll = origProbeAll;
+
+      // 6. Dockerfile and docker-compose.yml preserve OS-neutral defaults (CWD-independent)
+      const dockerfile = await Bun.file(new URL("../Dockerfile", import.meta.url)).text();
+      const compose = await Bun.file(new URL("../docker-compose.yml", import.meta.url)).text();
+      expect(dockerfile).toContain("OPENCODE_WORKDIR=.");
+      expect(dockerfile).toContain("OPENCODE_PLATFORM=unknown");
+      expect(compose).not.toContain("OPENCODE_WORKDIR: /workspace");
+      expect(compose).not.toContain("OPENCODE_PLATFORM: linux");
+
+      // 7. First-frame in-band SSE 429 maps to rate_limit_error with Retry-After header
+      const origStream = isolated.ctx.runner.stream.bind(isolated.ctx.runner);
+      (isolated.ctx.runner as any).stream = async function* () {
+        yield { type: "error", message: "too fast", status: 429 };
+      };
+      const rlStreamRes = await call("/v1/responses", "sk-tenant-a", {
+        model: "deepseek-v4.1-flash-free",
+        input: "hello",
+        stream: true,
+      });
+      expect(rlStreamRes.status).toBe(429);
+      expect(rlStreamRes.headers.get("retry-after")).toBe("15");
+      expect(((await rlStreamRes.json()) as any).error.type).toBe("rate_limit_error");
+      (isolated.ctx.runner as any).stream = origStream;
+    } finally {
+      isolated.close();
+    }
+
+    // 8. Single-key deployment keeps legacy hdr: session key without tenant churn
+    const singleKeyApp = createApp({
+      ...cfgFor(mock.url, mock.modelsUrl),
+      apiKeys: ["sk-single-only"],
+      allowNoAuth: false,
+    });
+    await singleKeyApp.ctx.registry.refresh();
+    try {
+      const rSingle = await singleKeyApp.fetch(
+        new Request("http://local/v1/responses", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer sk-single-only",
+            "x-gateway-session": "pi-session-1",
+          },
+          body: JSON.stringify({ model: "deepseek-v4.1-flash-free", input: "hello" }),
+        }),
+      );
+      expect(rSingle.status).toBe(200);
+      const bSingle = (await rSingle.json()) as any;
+      const legacyKey = `hdr:${new Bun.CryptoHasher("sha256").update("hdr").update("pi-session-1").digest("hex").slice(0, 40)}`;
+      expect(singleKeyApp.ctx.store.getResponse(bSingle.id)?.sessionKey).toBe(legacyKey);
+    } finally {
+      singleKeyApp.close();
+    }
+  });
 });
 
 

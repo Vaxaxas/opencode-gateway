@@ -13,6 +13,7 @@ export class RouteProber {
   private probeCtrl: AbortController | null = null;
   private probing = false;
   private pendingProbe = false;
+  private running = false;
   private stopped = false;
   lastProbePass = 0;
 
@@ -27,10 +28,12 @@ export class RouteProber {
   setConfig(cfg: Config): void {
     const prevInterval = this.cfg.probeIntervalMs;
     this.cfg = cfg;
-    if (this.stopped) return;
-    if (prevInterval !== cfg.probeIntervalMs && this.probeTimer) {
-      clearInterval(this.probeTimer);
-      this.probeTimer = undefined;
+    if (this.stopped || !this.running) return;
+    if (prevInterval !== cfg.probeIntervalMs) {
+      if (this.probeTimer) {
+        clearInterval(this.probeTimer);
+        this.probeTimer = undefined;
+      }
       if (cfg.probeIntervalMs > 0) {
         this.probeTimer = setInterval(() => void this.probeAll(), cfg.probeIntervalMs);
         this.probeTimer.unref?.();
@@ -40,6 +43,7 @@ export class RouteProber {
 
   start(): void {
     this.stopped = false;
+    this.running = true;
     if (this.probeTimer) return;
     if (this.cfg.probeIntervalMs <= 0) {
       this.log.info("egress probing disabled by config");
@@ -52,6 +56,7 @@ export class RouteProber {
 
   stop(): void {
     this.stopped = true;
+    this.running = false;
     this.pendingProbe = false;
     if (this.probeTimer) clearInterval(this.probeTimer);
     this.probeTimer = undefined;

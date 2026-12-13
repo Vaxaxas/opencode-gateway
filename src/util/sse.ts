@@ -115,18 +115,41 @@ export async function* readSse(
       const timeout = Math.max(1, isTotal ? remainingTotal : opts.chunkTimeoutMs);
 
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          opts.abort?.();
-          reject(new Error(isTotal ? "upstream total timeout" : "upstream chunk timeout"));
-        }, timeout);
-      });
+      let onAbort: (() => void) | undefined;
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+      const racers: Array<Promise<Awaited<ReturnType<typeof reader.read>>>> = [
+        readPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            opts.abort?.();
+            reject(new Error(isTotal ? "upstream total timeout" : "upstream chunk timeout"));
+          }, timeout);
+        }),
+      ];
+      if (opts.signal) {
+        racers.push(
+          new Promise<never>((_, reject) => {
+            if (opts.signal!.aborted) {
+              opts.abort?.();
+              reject(new Error("aborted"));
+              return;
+            }
+            onAbort = () => {
+              opts.abort?.();
+              reject(new Error("aborted"));
+            };
+            opts.signal!.addEventListener("abort", onAbort, { once: true });
+          }),
+        );
+      }
 
       let result: Awaited<ReturnType<typeof reader.read>>;
       try {
-        result = await Promise.race([reader.read(), timeoutPromise]);
+        result = await Promise.race(racers);
       } finally {
         if (timer) clearTimeout(timer);
+        if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
       }
 
       if (result.done) break;

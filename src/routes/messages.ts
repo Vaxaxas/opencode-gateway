@@ -2,7 +2,7 @@ import type { AppContext } from "../context.ts";
 import { explicitSession, requestId } from "../context.ts";
 import { toGatewayError } from "../util/errors.ts";
 import { mintAnthropicMessageId } from "../util/ids.ts";
-import { estimateChatTokens, filterAndRemapToolCalls } from "../translate/common.ts";
+import { estimateChatTokens, estimateTokens, filterAndRemapToolCalls } from "../translate/common.ts";
 import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../translate/anthropic.ts";
 import type { AnthropicPlan } from "../translate/anthropic.ts";
 import { buildAnthropicChat } from "../translate/upstream.ts";
@@ -12,6 +12,7 @@ import {
   applyGatewayHeaders,
   collectUpstream,
   extractApiKey,
+  logToolCallDiagnostics,
   streamUpstreamToSse,
 } from "./shared.ts";
 
@@ -69,36 +70,18 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
         adapter.finish();
         const usage = adapter.getUsage();
         const diag = adapter.getDiagnostics();
-        if (diag.droppedInjectedTools.length > 0) {
-          ctx.log.warn("dropped injected core tool call(s)", {
-            endpoint: "messages.stream",
-            session: plan.sessionKey,
-            route: meta.routeId,
-            dropped: diag.droppedInjectedTools,
-            remapped: diag.remappedInjectedTools,
-            emittedToolCalls: diag.emittedToolCalls,
-            textLen: diag.textLen,
-            finishReason: diag.finishReason,
-            tokensIn: usage.inputTokens,
-            tokensOut: usage.outputTokens,
-          });
-        } else if (diag.remappedInjectedTools.length > 0) {
-          ctx.log.info("remapped injected core tool call(s) to client tool", {
-            endpoint: "messages.stream",
-            session: plan.sessionKey,
-            route: meta.routeId,
-            remapped: diag.remappedInjectedTools,
-            emittedToolCalls: diag.emittedToolCalls,
-          });
-        } else if (diag.finishReason === "tool_calls" && diag.emittedToolCalls === 0) {
-          ctx.log.warn("upstream finished with tool_calls but 0 client tool calls emitted", {
-            endpoint: "messages.stream",
-            session: plan.sessionKey,
-            route: meta.routeId,
-            textLen: diag.textLen,
-            tokensOut: usage.outputTokens,
-          });
-        }
+        logToolCallDiagnostics(ctx, {
+          endpoint: "messages.stream",
+          sessionKey: plan.sessionKey,
+          routeId: meta.routeId,
+          dropped: diag.droppedInjectedTools,
+          remapped: diag.remappedInjectedTools,
+          emittedToolCalls: diag.emittedToolCalls,
+          textLen: diag.textLen,
+          finishReason: diag.finishReason,
+          tokensIn: usage.inputTokens,
+          tokensOut: usage.outputTokens,
+        });
         return { tokensIn: usage.inputTokens, tokensOut: usage.outputTokens };
       },
     });
@@ -120,36 +103,6 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
       plan.clientTools,
       plan.injectedTools,
     );
-    if (dropped.length > 0) {
-      ctx.log.warn("dropped injected core tool call(s)", {
-        endpoint: "messages",
-        session: plan.sessionKey,
-        route: meta.routeId,
-        dropped,
-        remapped,
-        emittedToolCalls: accepted.length,
-        textLen: result.text.length,
-        finishReason: result.finishReason,
-        tokensIn: result.usage.inputTokens,
-        tokensOut: result.usage.outputTokens,
-      });
-    } else if (remapped.length > 0) {
-      ctx.log.info("remapped injected core tool call(s) to client tool", {
-        endpoint: "messages",
-        session: plan.sessionKey,
-        route: meta.routeId,
-        remapped,
-        emittedToolCalls: accepted.length,
-      });
-    } else if (result.finishReason === "tool_calls" && accepted.length === 0) {
-      ctx.log.warn("upstream finished with tool_calls but 0 client tool calls emitted", {
-        endpoint: "messages",
-        session: plan.sessionKey,
-        route: meta.routeId,
-        textLen: result.text.length,
-        tokensOut: result.usage.outputTokens,
-      });
-    }
     const message = buildAnthropicMessage({
       plan,
       text: result.text,
@@ -159,14 +112,29 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
       usage: result.usage,
       id: mintAnthropicMessageId(),
     });
+    const msgUsage = message.usage as Record<string, number> | undefined;
+    const tokensIn = result.usage.inputTokens || Number(msgUsage?.input_tokens ?? 0);
+    const tokensOut = result.usage.outputTokens || Number(msgUsage?.output_tokens ?? 0);
+    logToolCallDiagnostics(ctx, {
+      endpoint: "messages",
+      sessionKey: plan.sessionKey,
+      routeId: meta.routeId,
+      dropped,
+      remapped,
+      emittedToolCalls: accepted.length,
+      textLen: result.text.length,
+      finishReason: result.finishReason,
+      tokensIn,
+      tokensOut,
+    });
     ctx.store.logRequest({
       endpoint: "messages",
       model: plan.requestedModel,
       routeId: meta.routeId ?? undefined,
       status: meta.status ?? 200,
       latencyMs: Date.now() - started,
-      tokensIn: result.usage.inputTokens,
-      tokensOut: result.usage.outputTokens,
+      tokensIn,
+      tokensOut,
     });
     return new Response(JSON.stringify(message), {
       status: 200,
@@ -201,8 +169,6 @@ export async function handleCountTokens(req: Request, ctx: AppContext, body: Rec
     },
   );
   const tokens =
-    estimateChatTokens(plan.messages) +
-    (plan.system ? Math.ceil(plan.system.length / 4) : 0) +
-    (plan.clientTools.length > 0 ? Math.ceil(JSON.stringify(plan.clientTools).length / 4) : 0);
+    estimateChatTokens(plan.messages, plan.clientTools) + estimateTokens(plan.system ?? "");
   return Response.json({ input_tokens: tokens });
 }

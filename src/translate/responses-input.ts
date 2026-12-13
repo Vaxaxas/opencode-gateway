@@ -16,6 +16,7 @@ import {
   hasImageContent,
   normalizeImagePart,
   parseDataUrl,
+  tenantIdForApiKey,
   trimToBudget,
 } from "./common.ts";
 
@@ -44,6 +45,7 @@ export interface ResponsesPlan {
   previousResponseId: string | null;
   conversationId: string | null;
   sessionKey: string;
+  tenantId: string | null;
   inputItems: unknown[];
   originalInput: unknown;
   instructions: string | null;
@@ -187,6 +189,12 @@ function convertInput(
     throw badRequest("input must be a string or an array of items", "input");
   }
 
+  const mergeAssistantText = (existing: ChatMessage["content"], next: string): string | null => {
+    const prev = typeof existing === "string" ? existing : textFromContent(existing);
+    if (prev && next) return `${prev}\n${next}`;
+    return prev || next || null;
+  };
+
   const pushAssistantCall = (call: { id: string; name: string; arguments: string }) => {
     const last = messages.at(-1);
     const toolCall = {
@@ -194,8 +202,8 @@ function convertInput(
       type: "function" as const,
       function: { name: call.name, arguments: call.arguments },
     };
-    if (last && last.role === "assistant" && last.tool_calls?.length && !last.content) {
-      last.tool_calls.push(toolCall);
+    if (last && last.role === "assistant") {
+      last.tool_calls = [...(last.tool_calls ?? []), toolCall];
     } else {
       messages.push({ role: "assistant", content: null, tool_calls: [toolCall] });
     }
@@ -262,6 +270,18 @@ function convertInput(
           role: "user",
           content: mergeUserContent(pendingToolImages.splice(0), content as ChatMessage["content"]),
         });
+      } else if (mappedRole === "assistant") {
+        flushToolImages();
+        const last = messages.at(-1);
+        const text = typeof content === "string" ? content : textFromContent(content);
+        if (last && last.role === "assistant") {
+          // Merge assistant text onto the preceding assistant message (including
+          // one carrying tool_calls) so subsequent function_call_output items
+          // stay directly adjacent to assistant(tool_calls).
+          last.content = mergeAssistantText(last.content, text);
+        } else {
+          messages.push({ role: "assistant", content: content as ChatMessage["content"] });
+        }
       } else {
         flushToolImages();
         messages.push({ role: mappedRole, content: content as ChatMessage["content"] });
@@ -472,8 +492,10 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     throw badRequest("previous_response_id and conversation cannot be used together", "previous_response_id");
   }
 
+  const tenantId = opts.cfg.apiKeys.length > 1 ? tenantIdForApiKey(opts.apiKey) : null;
+
   const prior = body.previous_response_id
-    ? opts.store.getResponse(String(body.previous_response_id))
+    ? opts.store.getResponse(String(body.previous_response_id), tenantId)
     : null;
   if (body.previous_response_id && !prior) {
     throw notFound(`Previous response '${body.previous_response_id}' was not found`);
@@ -489,7 +511,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
   const customTools = new Set<string>();
   const priorInput = prior?.inputItems ?? [];
   const priorOutput = prior?.outputItems ?? [];
-  const conversationItems = conversationId ? opts.store.getConversationItems(conversationId) : [];
+  const conversationItems = conversationId ? opts.store.getConversationItems(conversationId, tenantId) : [];
   const itemIndex = new Map<string, unknown>();
   for (const item of [...priorInput, ...priorOutput, ...conversationItems]) {
     const rec = asRecord(item);
@@ -550,6 +572,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     priorSessionKey: prior?.sessionKey,
     explicitSession: opts.explicitSession,
     conversationId,
+    tenantId,
     apiKey: opts.apiKey,
     model: requestedModel,
     systemOrInstructions: instructions,
@@ -597,6 +620,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     previousResponseId: body.previous_response_id ? String(body.previous_response_id) : null,
     conversationId,
     sessionKey,
+    tenantId,
     inputItems: converted.items,
     originalInput: body.input,
     instructions,

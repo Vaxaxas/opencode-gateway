@@ -84,14 +84,10 @@ export async function handleAdmin(req: Request, url: URL, ctx: AppContext): Prom
         code: "invalid_config",
       });
     }
-    const prevInterval = ctx.cfg.probeIntervalMs;
     const next = mergeReloadableConfig(ctx.cfg, parsed);
     ctx.cfg = next;
     ctx.pool.setConfig(next);
     ctx.pool.reload(next.proxies, next.egressMode, next.allowDirect);
-    if (prevInterval <= 0 && next.probeIntervalMs > 0) {
-      ctx.pool.start();
-    }
     ctx.registry.setConfig(next);
     ctx.runner.setConfig(next);
     await ctx.registry.refresh();

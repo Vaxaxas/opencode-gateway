@@ -107,13 +107,22 @@ export function nextUtcMidnight(ts = Date.now()): number {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
 }
 
-export function retryAfterToMs(header: string | null, now = Date.now()): number {
-  if (!header) return Math.max(0, nextUtcMidnight(now) - now);
-  const seconds = Number(header);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-  const date = Date.parse(header);
+/** Parse an explicit HTTP Retry-After header into milliseconds, or null if absent/malformed. */
+export function parseRetryAfterHeader(header: string | null, now = Date.now()): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+  }
+  const date = Date.parse(trimmed);
   if (Number.isFinite(date)) return Math.max(0, date - now);
-  return Math.max(0, nextUtcMidnight(now) - now);
+  return null;
+}
+
+export function retryAfterToMs(header: string | null, now = Date.now()): number {
+  return parseRetryAfterHeader(header, now) ?? Math.max(0, nextUtcMidnight(now) - now);
 }
 
 export function sleep(ms: number): Promise<void> {

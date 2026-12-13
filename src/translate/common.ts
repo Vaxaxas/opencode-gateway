@@ -118,7 +118,7 @@ export function compactHistoryImages(
       if (part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url") {
         const img = (part as Record<string, unknown>).image_url as Record<string, unknown> | string | undefined;
         const url = typeof img === "string" ? img : typeof img?.url === "string" ? img.url : "";
-        if (url.startsWith("data:") || stripRemote) {
+        if (/^data:/i.test(url) || stripRemote) {
           if (remaining > 0 && !stripRemote) {
             remaining--;
             nextContent[j] = part;
@@ -155,7 +155,7 @@ export function estimateChatTokens(messages: ChatMessage[], tools?: ChatTool[]):
         if (part && typeof part === "object" && (part as Record<string, unknown>).type === "image_url") {
           const img = (part as Record<string, unknown>).image_url as Record<string, unknown> | string | undefined;
           const url = typeof img === "string" ? img : typeof img?.url === "string" ? img.url : "";
-          total += url.startsWith("data:") ? Math.max(256, Math.ceil(url.length / 4)) : 256;
+          total += /^data:/i.test(url) ? Math.max(256, Math.ceil(url.length / 4)) : 256;
         }
       }
     }
@@ -262,11 +262,17 @@ export function firstUserText(messages: ChatMessage[]): string {
   return "";
 }
 
+export function tenantIdForApiKey(apiKey: string): string {
+  const normalized = apiKey.trim() || "anonymous";
+  return hashKey("tenant", normalized).slice(0, 32);
+}
+
 export function deriveSessionKey(opts: {
   kind: "responses" | "messages";
   priorSessionKey?: string | null;
   explicitSession?: string | null;
   conversationId?: string | null;
+  tenantId?: string | null;
   apiKey: string;
   model: string;
   systemOrInstructions?: string | null;
@@ -274,8 +280,16 @@ export function deriveSessionKey(opts: {
   clientSeed?: string | null;
 }): string {
   if (opts.priorSessionKey) return opts.priorSessionKey;
-  if (opts.explicitSession) return `hdr:${hashKey("hdr", opts.explicitSession).slice(0, 40)}`;
-  if (opts.conversationId) return `conv:${hashKey("conversation", opts.conversationId).slice(0, 40)}`;
+  if (opts.explicitSession) {
+    return opts.tenantId
+      ? `hdr:${hashKey("hdr", opts.tenantId, opts.explicitSession).slice(0, 40)}`
+      : `hdr:${hashKey("hdr", opts.explicitSession).slice(0, 40)}`;
+  }
+  if (opts.conversationId) {
+    return opts.tenantId
+      ? `conv:${hashKey("conversation", opts.tenantId, opts.conversationId).slice(0, 40)}`
+      : `conv:${hashKey("conversation", opts.conversationId).slice(0, 40)}`;
+  }
   const prefix = opts.kind === "responses" ? "resp" : "msg";
   return `${prefix}:${hashKey(
     opts.kind,
@@ -415,11 +429,32 @@ export function ensureJsonArguments(value: string): string {
   }
 }
 
+/**
+ * Anthropic requires every `tool_use.input` to be a JSON object. Normalize
+ * empty, invalid, primitive, null, or array payloads into a JSON object.
+ */
+export function parseToolInputObject(value: string): { json: string; object: Record<string, unknown> } {
+  const trimmed = value.trim();
+  if (!trimmed) return { json: "{}", object: {} };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { json: trimmed, object: parsed as Record<string, unknown> };
+    }
+    const wrapped = { input: parsed };
+    return { json: JSON.stringify(wrapped), object: wrapped };
+  } catch {
+    const wrapped = { input: value };
+    return { json: JSON.stringify(wrapped), object: wrapped };
+  }
+}
+
 export interface InjectedToolRemap {
   fromName: string;
   targetName: string;
   commandKey: string;
   allowedProps: Set<string>;
+  propTypes?: Map<string, string>;
   timeoutInSeconds: boolean;
 }
 
@@ -433,10 +468,30 @@ export interface RemappedToolRecord {
   to: string;
 }
 
+function matchesJsonType(value: unknown, expectedType: string | undefined): boolean {
+  if (!expectedType) return true;
+  switch (expectedType) {
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return value !== null && typeof value === "object" && !Array.isArray(value);
+    default:
+      return true;
+  }
+}
+
 /**
  * When the model calls an injected OpenCode core tool (currently `shell`)
- * instead of an equivalent client tool (`bash`), check whether the client's
- * `bash` JSON schema safely accepts a `command`/`cmd` string with no other
+ * instead of an equivalent client tool (`bash`/`Bash`), check whether the client's
+ * tool JSON schema safely accepts a `command`/`cmd` string with no other
  * unsatisfiable required parameters. Never remap if the target schema does not
  * match cleanly.
  */
@@ -445,7 +500,9 @@ export function findInjectedToolRemap(
   clientTools: ChatTool[],
 ): InjectedToolRemap | null {
   if (injectedName !== "shell") return null;
-  const bashTool = clientTools.find((t) => t.function.name === "bash");
+  const bashTool =
+    clientTools.find((t) => t.function.name === "bash") ??
+    clientTools.find((t) => t.function.name.toLowerCase() === "bash");
   if (!bashTool) return null;
   const params = asRecord(bashTool.function.parameters);
   const props = asRecord(params?.properties);
@@ -462,6 +519,14 @@ export function findInjectedToolRemap(
   const required = Array.isArray(params?.required) ? params.required.map(String) : [];
   if (required.some((k) => k !== commandKey)) return null;
 
+  const propTypes = new Map<string, string>();
+  for (const [key, rawSchema] of Object.entries(props)) {
+    const schema = asRecord(rawSchema);
+    if (schema && typeof schema.type === "string") {
+      propTypes.set(key, schema.type);
+    }
+  }
+
   const timeoutProp = asRecord(props.timeout);
   const timeoutDesc = String(timeoutProp?.description ?? "");
   const timeoutInSeconds = /second/i.test(timeoutDesc) && !/milli/i.test(timeoutDesc);
@@ -471,6 +536,7 @@ export function findInjectedToolRemap(
     targetName: bashTool.function.name,
     commandKey,
     allowedProps: new Set(Object.keys(props)),
+    propTypes,
     timeoutInSeconds,
   };
 }
@@ -486,18 +552,27 @@ export function remapInjectedToolArgs(rawArgs: string, remap: InjectedToolRemap)
     return ensureJsonArguments(rawArgs);
   }
   const obj = asRecord(parsed);
-  if (!obj) return ensureJsonArguments(rawArgs);
+  if (!obj) return parseToolInputObject(rawArgs).json;
 
   const out: Record<string, unknown> = {};
-  if (typeof obj.command === "string") {
-    out[remap.commandKey] = obj.command;
+  const cmdVal =
+    typeof obj.command === "string"
+      ? obj.command
+      : typeof obj[remap.commandKey] === "string"
+        ? (obj[remap.commandKey] as string)
+        : undefined;
+  if (cmdVal !== undefined) {
+    out[remap.commandKey] = cmdVal;
   }
   for (const [k, v] of Object.entries(obj)) {
     if (k === "command" || k === remap.commandKey) continue;
     if (!remap.allowedProps.has(k)) continue;
-    if (k === "timeout" && typeof v === "number" && Number.isFinite(v) && remap.timeoutInSeconds && v >= 1000) {
-      out[k] = Math.max(1, Math.round(v / 1000));
-    } else {
+    const expectedType = remap.propTypes?.get(k);
+    if (k === "timeout" && typeof v === "number" && Number.isFinite(v)) {
+      let nextTimeout = remap.timeoutInSeconds && v >= 1000 ? Math.max(1, Math.round(v / 1000)) : v;
+      if (expectedType === "integer") nextTimeout = Math.round(nextTimeout);
+      if (matchesJsonType(nextTimeout, expectedType)) out[k] = nextTimeout;
+    } else if (matchesJsonType(v, expectedType)) {
       out[k] = v;
     }
   }

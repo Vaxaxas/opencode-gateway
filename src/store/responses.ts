@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { parseDataUrl } from "../translate/common.ts";
 import type { ChatMessage, TokenUsage } from "../upstream/types.ts";
 import { parseJson, serializeJson, type StoreDb } from "./db.ts";
 
 export interface StoredResponse {
   id: string;
   sessionKey: string;
+  tenantId?: string | null;
   requestedModel: string;
   upstreamModel: string;
   createdAt: number;
@@ -33,11 +35,70 @@ export interface SessionRecord {
 }
 
 const BLOB_PREFIX = "gwblob:";
-const DATA_IMAGE_RE = /^data:(image\/[^;,]+);base64,([\s\S]+)$/i;
+const BLOB_HASH_RE = /^gwblob:([0-9a-f]{64})$/;
+const STORED_BLOB_REF_RE = /"\$gwblob":"gwblob:([0-9a-f]{64})"/g;
+const LEGACY_MEDIA_REF_RE = /(?:"url"|"image_url"|"file_data"|"data"):"gwblob:([0-9a-f]{64})"/g;
 
 interface BlobEntry {
   mime: string;
   data: string;
+}
+
+interface BlobRef {
+  $gwblob: string;
+  kind: "data_url" | "base64";
+}
+
+interface LiteralRef {
+  $gwlit: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isBlobRef(value: unknown): value is BlobRef {
+  return (
+    isPlainObject(value) &&
+    typeof value.$gwblob === "string" &&
+    BLOB_HASH_RE.test(value.$gwblob) &&
+    (value.kind === "data_url" || value.kind === "base64")
+  );
+}
+
+function isLiteralRef(value: unknown): value is LiteralRef {
+  return isPlainObject(value) && typeof value.$gwlit === "string";
+}
+
+function stripInternalKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = stripInternalKeys(item);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  if (!isPlainObject(value)) return value;
+  let changed = "$gwblob" in value || "$gwlit" in value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === "$gwblob" || k === "$gwlit") continue;
+    const next = stripInternalKeys(v);
+    if (next !== v) changed = true;
+    out[k] = next;
+  }
+  return changed ? out : value;
+}
+
+function conversationStorageKey(id: string, tenantId?: string | null): string {
+  return tenantId ? `${tenantId}:${id}` : id;
+}
+
+function expiredPlaceholder(partType: unknown): Record<string, unknown> {
+  const type = partType === "input_image" || partType === "input_file" ? "input_text" : "text";
+  return { type, text: "[previous image expired]" };
 }
 
 export class ResponseStore {
@@ -56,12 +117,48 @@ export class ResponseStore {
     return `${BLOB_PREFIX}${sha256}`;
   }
 
-  private externalizeMedia(value: unknown, expiresAt: number): unknown {
+  private externalizeDataUrlField(value: unknown, expiresAt: number): unknown {
     if (typeof value === "string") {
-      const m = DATA_IMAGE_RE.exec(value);
-      if (!m) return value;
-      return this.upsertBlob(m[1]!.toLowerCase(), m[2]!, expiresAt);
+      if (BLOB_HASH_RE.test(value)) {
+        // Escape untrusted literal `gwblob:<sha256>` strings so hydration returns
+        // the literal string verbatim without resolving a cached blob, while
+        // still allowing legacy rows written prior to structured refs to hydrate.
+        return { $gwlit: value } satisfies LiteralRef;
+      }
+      const parsed = parseDataUrl(value);
+      if (!parsed || !parsed.mime.startsWith("image/") || !parsed.isBase64 || !parsed.payload.trim()) {
+        return value;
+      }
+      const ref = this.upsertBlob(parsed.mime.toLowerCase(), parsed.payload.trim(), expiresAt);
+      return { $gwblob: ref, kind: "data_url" } satisfies BlobRef;
     }
+    return stripInternalKeys(value);
+  }
+
+  private externalizeBase64Field(value: unknown, mime: unknown, expiresAt: number): unknown {
+    if (typeof value === "string") {
+      if (BLOB_HASH_RE.test(value)) {
+        return { $gwlit: value } satisfies LiteralRef;
+      }
+      if (
+        typeof mime === "string" &&
+        mime.trim().toLowerCase().startsWith("image/") &&
+        value.trim().length > 0
+      ) {
+        const ref = this.upsertBlob(mime.trim().toLowerCase(), value.trim(), expiresAt);
+        return { $gwblob: ref, kind: "base64" } satisfies BlobRef;
+      }
+      return value;
+    }
+    return stripInternalKeys(value);
+  }
+
+  /**
+   * Externalize inline base64 images strictly on known media fields rather than
+   * scanning arbitrary text strings. Internal `$gwblob`/`$gwlit` keys are only
+   * stripped inside media fields so unrelated client objects are never mutated.
+   */
+  private externalizeMedia(value: unknown, expiresAt: number): unknown {
     if (Array.isArray(value)) {
       let changed = false;
       const out = value.map((item) => {
@@ -71,29 +168,82 @@ export class ResponseStore {
       });
       return changed ? out : value;
     }
-    if (value && typeof value === "object") {
-      const rec = value as Record<string, unknown>;
-      if (
-        rec.type === "base64" &&
-        typeof rec.media_type === "string" &&
-        rec.media_type.toLowerCase().startsWith("image/") &&
-        typeof rec.data === "string" &&
-        rec.data.length > 0 &&
-        !rec.data.startsWith(BLOB_PREFIX)
-      ) {
-        const ref = this.upsertBlob(rec.media_type.toLowerCase(), rec.data, expiresAt);
-        return { ...rec, data: ref };
+    if (!isPlainObject(value)) return value;
+
+    const rec = value;
+
+    if (rec.type === "image_url" || rec.type === "input_image") {
+      if (typeof rec.image_url === "string") {
+        const nextUrl = this.externalizeDataUrlField(rec.image_url, expiresAt);
+        return nextUrl !== rec.image_url ? { ...rec, image_url: nextUrl } : rec;
       }
-      let changed = false;
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(rec)) {
-        const next = this.externalizeMedia(v, expiresAt);
-        if (next !== v) changed = true;
-        out[k] = next;
+      if (isPlainObject(rec.image_url)) {
+        const cleaned =
+          "$gwblob" in rec.image_url || "$gwlit" in rec.image_url
+            ? (stripInternalKeys(rec.image_url) as Record<string, unknown>)
+            : rec.image_url;
+        if ("url" in cleaned) {
+          const nextUrl = this.externalizeDataUrlField(cleaned.url, expiresAt);
+          if (nextUrl !== cleaned.url || cleaned !== rec.image_url) {
+            return { ...rec, image_url: { ...cleaned, url: nextUrl } };
+          }
+          return rec;
+        }
+        return cleaned !== rec.image_url ? { ...rec, image_url: cleaned } : rec;
       }
-      return changed ? out : value;
+      return rec;
     }
-    return value;
+
+    if (rec.type === "input_file" || rec.type === "file") {
+      if (rec.file_data !== undefined) {
+        const nextData = this.externalizeDataUrlField(rec.file_data, expiresAt);
+        return nextData !== rec.file_data ? { ...rec, file_data: nextData } : rec;
+      }
+      return rec;
+    }
+
+    if (rec.type === "image") {
+      if (isPlainObject(rec.source)) {
+        const src =
+          "$gwblob" in rec.source || "$gwlit" in rec.source
+            ? (stripInternalKeys(rec.source) as Record<string, unknown>)
+            : rec.source;
+        if (src.type === "base64" && src.data !== undefined) {
+          const nextData = this.externalizeBase64Field(src.data, src.media_type, expiresAt);
+          if (nextData !== src.data || src !== rec.source) {
+            return { ...rec, source: { ...src, data: nextData } };
+          }
+          return rec;
+        }
+        if (src.type === "url" && src.url !== undefined) {
+          const nextUrl = this.externalizeDataUrlField(src.url, expiresAt);
+          if (nextUrl !== src.url || src !== rec.source) {
+            return { ...rec, source: { ...src, url: nextUrl } };
+          }
+          return rec;
+        }
+        return src !== rec.source ? { ...rec, source: src } : rec;
+      }
+      if (rec.data !== undefined) {
+        const nextData = this.externalizeBase64Field(rec.data, rec.mimeType, expiresAt);
+        return nextData !== rec.data ? { ...rec, data: nextData } : rec;
+      }
+      return rec;
+    }
+
+    if (rec.type === "base64" && rec.data !== undefined) {
+      const nextData = this.externalizeBase64Field(rec.data, rec.media_type, expiresAt);
+      return nextData !== rec.data ? { ...rec, data: nextData } : rec;
+    }
+
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const next = this.externalizeMedia(v, expiresAt);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : value;
   }
 
   private loadBlob(sha256: string, cache: Map<string, BlobEntry | null>): BlobEntry | null {
@@ -106,38 +256,129 @@ export class ResponseStore {
     return entry;
   }
 
-  private hydrateMedia(value: unknown, cache: Map<string, BlobEntry | null>, rawBase64 = false): unknown {
-    if (typeof value === "string") {
-      if (!value.startsWith(BLOB_PREFIX)) return value;
-      const blob = this.loadBlob(value.slice(BLOB_PREFIX.length), cache);
-      if (!blob) return "";
-      return rawBase64 ? blob.data : `data:${blob.mime};base64,${blob.data}`;
+  private resolveMediaField(
+    field: unknown,
+    cache: Map<string, BlobEntry | null>,
+    defaultKind: "data_url" | "base64",
+  ): { found: boolean; value: unknown; missing: boolean } {
+    if (isLiteralRef(field)) {
+      return { found: true, value: field.$gwlit, missing: false };
     }
+    if (isBlobRef(field)) {
+      const sha256 = field.$gwblob.slice(BLOB_PREFIX.length);
+      const blob = this.loadBlob(sha256, cache);
+      if (!blob) return { found: true, value: null, missing: true };
+      const rawBase64 = field.kind === "base64";
+      return {
+        found: true,
+        value: rawBase64 ? blob.data : `data:${blob.mime};base64,${blob.data}`,
+        missing: false,
+      };
+    }
+    if (typeof field === "string") {
+      const legacy = BLOB_HASH_RE.exec(field);
+      if (!legacy) return { found: false, value: field, missing: false };
+      const blob = this.loadBlob(legacy[1]!, cache);
+      if (!blob) return { found: true, value: null, missing: true };
+      return {
+        found: true,
+        value: defaultKind === "base64" ? blob.data : `data:${blob.mime};base64,${blob.data}`,
+        missing: false,
+      };
+    }
+    return { found: false, value: field, missing: false };
+  }
+
+  private hydrateMedia(value: unknown, cache: Map<string, BlobEntry | null>): unknown {
     if (Array.isArray(value)) {
       let changed = false;
       const out = value.map((item) => {
-        const next = this.hydrateMedia(item, cache, false);
+        const next = this.hydrateMedia(item, cache);
         if (next !== item) changed = true;
         return next;
       });
       return changed ? out : value;
     }
-    if (value && typeof value === "object") {
-      const rec = value as Record<string, unknown>;
-      if (rec.type === "base64" && typeof rec.data === "string" && rec.data.startsWith(BLOB_PREFIX)) {
-        const nextData = this.hydrateMedia(rec.data, cache, true);
-        return nextData !== rec.data ? { ...rec, data: nextData } : rec;
+    if (!isPlainObject(value)) return value;
+
+    const rec = value;
+    if (rec.type === "image_url" || rec.type === "input_image") {
+      if (isLiteralRef(rec.image_url) || isBlobRef(rec.image_url) || typeof rec.image_url === "string") {
+        const res = this.resolveMediaField(rec.image_url, cache, "data_url");
+        if (res.missing) return expiredPlaceholder(rec.type);
+        if (res.found) return { ...rec, image_url: res.value };
+        return rec;
       }
-      let changed = false;
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(rec)) {
-        const next = this.hydrateMedia(v, cache, false);
-        if (next !== v) changed = true;
-        out[k] = next;
+      if (isPlainObject(rec.image_url)) {
+        const res = this.resolveMediaField(rec.image_url.url, cache, "data_url");
+        if (res.missing) return expiredPlaceholder(rec.type);
+        if (res.found) return { ...rec, image_url: { ...rec.image_url, url: res.value } };
       }
-      return changed ? out : value;
+      return rec;
     }
-    return value;
+
+    if (rec.type === "input_file" || rec.type === "file") {
+      const res = this.resolveMediaField(rec.file_data, cache, "data_url");
+      if (res.missing) return expiredPlaceholder(rec.type);
+      if (res.found) return { ...rec, file_data: res.value };
+      return rec;
+    }
+
+    if (rec.type === "image") {
+      if (isPlainObject(rec.source)) {
+        if (rec.source.type === "base64") {
+          const res = this.resolveMediaField(rec.source.data, cache, "base64");
+          if (res.missing) return expiredPlaceholder(rec.type);
+          if (res.found) return { ...rec, source: { ...rec.source, data: res.value } };
+        } else if (rec.source.type === "url") {
+          const res = this.resolveMediaField(rec.source.url, cache, "data_url");
+          if (res.missing) return expiredPlaceholder(rec.type);
+          if (res.found) return { ...rec, source: { ...rec.source, url: res.value } };
+        }
+      } else if (rec.data !== undefined) {
+        const res = this.resolveMediaField(rec.data, cache, "base64");
+        if (res.missing) return expiredPlaceholder(rec.type);
+        if (res.found) return { ...rec, data: res.value };
+      }
+      return rec;
+    }
+
+    if (rec.type === "base64") {
+      const res = this.resolveMediaField(rec.data, cache, "base64");
+      if (res.missing) return expiredPlaceholder(rec.type);
+      if (res.found) return { ...rec, data: res.value };
+      return rec;
+    }
+
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const next = this.hydrateMedia(v, cache);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : value;
+  }
+
+  private extendReferencedBlobs(rawJsons: string[], expiresAt: number): void {
+    const hashes = new Set<string>();
+    for (const raw of rawJsons) {
+      if (!raw.includes(BLOB_PREFIX)) continue;
+      for (const re of [STORED_BLOB_REF_RE, LEGACY_MEDIA_REF_RE]) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(raw)) !== null) {
+          hashes.add(m[1]!);
+        }
+      }
+    }
+    if (hashes.size === 0) return;
+    const stmt = this.core.db.query(
+      "UPDATE media_blobs SET expires_at = MAX(expires_at, ?) WHERE sha256 = ?",
+    );
+    for (const hash of hashes) {
+      stmt.run(expiresAt, hash);
+    }
   }
 
   // ---- sessions ----------------------------------------------------------
@@ -221,11 +462,12 @@ export class ResponseStore {
       this.core.db
         .query(
           `INSERT INTO responses
-             (id, session_key, requested_model, upstream_model, created_at, completed_at, status,
+             (id, session_key, tenant_id, requested_model, upstream_model, created_at, completed_at, status,
               store, previous_response_id, conversation_id, response_json, context_json,
               input_json, output_json, usage_json, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
+             tenant_id = COALESCE(excluded.tenant_id, responses.tenant_id),
              completed_at = excluded.completed_at,
              status = excluded.status,
              response_json = excluded.response_json,
@@ -238,6 +480,7 @@ export class ResponseStore {
         .run(
           r.id,
           r.sessionKey,
+          r.tenantId ?? null,
           r.requestedModel,
           r.upstreamModel,
           r.createdAt,
@@ -257,16 +500,41 @@ export class ResponseStore {
     tx();
   }
 
-  getResponse(id: string): StoredResponse | null {
+  getResponse(id: string, tenantId?: string | null): StoredResponse | null {
     if (this.core.isClosed) return null;
-    const row = this.core.db.query("SELECT * FROM responses WHERE id = ?").get(id) as Record<string, unknown> | null;
+    const now = Date.now();
+    const row = this.core.db
+      .query("SELECT * FROM responses WHERE id = ? AND expires_at > ?")
+      .get(id, now) as Record<string, unknown> | null;
     if (!row) return null;
+    let storedTenant = row.tenant_id == null ? null : String(row.tenant_id);
+    if (tenantId) {
+      if (storedTenant === null) {
+        // Legacy pre-migration row: claim ownership on first multi-tenant access
+        // so subsequent tenants cannot read or delete it.
+        const claimed = this.core.db
+          .query("UPDATE responses SET tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
+          .run(tenantId, id);
+        if (claimed.changes > 0) {
+          storedTenant = tenantId;
+        } else {
+          const refreshed = this.core.db
+            .query("SELECT tenant_id FROM responses WHERE id = ?")
+            .get(id) as { tenant_id: string | null } | null;
+          storedTenant = refreshed?.tenant_id ?? null;
+          if (storedTenant !== tenantId) return null;
+        }
+      } else if (storedTenant !== tenantId) {
+        return null;
+      }
+    }
     const blobCache = new Map<string, BlobEntry | null>();
     const rawContext = parseJson<ChatMessage[]>(row.context_json as string | null) ?? [];
     const rawInput = parseJson<unknown[]>(row.input_json as string | null) ?? [];
     return {
       id: String(row.id),
       sessionKey: String(row.session_key),
+      tenantId: storedTenant,
       requestedModel: String(row.requested_model),
       upstreamModel: String(row.upstream_model),
       createdAt: Number(row.created_at),
@@ -316,9 +584,11 @@ export class ResponseStore {
     this.core.db.query(`UPDATE responses SET ${sets.join(", ")} WHERE id = ?`).run(...(params as any[]));
   }
 
-  deleteResponse(id: string): boolean {
+  deleteResponse(id: string, tenantId?: string | null): boolean {
     if (this.core.isClosed) return false;
-    const result = this.core.db.query("DELETE FROM responses WHERE id = ?").run(id);
+    const result = tenantId
+      ? this.core.db.query("DELETE FROM responses WHERE id = ? AND (tenant_id IS NULL OR tenant_id = ?)").run(id, tenantId)
+      : this.core.db.query("DELETE FROM responses WHERE id = ?").run(id);
     return result.changes > 0;
   }
 
@@ -351,19 +621,46 @@ export class ResponseStore {
 
   // ---- conversations -----------------------------------------------------
 
-  ensureConversation(id: string): void {
-    if (this.core.isClosed) return;
-    const now = Date.now();
-    this.core.db
-      .query("INSERT OR IGNORE INTO conversations (id, created_at, updated_at) VALUES (?, ?, ?)")
-      .run(id, now, now);
+  private claimLegacyConversation(id: string, tenantId: string): void {
+    const scoped = conversationStorageKey(id, tenantId);
+    const hasScoped = this.core.db
+      .query("SELECT 1 FROM conversations WHERE id = ?")
+      .get(scoped);
+    if (hasScoped) return;
+    const tx = this.core.db.transaction(() => {
+      const legacy = this.core.db
+        .query("SELECT 1 FROM conversations WHERE id = ? AND tenant_id IS NULL")
+        .get(id);
+      if (!legacy) return;
+      const moved = this.core.db
+        .query("UPDATE conversations SET id = ?, tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
+        .run(scoped, tenantId, id);
+      if (moved.changes > 0) {
+        this.core.db
+          .query("UPDATE conversation_items SET conversation_id = ? WHERE conversation_id = ?")
+          .run(scoped, id);
+      }
+    });
+    tx();
   }
 
-  getConversationItems(id: string): unknown[] {
+  ensureConversation(id: string, tenantId?: string | null): void {
+    if (this.core.isClosed) return;
+    if (tenantId) this.claimLegacyConversation(id, tenantId);
+    const now = Date.now();
+    const key = conversationStorageKey(id, tenantId);
+    this.core.db
+      .query("INSERT OR IGNORE INTO conversations (id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
+      .run(key, tenantId ?? null, now, now);
+  }
+
+  getConversationItems(id: string, tenantId?: string | null): unknown[] {
     if (this.core.isClosed) return [];
+    if (tenantId) this.claimLegacyConversation(id, tenantId);
+    const key = conversationStorageKey(id, tenantId);
     const rows = this.core.db
       .query("SELECT item_json FROM conversation_items WHERE conversation_id = ? ORDER BY idx ASC")
-      .all(id) as Array<{ item_json: string }>;
+      .all(key) as Array<{ item_json: string }>;
     const blobCache = new Map<string, BlobEntry | null>();
     return rows
       .map((r) => parseJson<unknown>(r.item_json))
@@ -371,8 +668,10 @@ export class ResponseStore {
       .map((v) => this.hydrateMedia(v, blobCache));
   }
 
-  appendConversationItems(id: string, items: unknown[], ttlMs = 7 * 86_400_000): void {
+  appendConversationItems(id: string, items: unknown[], ttlMs = 7 * 86_400_000, tenantId?: string | null): void {
     if (this.core.isClosed || items.length === 0) return;
+    if (tenantId) this.claimLegacyConversation(id, tenantId);
+    const key = conversationStorageKey(id, tenantId);
     const insert = this.core.db.query(
       "INSERT INTO conversation_items (conversation_id, idx, item_json) VALUES (?, ?, ?)",
     );
@@ -380,17 +679,27 @@ export class ResponseStore {
       const now = Date.now();
       const expiresAt = now + ttlMs;
       this.core.db
-        .query("INSERT OR IGNORE INTO conversations (id, created_at, updated_at) VALUES (?, ?, ?)")
-        .run(id, now, now);
+        .query("INSERT OR IGNORE INTO conversations (id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .run(key, tenantId ?? null, now, now);
+      // Keep previously stored media blobs alive as long as the conversation stays active.
+      const existing = this.core.db
+        .query("SELECT item_json FROM conversation_items WHERE conversation_id = ?")
+        .all(key) as Array<{ item_json: string }>;
+      if (existing.length > 0) {
+        this.extendReferencedBlobs(
+          existing.map((r) => r.item_json),
+          expiresAt,
+        );
+      }
       const row = this.core.db
         .query("SELECT COALESCE(MAX(idx), -1) AS max_idx FROM conversation_items WHERE conversation_id = ?")
-        .get(id) as { max_idx: number } | null;
+        .get(key) as { max_idx: number } | null;
       let idx = (row?.max_idx ?? -1) + 1;
       for (const item of entries) {
         const compact = this.externalizeMedia(item, expiresAt);
-        insert.run(id, idx++, serializeJson(compact));
+        insert.run(key, idx++, serializeJson(compact));
       }
-      this.core.db.query("UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, id);
+      this.core.db.query("UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, key);
     });
     tx(items);
   }

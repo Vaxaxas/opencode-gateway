@@ -4,7 +4,7 @@ import type { EgressPool, Route, RouteLease } from "../pool/pool.ts";
 import { retryAfterFromHeader } from "../pool/pool.ts";
 import type { Logger } from "../util/log.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
-import { nextUtcMidnight } from "../util/text.ts";
+import { nextUtcMidnight, parseRetryAfterHeader } from "../util/text.ts";
 import { parseChatStream, UpstreamStreamError } from "./stream.ts";
 import type { TokenUsage, UpstreamCallOptions, UpstreamEvent, UpstreamRequest } from "./types.ts";
 import { EMPTY_USAGE } from "./types.ts";
@@ -85,8 +85,16 @@ export function isExactMidnightGate429(
   now = Date.now(),
 ): boolean {
   if (!quota || !rawRetryAfter || !rawRetryAfter.trim()) return false;
+  // Require a valid parsed header; malformed Retry-After must not fall back to
+  // UTC midnight and falsely trip midnight-gate detection.
+  const parsed = parseRetryAfterHeader(rawRetryAfter, now);
+  if (parsed === null) return false;
   const msToMidnight = Math.max(0, nextUtcMidnight(now) - now);
-  return msToMidnight > GATE_MIDNIGHT_TOLERANCE_MS && Math.abs(retryAfterMs - msToMidnight) <= GATE_MIDNIGHT_TOLERANCE_MS;
+  return (
+    msToMidnight > GATE_MIDNIGHT_TOLERANCE_MS &&
+    Math.abs(parsed - msToMidnight) <= GATE_MIDNIGHT_TOLERANCE_MS &&
+    Math.abs(retryAfterMs - msToMidnight) <= GATE_MIDNIGHT_TOLERANCE_MS
+  );
 }
 
 export class UpstreamRunner {
@@ -192,11 +200,18 @@ export class UpstreamRunner {
             const parsed = parseErrorBody(text);
             const rawRetryAfter = res.headers.get("retry-after");
             const now = Date.now();
+            const parsedRetryAfterMs = parseRetryAfterHeader(rawRetryAfter, now);
             const retryAfterMs =
-              !parsed.quota && !rawRetryAfter ? 15_000 : retryAfterFromHeader(rawRetryAfter);
+              parsedRetryAfterMs !== null
+                ? parsedRetryAfterMs
+                : !parsed.quota
+                  ? 15_000
+                  : retryAfterFromHeader(rawRetryAfter);
             const isFreeTier = apiKey === "public" && parsed.type !== "GoUsageLimitError";
             const exactMidnightGate =
-              isFreeTier && isExactMidnightGate429(rawRetryAfter, retryAfterMs, parsed.quota, now);
+              isFreeTier &&
+              parsedRetryAfterMs !== null &&
+              isExactMidnightGate429(rawRetryAfter, retryAfterMs, parsed.quota, now);
             const hasPayloadFields = Array.isArray(req.body?.messages) || Array.isArray(req.body?.tools);
             const fingerprintIncomplete = hasPayloadFields
               ? !bodyHasCliFingerprint(req.body)
@@ -348,6 +363,8 @@ export class UpstreamRunner {
           }
 
           let streamError: string | null = null;
+          let streamErrorStatus: number | undefined;
+          let shouldFailoverInBand429 = false;
           let streamFailed = false;
           let streamFailureMessage: string | null = null;
           let streamCompleted = false;
@@ -361,7 +378,19 @@ export class UpstreamRunner {
               abort: () => ctrl.abort(),
             })) {
               if (ev.type === "usage") usage = ev.usage;
-              if (ev.type === "error") streamError = ev.message;
+              if (ev.type === "error") {
+                streamError = ev.message;
+                streamErrorStatus = ev.status;
+                if (
+                  ev.status === 429 &&
+                  !emittedAny &&
+                  attempt < maxTotalAttempts - 1 &&
+                  this.pool.hasAlternative(opts.sessionKey, exclude, undefined, true)
+                ) {
+                  shouldFailoverInBand429 = true;
+                  break;
+                }
+              }
               if (ev.type === "text" || ev.type === "reasoning" || ev.type === "tool_start") {
                 emittedContent = true;
               }
@@ -388,10 +417,16 @@ export class UpstreamRunner {
               });
             } else if (streamError && !emittedContent) {
               if (!streamCompleted) ctrl.abort();
+              const resolvedStatus = streamErrorStatus ?? 502;
               release({
                 ok: false,
-                status: 502,
+                status: resolvedStatus,
                 countQuota: false,
+                // In-band SSE 429s lack HTTP Retry-After and gate-detection signals;
+                // never midnight-block an egress from an unverified in-band 429.
+                ...(resolvedStatus === 429
+                  ? { quotaExhausted: false, retryAfterMs: 15_000 }
+                  : {}),
                 error: streamError,
               });
             } else if (!streamCompleted && !streamError) {
@@ -414,6 +449,18 @@ export class UpstreamRunner {
                 error: streamError ?? undefined,
               });
             }
+          }
+          if (shouldFailoverInBand429) {
+            this.pool.clearSessionAffinity(opts.sessionKey);
+            if (country && !this.pool.hasAlternative(opts.sessionKey, exclude, country)) {
+              country = null;
+            }
+            this.log.warn("in-band 429 before content; failing over to another egress", {
+              route: route.id,
+              attempt: attempt + 1,
+              session: opts.sessionKey,
+            });
+            continue;
           }
           return;
         } catch (err) {

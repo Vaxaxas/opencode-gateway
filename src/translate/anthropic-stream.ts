@@ -3,11 +3,11 @@ import { EMPTY_USAGE } from "../upstream/types.ts";
 import type { SseWriter } from "../util/sse.ts";
 import { mintAnthropicMessageId, mintToolUseId, signThinking } from "../util/ids.ts";
 import {
-  ensureJsonArguments,
   estimateChatTokens,
   estimateTokens,
   filterAndRemapToolCalls,
   findInjectedToolRemap,
+  parseToolInputObject,
   remapInjectedToolArgs,
   usageToAnthropic,
   type DroppedToolRecord,
@@ -54,12 +54,7 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
     input.plan.injectedTools,
   );
   for (const call of acceptedCalls) {
-    let parsed: unknown = {};
-    try {
-      parsed = JSON.parse(call.arguments || "{}");
-    } catch {
-      parsed = { input: call.arguments };
-    }
+    const { object: parsed } = parseToolInputObject(call.arguments);
     const toolId = call.id.startsWith("toolu_") ? call.id : mintToolUseId();
     content.push({ type: "tool_use", id: toolId, name: call.name, input: parsed });
   }
@@ -202,9 +197,8 @@ export class AnthropicStream {
   private emitToolBlocks(): void {
     let index = this.blocks.length;
     for (const tool of this.tools.values()) {
-      const normalizedArgs = tool.remap
-        ? remapInjectedToolArgs(tool.args, tool.remap)
-        : ensureJsonArguments(tool.args);
+      const adapted = tool.remap ? remapInjectedToolArgs(tool.args, tool.remap) : tool.args;
+      const { json: normalizedArgs } = parseToolInputObject(adapted);
       tool.args = normalizedArgs;
       tool.call.arguments = normalizedArgs;
       this.emit({
@@ -325,6 +319,12 @@ export class AnthropicStream {
     if (this.failed) return {};
     this.closeBlock();
     this.emitToolBlocks();
+    if (this.blocks.length === 0 && this.tools.size === 0) {
+      // Match non-streaming buildAnthropicMessage(): always emit at least one
+      // content block (e.g. when every upstream tool call was a dropped injected tool).
+      this.startBlock("text");
+      this.closeBlock();
+    }
     const input = {
       plan: this.plan,
       text: this.text,
