@@ -72,6 +72,22 @@ export function logToolCallDiagnostics(
   }
 }
 
+const SHARED_DOT_PROJECT_ID = mintProjectId(".");
+
+function resolveProjectId(
+  sessionKey: string,
+  projectWorkdir: string | null | undefined,
+  defaultWorkdir: string,
+): string {
+  const explicit = projectWorkdir?.trim();
+  if (explicit && explicit !== ".") return mintProjectId(explicit);
+  const configured = defaultWorkdir.trim();
+  if (configured && configured !== ".") return mintProjectId(configured);
+  // Isolate sessions onto independent 40-hex project IDs when workdir is the
+  // neutral default "." so all exit IPs never share a single upstream project bucket.
+  return mintProjectId(`session:${sessionKey}`);
+}
+
 export function getOrCreateSession(
   ctx: AppContext,
   sessionKey: string,
@@ -81,14 +97,10 @@ export function getOrCreateSession(
   let session = ctx.store.getSession(sessionKey);
   if (!session) {
     const createdAt = Date.now();
-    const projectSeed =
-      projectWorkdir && projectWorkdir.trim() && projectWorkdir.trim() !== "."
-        ? projectWorkdir.trim()
-        : ctx.cfg.opencodeWorkdir;
     session = {
       key: sessionKey,
       upstreamSessionId: mintSessionId(sessionKey, createdAt),
-      projectId: mintProjectId(projectSeed),
+      projectId: resolveProjectId(sessionKey, projectWorkdir, ctx.cfg.opencodeWorkdir),
       createdAt,
       lastUsedAt: createdAt,
       requestedModel,
@@ -97,8 +109,19 @@ export function getOrCreateSession(
     };
     ctx.store.upsertSession(session);
   } else {
+    const now = Date.now();
+    if (session.projectId === SHARED_DOT_PROJECT_ID) {
+      const migrated = resolveProjectId(sessionKey, projectWorkdir, ctx.cfg.opencodeWorkdir);
+      if (migrated !== session.projectId) {
+        session.projectId = migrated;
+        session.lastUsedAt = now;
+        session.requestedModel = requestedModel;
+        ctx.store.upsertSession(session);
+        return session;
+      }
+    }
     ctx.store.touchSession(sessionKey, requestedModel);
-    session.lastUsedAt = Date.now();
+    session.lastUsedAt = now;
   }
   return session;
 }

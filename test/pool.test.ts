@@ -6,7 +6,9 @@ import { loadConfig } from "../src/config.ts";
 import { ModelRegistry } from "../src/models.ts";
 import { EgressPool } from "../src/pool/pool.ts";
 import { Store } from "../src/store.ts";
+import { getOrCreateSession } from "../src/routes/shared.ts";
 import { bodyHasCliFingerprint, isExactMidnightGate429, UpstreamRunner } from "../src/upstream/runner.ts";
+import { mintProjectId } from "../src/util/ids.ts";
 import { Logger } from "../src/util/log.ts";
 import { nextUtcMidnight, utcDay } from "../src/util/text.ts";
 
@@ -1853,5 +1855,142 @@ describe("egress pool", () => {
     expect(Date.now() - t0).toBeLessThan(110);
     expect(store2.getAffinity("s-auto-us")?.routeId).toBe("us-only");
     store2.close();
+  });
+
+  test("anti-poisoning caps consecutive unproven quota 429s at 4, reverts ALL routes in the burst, and isolates default projectId per session", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    try {
+      // 1. 6 unproven (requests=0) routes all returning 65-min refusal 429s:
+      // must stop at 4 hits and revert ALL 4 blocks to short cooldown instead of poisoning all 6.
+      let calls = 0;
+      (globalThis as any).fetch = async () => {
+        calls++;
+        return new Response(
+          JSON.stringify({
+            error: { type: "FreeUsageLimitError", message: "Free usage limit reached (utm_medium=refusal)" },
+          }),
+          { status: 429, headers: { "retry-after": "3900" } },
+        );
+      };
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        maxAttempts: 3,
+        quarantineMs: 25_000,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "u1", label: "u1", url: "http://127.0.0.1:19981", country: "US", tier: 1 },
+          { id: "u2", label: "u2", url: "http://127.0.0.1:19982", country: "DE", tier: 1 },
+          { id: "u3", label: "u3", url: "http://127.0.0.1:19983", country: "JP", tier: 1 },
+          { id: "u4", label: "u4", url: "http://127.0.0.1:19984", country: "SG", tier: 1 },
+          { id: "u5", label: "u5", url: "http://127.0.0.1:19985", country: "GB", tier: 1 },
+          { id: "u6", label: "u6", url: "http://127.0.0.1:19986", country: "FR", tier: 1 },
+        ],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      await expect(
+        runner
+          .stream(
+            {
+              baseUrl: "http://mock-upstream",
+              body: {},
+              sessionId: "ses_refusal",
+              projectId: "proj_refusal",
+              apiKey: "public",
+              userAgent: "opencode/latest/2.4.3/cli",
+              headerTimeoutMs: 5000,
+              chunkTimeoutMs: 5000,
+              totalTimeoutMs: 5000,
+            },
+            { sessionKey: "s-refusal-burst", model: "m", allowQuotaFailover: true },
+          )
+          .next(),
+      ).rejects.toMatchObject({ status: 429 });
+      expect(calls).toBe(4);
+      const stats1 = (pool.stats() as any).routes as Array<any>;
+      expect(stats1.every((r) => r.blockedUntil === null)).toBe(true);
+      expect(stats1.filter((r) => r.cooldownUntil !== null)).toHaveLength(4);
+      expect(stats1.filter((r) => r.cooldownUntil === null)).toHaveLength(2);
+
+      // 2. Heavy route (req>=50) followed by 2 low-usage active routes: ALL 3 reverted (not only the 2 active)
+      const store2 = new Store(":memory:");
+      const cfg2 = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        maxAttempts: 3,
+        quarantineMs: 25_000,
+        minRequestGapMs: 0,
+        proxies: [
+          { id: "h1", label: "h1", url: "http://127.0.0.1:19987", country: "SG", tier: 1 },
+          { id: "a1", label: "a1", url: "http://127.0.0.1:19988", country: "RO", tier: 1 },
+          { id: "a2", label: "a2", url: "http://127.0.0.1:19989", country: "PL", tier: 1 },
+        ],
+      };
+      const day = utcDay();
+      for (let i = 0; i < 60; i++) store2.incrementQuota("route:h1", day);
+      store2.incrementQuota("route:a1", day);
+      store2.incrementQuota("route:a2", day);
+      const pool2 = new EgressPool(cfg2 as any, store2, new Logger("none"));
+      pool2.list().find((r) => r.id === "h1")!.ewmaLatencyMs = 100;
+      pool2.list().find((r) => r.id === "a1")!.ewmaLatencyMs = 200;
+      pool2.list().find((r) => r.id === "a2")!.ewmaLatencyMs = 300;
+      const runner2 = new UpstreamRunner(cfg2 as any, pool2, new Logger("none"));
+      await expect(
+        runner2
+          .stream(
+            {
+              baseUrl: "http://mock-upstream",
+              body: {},
+              sessionId: "ses_mix",
+              projectId: "proj_mix",
+              apiKey: "public",
+              userAgent: "opencode/latest/2.4.3/cli",
+              headerTimeoutMs: 5000,
+              chunkTimeoutMs: 5000,
+              totalTimeoutMs: 5000,
+            },
+            { sessionKey: "s-mix-burst", model: "m", allowQuotaFailover: true },
+          )
+          .next(),
+      ).rejects.toMatchObject({ status: 429 });
+      const stats2 = (pool2.stats() as any).routes as Array<any>;
+      expect(stats2.every((r) => r.blockedUntil === null)).toBe(true);
+      expect(stats2.filter((r) => r.cooldownUntil !== null)).toHaveLength(3);
+      store2.close();
+
+      // 3. Default workdir "." produces distinct per-session projectId and migrates legacy shared "." rows
+      const store3 = new Store(":memory:");
+      const fakeCtx = { cfg: { ...testConfig(), opencodeWorkdir: "." }, store: store3 } as any;
+      const sA = getOrCreateSession(fakeCtx, "sess-a", "deepseek-v4.1-flash-free", ".");
+      const sB = getOrCreateSession(fakeCtx, "sess-b", "deepseek-v4.1-flash-free", ".");
+      const sA2 = getOrCreateSession(fakeCtx, "sess-a", "deepseek-v4.1-flash-free", ".");
+      expect(sA.projectId).toMatch(/^[0-9a-f]{40}$/);
+      expect(sA.projectId).not.toBe(mintProjectId("."));
+      expect(sA.projectId).not.toBe(sB.projectId);
+      expect(sA2.projectId).toBe(sA.projectId);
+
+      // Legacy session stuck on shared "." projectId migrates automatically on next touch
+      store3.upsertSession({
+        key: "sess-legacy",
+        upstreamSessionId: "ses_leg",
+        projectId: mintProjectId("."),
+        createdAt: 1,
+        lastUsedAt: 1,
+        requestedModel: "m",
+        country: null,
+        routeId: null,
+      });
+      const migrated = getOrCreateSession(fakeCtx, "sess-legacy", "m", ".");
+      expect(migrated.projectId).toBe(mintProjectId("session:sess-legacy"));
+      expect(store3.getSession("sess-legacy")?.projectId).toBe(mintProjectId("session:sess-legacy"));
+      store3.close();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
   });
 });

@@ -431,6 +431,7 @@ export class ResponseStore {
              (key, upstream_session_id, project_id, created_at, last_used_at, requested_model, country, route_id)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(key) DO UPDATE SET
+             project_id = excluded.project_id,
              last_used_at = excluded.last_used_at,
              requested_model = COALESCE(excluded.requested_model, sessions.requested_model),
              country = COALESCE(excluded.country, sessions.country),

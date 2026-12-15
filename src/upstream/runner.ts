@@ -50,6 +50,7 @@ function cancelledError(): GatewayError {
 
 const GATE_MIDNIGHT_TOLERANCE_MS = 5_000;
 const GATE_RETRY_BACKOFF_MS = 15_000;
+const MAX_CONSECUTIVE_QUOTA_HITS = 4;
 
 /**
  * Check whether the actual outgoing upstream request body carries both an
@@ -119,6 +120,7 @@ export class UpstreamRunner {
     const maxAttempts = Math.max(1, opts.attempts ?? this.cfg.maxAttempts);
     const maxTotalAttempts = Math.max(maxAttempts, this.pool.routeCount);
     const exclude = new Set<string>();
+    const allQuotaHits: Array<{ route: Route; egressId: string }> = [];
     const activeQuotaHits: Array<{ route: Route; egressId: string }> = [];
     const midnightGateEgressIds = new Set<string>();
     const deferredQuotaRoutes: Route[] = [];
@@ -267,7 +269,7 @@ export class UpstreamRunner {
               continue;
             }
 
-            const deferClear = parsed.quota && lowUsageActive;
+            const deferClear = parsed.quota;
             release({
               ok: false,
               status: 429,
@@ -281,24 +283,25 @@ export class UpstreamRunner {
             }
             lastError = rateLimited(parsed.message, retryAfterMs);
             if (parsed.quota) {
-              if (lowUsageActive) {
-                const egressId = route.egressKey ?? route.id;
-                if (!activeQuotaHits.some((h) => h.egressId === egressId)) {
-                  activeQuotaHits.push({ route, egressId });
-                }
+              const egressId = route.egressKey ?? route.id;
+              if (!allQuotaHits.some((h) => h.egressId === egressId)) {
+                allQuotaHits.push({ route, egressId });
               }
-              // If two proven low-usage active IPs both return FreeUsageLimitError
-              // for the same request, the upstream is almost certainly rejecting
-              // the request fingerprint/session rather than actual per-IP quotas.
-              // Revert both midnight blocks to short cooldowns and stop failing
-              // over so one bad request cannot poison the entire pool.
-              if (activeQuotaHits.length >= 2) {
+              if (lowUsageActive && !activeQuotaHits.some((h) => h.egressId === egressId)) {
+                activeQuotaHits.push({ route, egressId });
+              }
+              // Trip anti-poisoning when either 2 proven low-usage active IPs
+              // OR 4 distinct egress IPs in a row return FreeUsageLimitError for
+              // the same request. Revert EVERY egress blocked during this request
+              // to a short cooldown so one refused request cannot poison the pool.
+              if (activeQuotaHits.length >= 2 || allQuotaHits.length >= MAX_CONSECUTIVE_QUOTA_HITS) {
                 deferredQuotaRoutes.length = 0;
-                for (const hit of activeQuotaHits) {
+                for (const hit of allQuotaHits) {
                   this.pool.revertQuotaBlockToCooldown(hit.route);
                 }
-                this.log.warn("consecutive quota 429s across active egress IPs; reverting midnight blocks to cooldown", {
-                  routes: activeQuotaHits.map((h) => h.route.id),
+                this.log.warn("consecutive quota 429s across egress IPs; reverting blocks to cooldown", {
+                  reason: activeQuotaHits.length >= 2 ? "active_egresses" : "max_consecutive_hits",
+                  routes: allQuotaHits.map((h) => h.route.id),
                   session: opts.sessionKey,
                 });
                 throw rateLimited(parsed.message, this.cfg.quarantineMs);
