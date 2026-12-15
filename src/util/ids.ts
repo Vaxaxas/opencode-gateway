@@ -44,12 +44,12 @@ export function mintSessionId(seed: string, createdAt = Date.now()): string {
 
 /**
  * Derive a deterministic per-egress creation timestamp shifted backwards by
- * 1s..1h so the same conversation failing over or moving across distinct exit
+ * 1s..10m so the same conversation failing over or moving across distinct exit
  * IPs never shares an identical millisecond prefix in `ses_<12hex><14base62>`.
  */
 export function egressScopedCreatedAt(baseMs: number, seed: string): number {
   const digest = createHmac("sha256", "opencode-egress-created").update(seed).digest();
-  const offsetMs = 1_000 + (digest.readUInt32BE(0) % 3_600_000);
+  const offsetMs = 1_000 + (digest.readUInt32BE(0) % 600_000);
   return Math.max(1, baseMs - offsetMs);
 }
 

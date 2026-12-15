@@ -71,7 +71,7 @@ export interface CollectedCompletion {
 export interface UpstreamRequest {
   baseUrl: string;
   body: Record<string, unknown>;
-  sessionCreatedAt?: number;
+  sessionCreatedAt: number;
   projectId: string;
   apiKey: string;
   userAgent: string;

@@ -110,6 +110,7 @@ export function getOrCreateSession(
     const createdAt = Date.now();
     session = {
       key: sessionKey,
+      // Local/legacy column only; actual wire session IDs are minted per egress in UpstreamRunner.
       upstreamSessionId: mintSessionId(sessionKey, createdAt),
       projectId: resolveProjectId(sessionKey, projectWorkdir, ctx.cfg.opencodeWorkdir),
       createdAt,

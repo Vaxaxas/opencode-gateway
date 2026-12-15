@@ -192,7 +192,7 @@ export class UpstreamRunner {
             (route.identityScope =
               route.egressKey ?? (route.url ? `url:${shortHash("egress-url", route.url)}` : "direct"));
           const scopeSeed = `${opts.sessionKey}:${egressScope}`;
-          const sessionCreatedAt = egressScopedCreatedAt(req.sessionCreatedAt ?? fetchStart, scopeSeed);
+          const sessionCreatedAt = egressScopedCreatedAt(req.sessionCreatedAt, scopeSeed);
           const attemptSessionId = mintSessionId(scopeSeed, sessionCreatedAt);
           const attemptProjectId = mintProjectId(`${req.projectId}:${egressScope}`);
           const attemptHeaders: Record<string, string> = {

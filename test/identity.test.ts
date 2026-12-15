@@ -44,7 +44,7 @@ describe("identity", () => {
     const tB = egressScopedCreatedAt(base, "sess:v4:198.51.100.2");
     expect(tA1).toBe(tA2);
     expect(tA1).toBeLessThanOrEqual(base - 1_000);
-    expect(tA1).toBeGreaterThanOrEqual(base - 3_601_000);
+    expect(tA1).toBeGreaterThanOrEqual(base - 601_000);
     expect(tB).toBeLessThanOrEqual(base - 1_000);
     expect(tA1).not.toBe(tB);
 

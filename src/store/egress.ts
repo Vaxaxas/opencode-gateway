@@ -12,6 +12,7 @@ export interface QuotaRecord {
 
 export interface RouteStateRecord {
   routeId: string;
+  urlHash?: string | null;
   egressIp: string | null;
   egressKey: string | null;
   country: string | null;
@@ -200,9 +201,10 @@ export class EgressStore {
       this.core.db
         .query(
           `INSERT INTO route_state
-             (route_id, egress_ip, egress_key, country, latency_ms, healthy, checked_at, last_error)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             (route_id, url_hash, egress_ip, egress_key, country, latency_ms, healthy, checked_at, last_error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(route_id) DO UPDATE SET
+             url_hash = excluded.url_hash,
              egress_ip = excluded.egress_ip,
              egress_key = excluded.egress_key,
              country = excluded.country,
@@ -213,6 +215,7 @@ export class EgressStore {
         )
         .run(
           r.routeId,
+          r.urlHash ?? null,
           r.egressIp,
           r.egressKey,
           r.country,
@@ -229,6 +232,7 @@ export class EgressStore {
     const rows = this.core.db.query("SELECT * FROM route_state").all() as Array<Record<string, unknown>>;
     return rows.map((row) => ({
       routeId: String(row.route_id),
+      urlHash: row.url_hash == null ? null : String(row.url_hash),
       egressIp: row.egress_ip == null ? null : String(row.egress_ip),
       egressKey: row.egress_key == null ? null : String(row.egress_key),
       country: row.country == null ? null : String(row.country),

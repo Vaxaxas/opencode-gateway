@@ -501,6 +501,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -562,6 +563,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -790,6 +792,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -908,6 +911,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1033,6 +1037,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1069,6 +1074,7 @@ describe("egress pool", () => {
     const reqSpec = {
       baseUrl: "http://mock-upstream",
       body: {},
+      sessionCreatedAt: 1_797_366_000_000,
       projectId: "proj_1",
       apiKey: "public",
       userAgent: "opencode/latest/2.4.3/cli",
@@ -1191,6 +1197,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1233,6 +1240,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1469,6 +1477,7 @@ describe("egress pool", () => {
     const reqSpec = {
       baseUrl: "http://mock-upstream",
       body: {},
+      sessionCreatedAt: 1_797_366_000_000,
       projectId: "proj_1",
       apiKey: "",
       userAgent: "opencode/latest/2.4.3/cli",
@@ -1589,6 +1598,7 @@ describe("egress pool", () => {
     const reqSpec = {
       baseUrl: "http://mock-upstream",
       body: {},
+      sessionCreatedAt: 1_797_366_000_000,
       projectId: "proj_gate",
       apiKey: "public",
       userAgent: "opencode/latest/2.4.3/cli",
@@ -1746,6 +1756,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_4xx",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1794,6 +1805,7 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
+          sessionCreatedAt: 1_797_366_000_000,
           projectId: "proj_ib429",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1885,6 +1897,7 @@ describe("egress pool", () => {
             {
               baseUrl: "http://mock-upstream",
               body: {},
+              sessionCreatedAt: 1_797_366_000_000,
               projectId: "proj_refusal",
               apiKey: "public",
               userAgent: "opencode/latest/2.4.3/cli",
@@ -1932,6 +1945,7 @@ describe("egress pool", () => {
             {
               baseUrl: "http://mock-upstream",
               body: {},
+              sessionCreatedAt: 1_797_366_000_000,
               projectId: "proj_mix",
               apiKey: "public",
               userAgent: "opencode/latest/2.4.3/cli",
@@ -2165,6 +2179,134 @@ describe("egress pool", () => {
       expect(builtReq.headers.traceparent).toBeUndefined();
       expect(builtReq.headers.b3).toBeUndefined();
       storeReq.close();
+
+      // 1d. M1: route_state url_hash prevents reused route_id with a changed proxy URL
+      //     from inheriting the old IP's egressKey, identityScope, or healthy status on restart or reload,
+      //     while preserving matching URLs and legacy null-url_hash rows.
+      const storeUrlHash = new Store(":memory:");
+      const urlHashCaptured: Array<{ session: string; project: string }> = [];
+      (globalThis as any).fetch = async (url: string, init: any) => {
+        if (String(url).includes("trace")) return new Response("ip=198.51.100.88\nloc=JP\n", { status: 200 });
+        if (String(url).includes("/models")) return new Response("{}", { status: 200 });
+        const h = init.headers as Record<string, string>;
+        urlHashCaptured.push({
+          session: h["x-opencode-session"] ?? "",
+          project: h["x-opencode-project"] ?? "",
+        });
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      const baseHashCfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        probeIntervalMs: 60_000,
+        proxies: [{ id: "p-reuse", label: "p-reuse", url: "http://127.0.0.1:19981", country: "JP" }],
+      };
+      const poolOld = new EgressPool(baseHashCfg as any, storeUrlHash, new Logger("none"));
+      await poolOld.probeAll();
+      const savedStates = storeUrlHash.loadRouteStates();
+      expect(savedStates[0]?.urlHash).toMatch(/^[0-9a-f]{24}$/);
+
+      // Send a turn on the original URL so we can compare wire identities
+      const runnerOld = new UpstreamRunner(baseHashCfg as any, poolOld, new Logger("none"));
+      for await (const _ev of runnerOld.stream(
+        {
+          baseUrl: "http://127.0.0.1:9/v1",
+          body: { model: "m", stream: true },
+          sessionCreatedAt: fixedCreatedAt,
+          projectId: mintProjectId("session:s-reuse"),
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-reuse", model: "m" },
+      )) {
+        // drain
+      }
+
+      // Restart with the SAME URL -> trusted persisted state restored
+      const poolSameUrl = new EgressPool(baseHashCfg as any, storeUrlHash, new Logger("none"));
+      expect(poolSameUrl.list()[0]!.egressKey).toBe("v4:198.51.100.88");
+      expect(poolSameUrl.list()[0]!.identityScope).toBe("v4:198.51.100.88");
+      expect(poolSameUrl.list()[0]!.health).toBe("healthy");
+
+      // Restart with SAME route_id but DIFFERENT URL -> old IP state MUST be ignored
+      const changedUrlCfg = {
+        ...baseHashCfg,
+        proxies: [{ id: "p-reuse", label: "p-reuse", url: "http://127.0.0.1:19982", country: "DE" }],
+      };
+      const poolChanged = new EgressPool(changedUrlCfg as any, storeUrlHash, new Logger("none"));
+      const changedRoute = poolChanged.list()[0]!;
+      expect(changedRoute.egressIp).toBeNull();
+      expect(changedRoute.egressKey).toBeNull();
+      expect(changedRoute.identityScope).toBeNull();
+      expect(changedRoute.country).toBe("DE");
+      expect(changedRoute.health).toBe("unknown");
+
+      // Pre-probe request on changed URL must NOT reuse old IP's session/project/timestamp
+      const runnerChanged = new UpstreamRunner(changedUrlCfg as any, poolChanged, new Logger("none"));
+      for await (const _ev of runnerChanged.stream(
+        {
+          baseUrl: "http://127.0.0.1:9/v1",
+          body: { model: "m", stream: true },
+          sessionCreatedAt: fixedCreatedAt,
+          projectId: mintProjectId("session:s-reuse"),
+          apiKey: "public",
+          userAgent: "opencode/latest/2.4.3/cli",
+          headerTimeoutMs: 5000,
+          chunkTimeoutMs: 5000,
+          totalTimeoutMs: 5000,
+        },
+        { sessionKey: "s-reuse", model: "m" },
+      )) {
+        // drain
+      }
+      expect(urlHashCaptured).toHaveLength(2);
+      expect(urlHashCaptured[1]!.session).not.toBe(urlHashCaptured[0]!.session);
+      expect(urlHashCaptured[1]!.session.slice(4, 16)).not.toBe(urlHashCaptured[0]!.session.slice(4, 16));
+      expect(urlHashCaptured[1]!.project).not.toBe(urlHashCaptured[0]!.project);
+
+      // Reload with SAME route_id but DIFFERENT URL -> also ignores old persisted IP state
+      const poolReload = new EgressPool({ ...baseHashCfg, probeIntervalMs: 0 } as any, storeUrlHash, new Logger("none"));
+      poolReload.reload(
+        [{ id: "p-reuse", label: "p-reuse", url: "http://127.0.0.1:19983", country: "GB" }],
+        "proxy_only",
+        false,
+      );
+      const reloadedRoute = poolReload.list()[0]!;
+      expect(reloadedRoute.egressKey).toBeNull();
+      expect(reloadedRoute.identityScope).toBeNull();
+      expect(reloadedRoute.country).toBe("GB");
+      expect(reloadedRoute.health).toBe("unknown");
+
+      // Legacy row with url_hash = null is trusted once on upgrade
+      storeUrlHash.saveRouteState({
+        routeId: "p-legacy-url",
+        egressIp: "198.51.100.89",
+        egressKey: "v4:198.51.100.89",
+        country: "SG",
+        latencyMs: 30,
+        healthy: 1,
+        checkedAt: Date.now(),
+        lastError: null,
+      });
+      const poolLegacy = new EgressPool(
+        {
+          ...baseHashCfg,
+          proxies: [{ id: "p-legacy-url", label: "p-legacy-url", url: "http://127.0.0.1:19984", country: "SG" }],
+        } as any,
+        storeUrlHash,
+        new Logger("none"),
+      );
+      expect(poolLegacy.list()[0]!.egressKey).toBe("v4:198.51.100.89");
+      expect(poolLegacy.list()[0]!.identityScope).toBe("v4:198.51.100.89");
+      expect(poolLegacy.list()[0]!.health).toBe("healthy");
+      storeUrlHash.close();
 
       // 2. Explicit workdir is also session-scoped (no shared projectId across sessions) + migrates legacy shared hash
       const store2 = new Store(":memory:");

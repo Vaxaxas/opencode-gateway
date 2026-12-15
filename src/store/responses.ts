@@ -25,6 +25,11 @@ export interface StoredResponse {
 
 export interface SessionRecord {
   key: string;
+  /**
+   * Local/legacy session identifier retained for SQLite schema compatibility;
+   * actual wire `x-opencode-session` headers are minted per egress scope in
+   * `UpstreamRunner` from `(sessionKey, egressScope, createdAt)`.
+   */
   upstreamSessionId: string;
   projectId: string;
   createdAt: number;

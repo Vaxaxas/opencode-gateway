@@ -177,6 +177,7 @@ export class StoreDb {
 
       CREATE TABLE IF NOT EXISTS route_state (
         route_id TEXT PRIMARY KEY,
+        url_hash TEXT,
         egress_ip TEXT,
         egress_key TEXT,
         country TEXT,
@@ -202,6 +203,7 @@ export class StoreDb {
     `);
     this.ensureColumn("responses", "tenant_id", "TEXT");
     this.ensureColumn("conversations", "tenant_id", "TEXT");
+    this.ensureColumn("route_state", "url_hash", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {

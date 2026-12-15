@@ -1,6 +1,7 @@
 import type { Config, ProxyConfig } from "../config.ts";
 import type { Store } from "../store.ts";
 import { raceWithAbort } from "../util/http.ts";
+import { shortHash } from "../util/ids.ts";
 import type { Logger } from "../util/log.ts";
 import { normalizeEgressIp, sleep } from "../util/text.ts";
 import { probeEgress, type ProbeResult } from "./probe.ts";
@@ -257,6 +258,7 @@ export class RouteProber {
     }
     this.store.saveRouteState({
       routeId: route.id,
+      urlHash: shortHash("egress-url", route.url ?? "direct"),
       egressIp: route.egressIp,
       egressKey: route.egressKey,
       country: route.country,

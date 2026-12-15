@@ -1,6 +1,7 @@
 import type { Config, ProxyConfig } from "../config.ts";
 import { DIRECT_ROUTE_ID, maskedProxy } from "../config.ts";
 import type { Store } from "../store.ts";
+import { shortHash } from "../util/ids.ts";
 import type { Logger } from "../util/log.ts";
 import { nextUtcMidnight, retryAfterToMs, sleep, utcDay } from "../util/text.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
@@ -93,22 +94,27 @@ export class EgressPool implements LeaseReleaser {
       tier = 1,
     ) => {
       const state = saved.get(id);
+      const urlHash = shortHash("egress-url", url ?? "direct");
+      // Only trust persisted route state when its url_hash matches (or is null
+      // on legacy rows prior to migration), so reusing a route_id with a new
+      // proxy URL never inherits the old IP's egressKey, identityScope, or health.
+      const trusted = state && (state.urlHash == null || state.urlHash === urlHash) ? state : undefined;
       next.push({
         id,
         url,
         label,
         tier: Math.max(1, Math.floor(tier)),
         configuredCountry: country,
-        egressIp: state?.egressIp ?? null,
-        egressKey: state?.egressKey ?? null,
-        identityScope: state?.egressKey ?? null,
-        country: state?.country?.toUpperCase() ?? country,
-        latencyMs: state?.latencyMs ?? null,
-        ewmaLatencyMs: state?.latencyMs ?? null,
+        egressIp: trusted?.egressIp ?? null,
+        egressKey: trusted?.egressKey ?? null,
+        identityScope: trusted?.egressKey ?? null,
+        country: trusted?.country?.toUpperCase() ?? country,
+        latencyMs: trusted?.latencyMs ?? null,
+        ewmaLatencyMs: trusted?.latencyMs ?? null,
         health:
-          state?.healthy === 1
+          trusted?.healthy === 1
             ? "healthy"
-            : state?.healthy === 0 && state?.checkedAt && this.cfg.probeIntervalMs > 0
+            : trusted?.healthy === 0 && trusted?.checkedAt && this.cfg.probeIntervalMs > 0
               ? "unhealthy"
               : "unknown",
         failures: 0,
@@ -120,8 +126,8 @@ export class EgressPool implements LeaseReleaser {
         quotaUntil: 0,
         active: 0,
         lastRequestAt: 0,
-        lastProbeAt: state?.checkedAt ?? 0,
-        lastError: state?.lastError ?? null,
+        lastProbeAt: trusted?.checkedAt ?? 0,
+        lastError: trusted?.lastError ?? null,
         rpm: [],
       });
     };
@@ -159,6 +165,8 @@ export class EgressPool implements LeaseReleaser {
     ) => {
       const old = previous.get(url ?? "direct");
       const state = saved.get(id);
+      const urlHash = shortHash("egress-url", url ?? "direct");
+      const trusted = state && (state.urlHash == null || state.urlHash === urlHash) ? state : undefined;
       const normTier = Math.max(1, Math.floor(tier));
       if (old) {
         old.id = id;
@@ -177,12 +185,12 @@ export class EgressPool implements LeaseReleaser {
         label,
         tier: normTier,
         configuredCountry: country,
-        egressIp: state?.egressIp ?? null,
-        egressKey: state?.egressKey ?? null,
-        identityScope: state?.egressKey ?? null,
-        country: state?.country?.toUpperCase() ?? country,
-        latencyMs: state?.latencyMs ?? null,
-        ewmaLatencyMs: state?.latencyMs ?? null,
+        egressIp: trusted?.egressIp ?? null,
+        egressKey: trusted?.egressKey ?? null,
+        identityScope: trusted?.egressKey ?? null,
+        country: trusted?.country?.toUpperCase() ?? country,
+        latencyMs: trusted?.latencyMs ?? null,
+        ewmaLatencyMs: trusted?.latencyMs ?? null,
         health: "unknown",
         failures: 0,
         probeFailures: 0,
