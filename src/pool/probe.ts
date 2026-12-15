@@ -30,21 +30,31 @@ function parseTrace(text: string): Record<string, string> {
   return out;
 }
 
-async function fetchTrace(route: ProxyConfig | null, timeoutMs: number, signal?: AbortSignal): Promise<Response> {
+async function fetchTrace(
+  route: ProxyConfig | null,
+  userAgent: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Response> {
   return fetch("https://cloudflare.com/cdn-cgi/trace", {
     proxy: proxyOption(route),
     headers: {
       accept: "text/plain",
-      "user-agent": "opencode/latest/2.4.3/cli",
+      "user-agent": userAgent,
     },
     signal: combinedSignal(timeoutMs, signal),
   } as any);
 }
 
-async function fetchIpify(route: ProxyConfig | null, timeoutMs: number, signal?: AbortSignal): Promise<Response> {
+async function fetchIpify(
+  route: ProxyConfig | null,
+  userAgent: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Response> {
   return fetch("https://api.ipify.org?format=json", {
     proxy: proxyOption(route),
-    headers: { accept: "application/json", "user-agent": "opencode/latest/2.4.3/cli" },
+    headers: { accept: "application/json", "user-agent": userAgent },
     signal: combinedSignal(timeoutMs, signal),
   } as any);
 }
@@ -84,7 +94,7 @@ export async function probeEgress(
   let country: string | null = null;
 
   try {
-    const res = await fetchTrace(route, timeoutMs, signal);
+    const res = await fetchTrace(route, cfg.userAgent, timeoutMs, signal);
     if (res.ok) {
       const trace = parseTrace(await res.text());
       ip = trace.ip ?? null;
@@ -98,7 +108,7 @@ export async function probeEgress(
 
   if (!ip && !signal?.aborted) {
     try {
-      const res = await fetchIpify(route, timeoutMs, signal);
+      const res = await fetchIpify(route, cfg.userAgent, timeoutMs, signal);
       if (res.ok) {
         const body = (await res.json()) as { ip?: string };
         ip = body.ip ?? null;

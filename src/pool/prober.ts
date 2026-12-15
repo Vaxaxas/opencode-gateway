@@ -8,7 +8,7 @@ import { updateEwmaLatency } from "./strategy.ts";
 import type { Route } from "./types.ts";
 
 export class RouteProber {
-  private probeTimer?: ReturnType<typeof setInterval>;
+  private probeTimer?: ReturnType<typeof setTimeout>;
   private activeProbe: Promise<void> | null = null;
   private probeCtrl: AbortController | null = null;
   private probing = false;
@@ -25,19 +25,28 @@ export class RouteProber {
     private readonly isReadyFn: () => boolean,
   ) {}
 
+  private scheduleNext(): void {
+    if (this.probeTimer) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = undefined;
+    }
+    if (this.stopped || !this.running || this.cfg.probeIntervalMs <= 0) return;
+    // Apply +-15% jitter so periodic probes do not fire on an exact fleet-wide cadence.
+    const jitteredMs = Math.max(100, Math.round(this.cfg.probeIntervalMs * (0.85 + Math.random() * 0.3)));
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined;
+      if (this.stopped || !this.running || this.cfg.probeIntervalMs <= 0) return;
+      void this.probeAll().finally(() => this.scheduleNext());
+    }, jitteredMs);
+    this.probeTimer.unref?.();
+  }
+
   setConfig(cfg: Config): void {
     const prevInterval = this.cfg.probeIntervalMs;
     this.cfg = cfg;
     if (this.stopped || !this.running) return;
     if (prevInterval !== cfg.probeIntervalMs) {
-      if (this.probeTimer) {
-        clearInterval(this.probeTimer);
-        this.probeTimer = undefined;
-      }
-      if (cfg.probeIntervalMs > 0) {
-        this.probeTimer = setInterval(() => void this.probeAll(), cfg.probeIntervalMs);
-        this.probeTimer.unref?.();
-      }
+      this.scheduleNext();
     }
   }
 
@@ -50,15 +59,14 @@ export class RouteProber {
       return;
     }
     void this.probeAll();
-    this.probeTimer = setInterval(() => void this.probeAll(), this.cfg.probeIntervalMs);
-    this.probeTimer.unref?.();
+    this.scheduleNext();
   }
 
   stop(): void {
     this.stopped = true;
     this.running = false;
     this.pendingProbe = false;
-    if (this.probeTimer) clearInterval(this.probeTimer);
+    if (this.probeTimer) clearTimeout(this.probeTimer);
     this.probeTimer = undefined;
     this.probeCtrl?.abort(new Error("pool stopped"));
   }
@@ -101,10 +109,24 @@ export class RouteProber {
           if (this.stopped || ctrl.signal.aborted) break;
           this.pendingProbe = false;
           const routes = this.getRoutes();
-          const queue = routes.filter((r) => r.url);
-          // Direct is probed once as well; it is the baseline for the host IP.
-          const direct = routes.find((r) => !r.url);
-          if (direct) queue.unshift(direct);
+          const includeDirect =
+            this.cfg.egressMode === "direct" ||
+            (this.cfg.egressMode === "auto" && this.cfg.allowDirect);
+          const includeProxies = this.cfg.egressMode !== "direct";
+          const proxyQueue = includeProxies ? routes.filter((r) => !!r.url) : [];
+          // Randomize proxy probe order each pass to avoid a fixed fleet-wide probe sequence.
+          for (let i = proxyQueue.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            const tmp = proxyQueue[i]!;
+            proxyQueue[i] = proxyQueue[j]!;
+            proxyQueue[j] = tmp;
+          }
+          const queue: Route[] = [];
+          if (includeDirect) {
+            const direct = routes.find((r) => !r.url);
+            if (direct) queue.push(direct);
+          }
+          queue.push(...proxyQueue);
 
           let cursor = 0;
           const workers = Array.from({ length: Math.max(1, this.cfg.probeConcurrency) }, async () => {

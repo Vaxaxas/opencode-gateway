@@ -123,8 +123,14 @@ function finalize(opts: FinalizeOptions): Record<string, unknown> {
   if (plan.stop && plan.stop.length > 0) body.stop = plan.stop;
   if (plan.responseFormat) body.response_format = plan.responseFormat;
   if (resolvedEffort) body.reasoning_effort = resolvedEffort;
-  if (opts.user) body.user = opts.user;
-  if (opts.promptCacheKey) body.prompt_cache_key = opts.promptCacheKey;
+  // Never forward raw client tracking identifiers (e.g. Claude Code's
+  // metadata.user_id or OpenAI user/prompt_cache_key) to the free-tier upstream,
+  // as constant account/user strings correlate distinct exit IPs together.
+  const isFreeUpstream = (cfg.upstreamApiKey.trim() || "public") === "public";
+  if (!isFreeUpstream) {
+    if (opts.user) body.user = opts.user;
+    if (opts.promptCacheKey) body.prompt_cache_key = opts.promptCacheKey;
+  }
   return body;
 }
 

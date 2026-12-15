@@ -74,8 +74,7 @@ export function logToolCallDiagnostics(
 
 const SHARED_DOT_PROJECT_ID = mintProjectId(".");
 
-function resolveProjectId(
-  sessionKey: string,
+function legacySharedProjectId(
   projectWorkdir: string | null | undefined,
   defaultWorkdir: string,
 ): string {
@@ -83,8 +82,20 @@ function resolveProjectId(
   if (explicit && explicit !== ".") return mintProjectId(explicit);
   const configured = defaultWorkdir.trim();
   if (configured && configured !== ".") return mintProjectId(configured);
-  // Isolate sessions onto independent 40-hex project IDs when workdir is the
-  // neutral default "." so all exit IPs never share a single upstream project bucket.
+  return SHARED_DOT_PROJECT_ID;
+}
+
+function resolveProjectId(
+  sessionKey: string,
+  projectWorkdir: string | null | undefined,
+  defaultWorkdir: string,
+): string {
+  const explicit = projectWorkdir?.trim();
+  if (explicit && explicit !== ".") return mintProjectId(`session:${sessionKey}:${explicit}`);
+  const configured = defaultWorkdir.trim();
+  if (configured && configured !== ".") return mintProjectId(`session:${sessionKey}:${configured}`);
+  // Isolate every session onto an independent 40-hex project ID so distinct
+  // sessions, tenants, and exit IPs never collide on a shared upstream project bucket.
   return mintProjectId(`session:${sessionKey}`);
 }
 
@@ -110,7 +121,8 @@ export function getOrCreateSession(
     ctx.store.upsertSession(session);
   } else {
     const now = Date.now();
-    if (session.projectId === SHARED_DOT_PROJECT_ID) {
+    const legacyShared = legacySharedProjectId(projectWorkdir, ctx.cfg.opencodeWorkdir);
+    if (session.projectId === SHARED_DOT_PROJECT_ID || session.projectId === legacyShared) {
       const migrated = resolveProjectId(sessionKey, projectWorkdir, ctx.cfg.opencodeWorkdir);
       if (migrated !== session.projectId) {
         session.projectId = migrated;
@@ -135,6 +147,7 @@ export function buildUpstreamRequest(
     baseUrl: ctx.cfg.upstreamBaseUrl,
     body,
     sessionId: session.upstreamSessionId,
+    sessionCreatedAt: session.createdAt,
     projectId: session.projectId,
     apiKey: ctx.cfg.upstreamApiKey,
     userAgent: ctx.cfg.userAgent,

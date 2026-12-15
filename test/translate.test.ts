@@ -2340,6 +2340,37 @@ describe("translation & SSE regression fixes", () => {
       );
       expect(rXhigh.reasoningEffort).toBe("max");
       expect((buildResponsesChat(rXhigh, cfg) as any).reasoning_effort).toBe("max");
+
+      // 4. Free-tier upstream strips client tracking fields (user / prompt_cache_key), paid key preserves them
+      const aWithMeta = prepareMessages(
+        {
+          model: "deepseek-v4.1-flash-free",
+          max_tokens: 128,
+          metadata: { user_id: "user_deadbeef_account_1111_session_2222" },
+          messages: [{ role: "user", content: "hi" }],
+        },
+        { cfg, registry: reg, apiKey: "k" },
+      );
+      const freeAnthropicBody = buildAnthropicChat(aWithMeta, { ...cfg, upstreamApiKey: "public" }) as any;
+      expect(freeAnthropicBody.user).toBeUndefined();
+      const paidAnthropicBody = buildAnthropicChat(aWithMeta, { ...cfg, upstreamApiKey: "sk-paid-key" }) as any;
+      expect(paidAnthropicBody.user).toBe("user_deadbeef_account_1111_session_2222");
+
+      const rWithTracking = prepareResponses(
+        {
+          model: "deepseek-v4.1-flash-free",
+          input: "hello",
+          user: "client-user-fixed",
+          prompt_cache_key: "cache-key-fixed",
+        },
+        { cfg, registry: reg, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+      );
+      const freeRespBody = buildResponsesChat(rWithTracking, { ...cfg, upstreamApiKey: "public" }) as any;
+      expect(freeRespBody.user).toBeUndefined();
+      expect(freeRespBody.prompt_cache_key).toBeUndefined();
+      const paidRespBody = buildResponsesChat(rWithTracking, { ...cfg, upstreamApiKey: "sk-paid-key" }) as any;
+      expect(paidRespBody.user).toBe("client-user-fixed");
+      expect(paidRespBody.prompt_cache_key).toBe("cache-key-fixed");
     } finally {
       globalThis.fetch = origFetch;
     }

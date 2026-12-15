@@ -1993,4 +1993,193 @@ describe("egress pool", () => {
       store.close();
     }
   });
+
+  test("cross-IP isolation rotates session/project/trace on failover, scopes explicit workdir per session, and filters prober by egressMode", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    try {
+      // 1. Per-attempt fresh traceparent/b3 + per-egress sessionId/projectId on failover vs same-egress stability
+      const captured: Array<{
+        proxy: string;
+        session: string;
+        project: string;
+        traceparent: string;
+        b3: string;
+      }> = [];
+      let failFirst = true;
+      (globalThis as any).fetch = async (_url: string, init: any) => {
+        const h = init.headers as Record<string, string>;
+        captured.push({
+          proxy: String(init.proxy?.url ?? "direct"),
+          session: h["x-opencode-session"] ?? "",
+          project: h["x-opencode-project"] ?? "",
+          traceparent: h.traceparent ?? "",
+          b3: h.b3 ?? "",
+        });
+        if (failFirst) {
+          failFirst = false;
+          return new Response(
+            JSON.stringify({ type: "error", error: { type: "FreeUsageLimitError", message: "Free usage limit reached" } }),
+            { status: 429, headers: { "content-type": "application/json", "retry-after": "3900" } },
+          );
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      };
+
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        probeIntervalMs: 0,
+        quarantineMs: 5_000,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19971", country: "US" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19972", country: "DE" },
+        ],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const routes = pool.list();
+      routes[0]!.egressIp = "198.51.100.71";
+      routes[0]!.egressKey = "v4:198.51.100.71";
+      routes[0]!.latencyMs = 20;
+      routes[0]!.ewmaLatencyMs = 20;
+      routes[0]!.health = "healthy";
+      routes[1]!.egressIp = "198.51.100.72";
+      routes[1]!.egressKey = "v4:198.51.100.72";
+      routes[1]!.latencyMs = 200;
+      routes[1]!.ewmaLatencyMs = 200;
+      routes[1]!.health = "healthy";
+
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      const fixedCreatedAt = Date.now() - 5_000;
+      const runOnce = async () => {
+        for await (const _ev of runner.stream(
+          {
+            baseUrl: "http://127.0.0.1:9/v1",
+            body: {
+              model: "m",
+              stream: true,
+              messages: [{ role: "system", content: "<env>\n  Working directory: .\n</env>" }],
+              tools: ["edit", "glob", "grep", "read", "shell"].map((name) => ({ type: "function", function: { name } })),
+            },
+            sessionId: "ses_base",
+            sessionCreatedAt: fixedCreatedAt,
+            projectId: mintProjectId("session:s-iso"),
+            apiKey: "public",
+            userAgent: "opencode/latest/2.4.3/cli",
+            headerTimeoutMs: 5000,
+            chunkTimeoutMs: 5000,
+            totalTimeoutMs: 5000,
+          },
+          { sessionKey: "s-iso", model: "m", allowQuotaFailover: true },
+        )) {
+          // drain
+        }
+      };
+
+      // Turn 1 fails over from p1 -> p2; Turn 2 sticks on p2.
+      await runOnce();
+      await runOnce();
+
+      expect(captured).toHaveLength(3);
+      const [att1, att2, turn2] = captured as [typeof captured[0], typeof captured[0], typeof captured[0]];
+      expect(att1.proxy).not.toBe(att2.proxy);
+      expect(att2.proxy).toBe(turn2.proxy);
+      // Failover across IPs must emit disjoint session, project, traceparent, and b3
+      expect(att1.session).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+      expect(att2.session).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+      expect(att1.project).toMatch(/^[0-9a-f]{40}$/);
+      expect(att2.project).toMatch(/^[0-9a-f]{40}$/);
+      expect(att1.session).not.toBe(att2.session);
+      expect(att1.project).not.toBe(att2.project);
+      expect(att1.traceparent).not.toBe(att2.traceparent);
+      expect(att1.b3).not.toBe(att2.b3);
+      // Same session staying on p2 keeps stable session + project, with fresh trace headers
+      expect(turn2.session).toBe(att2.session);
+      expect(turn2.project).toBe(att2.project);
+      expect(turn2.traceparent).not.toBe(att2.traceparent);
+      expect(turn2.b3).not.toBe(att2.b3);
+
+      // 2. Explicit workdir is also session-scoped (no shared projectId across sessions) + migrates legacy shared hash
+      const store2 = new Store(":memory:");
+      const fakeCtx = { cfg: { ...testConfig(), opencodeWorkdir: "/workspace/shared" }, store: store2 } as any;
+      const wA = getOrCreateSession(fakeCtx, "sess-w1", "m", "/workspace/app");
+      const wB = getOrCreateSession(fakeCtx, "sess-w2", "m", "/workspace/app");
+      expect(wA.projectId).not.toBe(mintProjectId("/workspace/app"));
+      expect(wA.projectId).not.toBe(wB.projectId);
+      store2.upsertSession({
+        key: "sess-w-legacy",
+        upstreamSessionId: "ses_leg_w",
+        projectId: mintProjectId("/workspace/app"),
+        createdAt: 1,
+        lastUsedAt: 1,
+        requestedModel: "m",
+        country: null,
+        routeId: null,
+      });
+      const migratedW = getOrCreateSession(fakeCtx, "sess-w-legacy", "m", "/workspace/app");
+      expect(migratedW.projectId).toBe(mintProjectId("session:sess-w-legacy:/workspace/app"));
+      store2.close();
+
+      // 3. RouteProber honors egressMode/allowDirect and probeEgress uses cfg.userAgent
+      const probedTargets: Array<{ url: string; proxy: string; ua: string }> = [];
+      (globalThis as any).fetch = async (url: string, init: any) => {
+        probedTargets.push({
+          url: String(url),
+          proxy: init?.proxy === false ? "direct" : String(init?.proxy?.url ?? "direct"),
+          ua: String(init?.headers?.["user-agent"] ?? ""),
+        });
+        if (String(url).includes("trace")) return new Response("ip=198.51.100.90\nloc=SG\n", { status: 200 });
+        return new Response("{}", { status: 200 });
+      };
+
+      const storeDirect = new Store(":memory:");
+      const directPool = new EgressPool(
+        {
+          ...testConfig(),
+          egressMode: "direct" as const,
+          allowDirect: true,
+          probeIntervalMs: 60_000,
+          userAgent: "opencode/latest/2.5.1/cli",
+          proxies: [
+            { id: "p1", label: "p1", url: "http://127.0.0.1:19973", country: "US" },
+            { id: "p2", label: "p2", url: "http://127.0.0.1:19974", country: "DE" },
+          ],
+        } as any,
+        storeDirect,
+        new Logger("none"),
+      );
+      await directPool.probeAll();
+      expect(probedTargets.length).toBeGreaterThan(0);
+      expect(probedTargets.every((t) => t.proxy === "direct")).toBe(true);
+      expect(probedTargets.every((t) => t.ua === "opencode/latest/2.5.1/cli")).toBe(true);
+      storeDirect.close();
+
+      probedTargets.length = 0;
+      const storeAutoNoDirect = new Store(":memory:");
+      const autoNoDirectPool = new EgressPool(
+        {
+          ...testConfig(),
+          egressMode: "auto" as const,
+          allowDirect: false,
+          probeIntervalMs: 60_000,
+          userAgent: "opencode/latest/2.5.1/cli",
+          proxies: [{ id: "p1", label: "p1", url: "http://127.0.0.1:19975", country: "US" }],
+        } as any,
+        storeAutoNoDirect,
+        new Logger("none"),
+      );
+      await autoNoDirectPool.probeAll();
+      expect(probedTargets.length).toBeGreaterThan(0);
+      expect(probedTargets.some((t) => t.proxy === "direct")).toBe(false);
+      expect(probedTargets.every((t) => t.proxy === "http://127.0.0.1:19975")).toBe(true);
+      storeAutoNoDirect.close();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
 });
