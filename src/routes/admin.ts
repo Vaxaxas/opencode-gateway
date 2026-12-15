@@ -52,6 +52,7 @@ export async function handleAdmin(req: Request, url: URL, ctx: AppContext): Prom
         opencodePlatform: cfg.opencodePlatform,
         injectEnvBlock: cfg.injectEnvBlock,
         injectCoreTools: cfg.injectCoreTools,
+        aliasClaudeTools: cfg.aliasClaudeTools,
         apiKeys: cfg.apiKeys.map(maskSecret),
         adminToken: cfg.adminToken ? "***" : null,
         proxies: cfg.proxies.map((p) => ({

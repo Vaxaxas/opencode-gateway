@@ -193,9 +193,24 @@ describe("identity", () => {
       expect(restoreToolName(restoreToolName(alias, map), map)).toBe(orig);
     }
 
-    // Zero-injection (paid) mode leaves all tool names verbatim.
+    // Zero-injection (paid) mode leaves all tool names verbatim when ALIAS_CLAUDE_TOOLS is unset.
     const paidCfg = loadConfig({ INJECT_CORE_TOOLS: "0" });
+    expect(paidCfg.aliasClaudeTools).toBe(false);
     expect(buildToolAliasMap({ clientTools: mk(claudeTools), cfg: paidCfg }).toUpstream.size).toBe(0);
+
+    // Independent toggle: ALIAS_CLAUDE_TOOLS=0 disables tool aliasing even when INJECT_CORE_TOOLS=1.
+    const filterOffCfg = loadConfig({ INJECT_CORE_TOOLS: "1", ALIAS_CLAUDE_TOOLS: "0" });
+    expect(filterOffCfg.injectCoreTools).toBe(true);
+    expect(filterOffCfg.aliasClaudeTools).toBe(false);
+    expect(buildToolAliasMap({ clientTools: mk(claudeTools), cfg: filterOffCfg }).toUpstream.size).toBe(0);
+
+    // Independent toggle: ALIAS_CLAUDE_TOOLS=1 enables tool aliasing even when INJECT_CORE_TOOLS=0.
+    const filterOnlyCfg = loadConfig({ INJECT_CORE_TOOLS: "0", ALIAS_CLAUDE_TOOLS: "1" });
+    expect(filterOnlyCfg.injectCoreTools).toBe(false);
+    expect(filterOnlyCfg.aliasClaudeTools).toBe(true);
+    expect(buildToolAliasMap({ clientTools: mk(claudeTools), cfg: filterOnlyCfg }).toUpstream.get("NotebookEdit")).toBe(
+      "patch_cell",
+    );
   });
 });
 

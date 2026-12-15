@@ -63,7 +63,8 @@ traceparent: 00-<trace>-<span>-01
 ```
 
 - Gateway 預設在免費層補上逐請求對齊客戶端平台的 `<env>` 與 core tools（`INJECT_ENV_BLOCK=1`、`INJECT_CORE_TOOLS=1`）；若客戶端已自帶 `<env>` 則不覆寫，無標頭時保持中性 `Working directory: .` 且不假設 Windows/Linux。
-- 付費 `UPSTREAM_API_KEY` 可將兩者皆設為 `0`。
+- 針對第三方 Coding Agent 工具集指紋（如 Claude Code 內建工具名），Gateway 預設透過 `ALIAS_CLAUDE_TOOLS=1`（未設定時跟隨 `INJECT_CORE_TOOLS`）在出站時將簽名工具名雙向替換為無子字串重疊的別名並於回應還原；可單獨設 `ALIAS_CLAUDE_TOOLS=0` 關閉而不影響 `INJECT_CORE_TOOLS`。
+- 付費 `UPSTREAM_API_KEY` 可將三者皆設為 `0`（將 `INJECT_CORE_TOOLS=0` 時 `ALIAS_CLAUDE_TOOLS` 預設亦關閉）。
 - 上游一律 `stream: true`；非串流 client 由 gateway 聚合。
 - 用 `max_completion_tokens`，不是舊的 `max_tokens`（官方 2.4.3 就是這樣送）。
 - `tool_choice: "none"` 只在 `INJECT_CORE_TOOLS=1` 且 client 完全沒 tools 時使用，避免模型呼叫被注入的 core tools；有 client tools 時保留 client 的 choice。

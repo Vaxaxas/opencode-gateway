@@ -30,6 +30,7 @@ export interface Config {
   opencodePlatform: string;
   injectEnvBlock: boolean;
   injectCoreTools: boolean;
+  aliasClaudeTools: boolean;
   userAgent: string;
 
   defaultModel: string;
@@ -255,6 +256,7 @@ export function mergeReloadableConfig(current: Config, next: Config): Config {
     opencodePlatform: next.opencodePlatform,
     injectEnvBlock: next.injectEnvBlock,
     injectCoreTools: next.injectCoreTools,
+    aliasClaudeTools: next.aliasClaudeTools,
   };
 }
 
@@ -363,6 +365,8 @@ export function loadConfig(env?: Record<string, string | undefined>): Config {
   }
 
   const version = str(effectiveEnv, "OPENCODE_VERSION", "2.4.3");
+  const injectCoreTools = bool(effectiveEnv, "INJECT_CORE_TOOLS", true);
+  const aliasClaudeTools = bool(effectiveEnv, "ALIAS_CLAUDE_TOOLS", injectCoreTools);
   const isolationMode = str(effectiveEnv, "ISOLATION_MODE", "balanced") === "strict" ? "strict" : "balanced";
   const rawEgressMode = str(effectiveEnv, "EGRESS_MODE", "auto");
   if (rawEgressMode !== "auto" && rawEgressMode !== "proxy_only" && rawEgressMode !== "direct") {
@@ -387,7 +391,8 @@ export function loadConfig(env?: Record<string, string | undefined>): Config {
     opencodeWorkdir: str(effectiveEnv, "OPENCODE_WORKDIR", "."),
     opencodePlatform: str(effectiveEnv, "OPENCODE_PLATFORM", "unknown"),
     injectEnvBlock: bool(effectiveEnv, "INJECT_ENV_BLOCK", true),
-    injectCoreTools: bool(effectiveEnv, "INJECT_CORE_TOOLS", true),
+    injectCoreTools,
+    aliasClaudeTools,
     userAgent: `opencode/latest/${version}/cli`,
 
     defaultModel: str(effectiveEnv, "DEFAULT_MODEL", "deepseek-v4.1-flash-free"),

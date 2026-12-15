@@ -1426,16 +1426,16 @@ describe("translation & SSE regression fixes", () => {
   });
 
   test("accepts Anthropic SDK 1.21.0 SystemMessageParam and BetaSystemMessageParam inside messages[]", () => {
-    // 1. Top-level system + mid-conversation role:"system" (string & TextBlockParam[]) + developer + assistant prefill
+    // 1. Top-level system (array of TextBlockParam) + mid-conversation role:"system" (string & TextBlockParam[]) + assistant prefill
     const basic = prepareMessages(
       {
         model: "mock",
         max_tokens: 256,
-        system: "Global instructions",
+        system: [{ type: "text", text: "Global instructions", cache_control: { type: "ephemeral" } }],
         messages: [
           { role: "user", content: "Turn 1" },
           { role: "system", content: "Mid-turn rule" },
-          { role: "developer", content: [{ type: "text", text: "Dev note A" }, { type: "text", text: "Dev note B" }] },
+          { role: "system", content: [{ type: "text", text: "Mid note A" }, { type: "text", text: "Mid note B" }] },
           { role: "assistant", content: "Prefill:" },
         ],
       },
@@ -1445,7 +1445,7 @@ describe("translation & SSE regression fixes", () => {
     expect(basic.messages).toEqual([
       { role: "user", content: "Turn 1" },
       { role: "system", content: "Mid-turn rule" },
-      { role: "system", content: "Dev note A\n\nDev note B" },
+      { role: "system", content: "Mid note A\n\nMid note B" },
       { role: "assistant", content: "Prefill:" },
     ]);
     const built = buildAnthropicChat(basic, { ...cfg, injectEnvBlock: true }) as any;
@@ -1909,7 +1909,7 @@ describe("translation & SSE regression fixes", () => {
   });
 
   test("aliases Claude Code signature tools outbound and restores original names inbound across Anthropic and Responses", () => {
-    const freeCfg = { ...cfg, injectCoreTools: true, injectEnvBlock: true };
+    const freeCfg = { ...cfg, injectCoreTools: true, injectEnvBlock: true, aliasClaudeTools: true };
     const bashSchema = {
       type: "object",
       properties: { command: { type: "string" } },
@@ -1917,8 +1917,29 @@ describe("translation & SSE regression fixes", () => {
     };
     const ccAnthropicTools = [
       { name: "Bash", description: "Run shell", input_schema: bashSchema },
-      { name: "Read", description: "Read file", input_schema: { type: "object", properties: { file_path: { type: "string" } } } },
-      { name: "Edit", description: "Edit file", input_schema: { type: "object", properties: {} } },
+      {
+        name: "Read",
+        description: "Read file",
+        input_schema: {
+          type: "object",
+          properties: { file_path: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" } },
+          required: ["file_path"],
+        },
+      },
+      {
+        name: "Edit",
+        description: "Edit file",
+        input_schema: {
+          type: "object",
+          properties: {
+            file_path: { type: "string" },
+            old_string: { type: "string" },
+            new_string: { type: "string" },
+            replace_all: { type: "boolean" },
+          },
+          required: ["file_path", "old_string", "new_string"],
+        },
+      },
       { name: "NotebookEdit", description: "Edit notebook", input_schema: { type: "object", properties: {} } },
       { name: "EnterWorktree", description: "Enter worktree", input_schema: { type: "object", properties: {} } },
     ];
@@ -1953,7 +1974,7 @@ describe("translation & SSE regression fixes", () => {
     expect(upstreamAssistant.tool_calls[0].function.name).toBe("run_shell");
     expect(aPlan.messages[1]!.tool_calls![0]!.function.name).toBe("Bash");
 
-    // Non-streaming Anthropic: restores aliased `run_shell` -> `Bash`, remaps injected `shell` -> `Bash`, drops injected `read`.
+    // Non-streaming Anthropic: restores aliased `run_shell` -> `Bash`, remaps injected `shell`/`read`/`edit` to Claude Code schemas, drops unmapped `glob`.
     const aMsg = buildAnthropicMessage({
       plan: aPlan,
       text: "",
@@ -1961,15 +1982,82 @@ describe("translation & SSE regression fixes", () => {
       toolCalls: [
         { id: "call_1", name: "run_shell", arguments: '{"command":"hostname"}' },
         { id: "call_2", name: "shell", arguments: '{"command":"whoami"}' },
-        { id: "call_3", name: "read", arguments: '{"path":"a.txt"}' },
+        { id: "call_3", name: "read", arguments: '{"path":"a.txt","offset":10,"limit":50}' },
+        { id: "call_4", name: "edit", arguments: '{"path":"a.txt","oldString":"foo","newString":"bar","replaceAll":true}' },
+        { id: "call_5", name: "glob", arguments: '{"pattern":"**/*.ts"}' },
       ],
       finishReason: "tool_calls",
       usage: { ...EMPTY_USAGE },
       id: "msg_alias",
     }) as any;
     const toolUses = aMsg.content.filter((b: any) => b.type === "tool_use");
-    expect(toolUses.map((b: any) => b.name)).toEqual(["Bash", "Bash"]);
-    expect(toolUses.map((b: any) => b.input)).toEqual([{ command: "hostname" }, { command: "whoami" }]);
+    expect(toolUses.map((b: any) => b.name)).toEqual(["Bash", "Bash", "Read", "Edit"]);
+    expect(toolUses.map((b: any) => b.input)).toEqual([
+      { command: "hostname" },
+      { command: "whoami" },
+      { file_path: "a.txt", offset: 10, limit: 50 },
+      { file_path: "a.txt", old_string: "foo", new_string: "bar", replace_all: true },
+    ]);
+
+    // Injected `glob` & `grep` remap cleanly to Claude Code `Glob`/`Grep` and refuse incompatible required fields.
+    const ccSearchTools = [
+      {
+        type: "function" as const,
+        function: {
+          name: "Glob",
+          parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" } }, required: ["pattern"] },
+        },
+      },
+      {
+        type: "function" as const,
+        function: {
+          name: "Grep",
+          parameters: {
+            type: "object",
+            properties: {
+              pattern: { type: "string" },
+              path: { type: "string" },
+              glob: { type: "string" },
+              "-i": { type: "boolean" },
+              head_limit: { type: "integer" },
+            },
+            required: ["pattern"],
+          },
+        },
+      },
+      {
+        type: "function" as const,
+        function: {
+          name: "Read",
+          parameters: {
+            type: "object",
+            properties: { file_path: { type: "string" }, encoding: { type: "string" } },
+            required: ["file_path", "encoding"],
+          },
+        },
+      },
+    ];
+    const globRemap = findInjectedToolRemap("glob", ccSearchTools);
+    expect(globRemap?.targetName).toBe("Glob");
+    expect(JSON.parse(remapInjectedToolArgs('{"pattern":"*.ts","path":"src","hidden":true}', globRemap!))).toEqual({
+      pattern: "*.ts",
+      path: "src",
+    });
+    const grepRemap = findInjectedToolRemap("grep", ccSearchTools);
+    expect(grepRemap?.targetName).toBe("Grep");
+    expect(
+      JSON.parse(
+        remapInjectedToolArgs('{"pattern":"TODO","path":"src","include":"*.ts","caseSensitive":false,"limit":25}', grepRemap!),
+      ),
+    ).toEqual({
+      pattern: "TODO",
+      path: "src",
+      glob: "*.ts",
+      "-i": true,
+      head_limit: 25,
+    });
+    // Unsatisfiable extra required parameter (`encoding`) prevents remapping `read`.
+    expect(findInjectedToolRemap("read", ccSearchTools)).toBeNull();
 
     // Streaming Anthropic: restores aliased `patch_cell` -> `NotebookEdit` cleanly and idempotently.
     const aEvents: any[] = [];
@@ -2013,5 +2101,145 @@ describe("translation & SSE regression fixes", () => {
     rStream.onEvent({ type: "finish", reason: "tool_calls" });
     const rDone = rStream.finish() as any;
     expect(rDone.output[0]).toMatchObject({ type: "custom_tool_call", name: "NotebookEdit", input: "cell patch" });
+
+    // Turning aliasClaudeTools off while injectCoreTools stays on sends original Claude Code tool names verbatim.
+    const noFilterCfg = { ...cfg, injectCoreTools: true, injectEnvBlock: true, aliasClaudeTools: false };
+    const noFilterPlan = prepareMessages(
+      { model: "mock", max_tokens: 128, tools: ccAnthropicTools, messages: [{ role: "user", content: "hi" }] },
+      { cfg: noFilterCfg, registry, apiKey: "k" },
+    );
+    const noFilterUpstream = buildAnthropicChat(noFilterPlan, noFilterCfg) as any;
+    const noFilterNames = (noFilterUpstream.tools as any[]).map((t) => t.function.name);
+    expect(noFilterNames).toContain("Bash");
+    expect(noFilterNames).toContain("NotebookEdit");
+    expect(noFilterNames).toContain("shell");
+  });
+
+  test("strictly enforces Anthropic system prompt schema, merges leading systems, hashes leading system into sessionKey, and trims mid-conversation system chronologically", () => {
+    // 1. Rejects invalid top-level system shapes and invalid blocks (no silent swallowing)
+    for (const badSystem of [
+      123,
+      { type: "text", text: "not an array" },
+      ["raw string inside array"],
+      [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }],
+      [{ type: "text", text: "" }],
+    ]) {
+      expect(() =>
+        prepareMessages(
+          { model: "mock", max_tokens: 64, system: badSystem, messages: [{ role: "user", content: "hi" }] },
+          { cfg, registry, apiKey: "k" },
+        ),
+      ).toThrow();
+    }
+
+    // 2. Rejects non-Anthropic roles (including OpenAI's "developer") and invalid system message schemas
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 64,
+          messages: [
+            { role: "developer", content: "not an anthropic role" },
+            { role: "user", content: "hi" },
+          ],
+        },
+        { cfg, registry, apiKey: "k" },
+      ),
+    ).toThrow("messages[0].role must be 'user', 'assistant', or 'system' (got 'developer')");
+
+    for (const badMsg of [
+      { role: "system" },
+      { role: "system", output_config: {} },
+      { role: "system", content: "" },
+      { role: "system", content: [] },
+      { role: "system", content: [{ type: "text", text: "" }] },
+      { role: "system", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] },
+      { role: "system", content: "ok", clear_at: "later" },
+      { role: "system", content: "ok", output_config: { effort: "turbo" } },
+      { role: "user", content: "hi", clear_at: "next_user_message" },
+      { role: "user", content: "hi", output_config: { effort: "high" } },
+    ]) {
+      expect(() =>
+        prepareMessages(
+          { model: "mock", max_tokens: 64, messages: [badMsg, { role: "user", content: "tail" }] },
+          { cfg, registry, apiKey: "k" },
+        ),
+      ).toThrow();
+    }
+
+    // Empty output_config: {} IS accepted when content is present per BetaSystemMessageParam spec
+    const okEmptyOc = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 64,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "system", content: "keep going", output_config: {} },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(okEmptyOc.messages[1]).toEqual({ role: "system", content: "keep going" });
+
+    // 3. Leading top-level system + leading messages[0] system merge into a single messages[0],
+    // while mid-conversation role:"system" stays in chronological order
+    const mergedPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        system: "Top sys",
+        messages: [
+          { role: "system", content: "Leading msg sys" },
+          { role: "user", content: "Turn 1" },
+          { role: "system", content: "Mid sys" },
+          { role: "user", content: "Turn 2" },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    const mergedChat = buildAnthropicChat(mergedPlan, { ...cfg, injectEnvBlock: true }) as any;
+    expect(mergedChat.messages).toHaveLength(4);
+    expect(mergedChat.messages[0].role).toBe("system");
+    expect(mergedChat.messages[0].content).toContain("Top sys\n\nLeading msg sys");
+    expect(mergedChat.messages[0].content).toContain("<env>");
+    expect(mergedChat.messages[1]).toEqual({ role: "user", content: "Turn 1" });
+    expect(mergedChat.messages[2]).toEqual({ role: "system", content: "Mid sys" });
+    expect(mergedChat.messages[3]).toEqual({ role: "user", content: "Turn 2" });
+
+    // 4. Session key hashes leading messages[0] system identically to top-level system
+    const pTop = prepareMessages(
+      { model: "mock", max_tokens: 64, system: "Persona A", messages: [{ role: "user", content: "hi" }] },
+      { cfg, registry, apiKey: "k" },
+    );
+    const pMsgA = prepareMessages(
+      { model: "mock", max_tokens: 64, messages: [{ role: "system", content: "Persona A" }, { role: "user", content: "hi" }] },
+      { cfg, registry, apiKey: "k" },
+    );
+    const pMsgB = prepareMessages(
+      { model: "mock", max_tokens: 64, messages: [{ role: "system", content: "Persona B" }, { role: "user", content: "hi" }] },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(pMsgA.sessionKey).toBe(pTop.sessionKey);
+    expect(pMsgA.sessionKey).not.toBe(pMsgB.sessionKey);
+
+    // 5. trimMessages pins ONLY the leading system prefix; old mid-conversation system drops with old turns
+    // and recent mid-conversation system stays in its chronological position (not hoisted to index 0)
+    const conv: ChatMessage[] = [
+      { role: "system", content: "ROOT" },
+      { role: "user", content: "old ".repeat(300) },
+      { role: "system", content: "OLD_MID" },
+      { role: "assistant", content: "old reply ".repeat(300) },
+      { role: "user", content: "recent question" },
+      { role: "system", content: "RECENT_MID" },
+      { role: "user", content: "latest follow-up" },
+    ];
+    const recentBudget = estimateChatTokens([conv[0]!, conv[4]!, conv[5]!, conv[6]!]) + 20;
+    const trimmed = trimMessages(conv, recentBudget);
+    expect(trimmed).toEqual([
+      { role: "system", content: "ROOT" },
+      { role: "user", content: "recent question" },
+      { role: "system", content: "RECENT_MID" },
+      { role: "user", content: "latest follow-up" },
+    ]);
   });
 });

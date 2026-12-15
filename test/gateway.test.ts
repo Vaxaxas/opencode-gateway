@@ -297,6 +297,7 @@ describe("OpenAI Responses", () => {
     expect(adminState.config.opencodePlatform).toBe("unknown");
     expect(adminState.config.injectEnvBlock).toBe(true);
     expect(adminState.config.injectCoreTools).toBe(true);
+    expect(adminState.config.aliasClaudeTools).toBe(true);
 
     // Zero-injection mode (e.g. paid UPSTREAM_API_KEY) forwards verbatim with no <env> or tools.
     const paidApp = createApp({
@@ -544,6 +545,49 @@ describe("Anthropic Messages", () => {
     const sent2 = mock.bodies.at(-1)!;
     const prevAssistant = (sent2.messages as any[]).find((m) => m.role === "assistant" && m.tool_calls?.length);
     expect(prevAssistant?.tool_calls?.[0]?.function?.name).toBe("run_shell");
+
+    // 4. Independent option: aliasClaudeTools=false disables aliasing while keeping injectCoreTools=true & /admin/state reflects it
+    const disabledApp = createApp({
+      ...cfgFor(mock.url, mock.modelsUrl),
+      injectCoreTools: true,
+      aliasClaudeTools: false,
+    });
+    await disabledApp.ctx.registry.refresh();
+    try {
+      const stateRes = await disabledApp.fetch(
+        new Request("http://local/admin/state", { headers: { "x-admin-token": "test-admin" } }),
+      );
+      expect(stateRes.status).toBe(200);
+      const stateJson = (await stateRes.json()) as any;
+      expect(stateJson.config.injectCoreTools).toBe(true);
+      expect(stateJson.config.aliasClaudeTools).toBe(false);
+
+      const passRes = await disabledApp.fetch(
+        new Request("http://local/v1/messages", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": "test",
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: "deepseek-v4.1-flash-free",
+            max_tokens: 64,
+            messages: [{ role: "user", content: "hello" }],
+            tools: ccTools,
+          }),
+        }),
+      );
+      expect(passRes.status).toBe(200);
+      const passSent = mock.bodies.at(-1)!;
+      const passNames = (passSent.tools as any[]).map((t) => t.function.name);
+      expect(passNames).toContain("Bash");
+      expect(passNames).toContain("NotebookEdit");
+      expect(passNames).toContain("shell");
+      expect(passNames).not.toContain("run_shell");
+    } finally {
+      disabledApp.close();
+    }
   });
 });
 

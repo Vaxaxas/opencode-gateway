@@ -52,6 +52,27 @@ export interface AnthropicPlan {
   envHint?: RequestEnvHint;
 }
 
+function parseTopLevelSystem(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") return value.length > 0 ? value : null;
+  if (!Array.isArray(value)) {
+    throw badRequest("system must be a string or an array of text blocks", "system");
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const b = asRecord(value[i]);
+    if (!b) throw badRequest(`system[${i}] must be an object`, `system[${i}]`);
+    if (b.type !== "text") {
+      throw badRequest(`system[${i}].type must be 'text'`, `system[${i}].type`);
+    }
+    if (typeof b.text !== "string" || b.text.length === 0) {
+      throw badRequest(`system[${i}].text must be a non-empty string`, `system[${i}].text`);
+    }
+    parts.push(b.text);
+  }
+  return parts.length > 0 ? parts.join("\n\n") : null;
+}
+
 function textBlocks(value: unknown): string {
   if (typeof value === "string") return value;
   if (!Array.isArray(value)) return "";
@@ -110,9 +131,12 @@ function searchResultText(block: Record<string, any>): string {
   return body ? `${header}\n${body}` : header;
 }
 
-function normalizeEffort(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  switch (raw.trim().toLowerCase()) {
+function parseEffort(raw: unknown, param: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw badRequest(`${param} must be 'low', 'medium', 'high', 'xhigh', or 'max'`, param);
+  }
+  switch (raw) {
     case "low":
       return "low";
     case "medium":
@@ -122,7 +146,7 @@ function normalizeEffort(raw: unknown): string | null {
     case "max":
       return "high";
     default:
-      return null;
+      throw badRequest(`${param} must be 'low', 'medium', 'high', 'xhigh', or 'max' (got '${raw}')`, param);
   }
 }
 
@@ -241,30 +265,151 @@ interface ConvertedMessagesResult {
   effortOverride: string | null;
 }
 
+interface SystemParseState {
+  addedTools: Map<string, ChatTool>;
+  removedTools: Set<string>;
+  effortOverride: string | null;
+  pushSystem: (content: string) => void;
+}
+
+function parseSystemMessage(
+  msg: Record<string, any>,
+  index: number,
+  rawMessages: unknown[],
+  state: SystemParseState,
+): void {
+  const param = `messages[${index}]`;
+  if (msg.clear_at !== undefined && msg.clear_at !== null && msg.clear_at !== "never" && msg.clear_at !== "next_user_message") {
+    throw badRequest(`${param}.clear_at must be 'next_user_message' or 'never'`, `${param}.clear_at`);
+  }
+
+  let hasOutputConfigField = false;
+  if (msg.output_config !== undefined && msg.output_config !== null) {
+    const oc = asRecord(msg.output_config);
+    if (!oc) throw badRequest(`${param}.output_config must be an object`, `${param}.output_config`);
+    if ("effort" in oc) {
+      hasOutputConfigField = true;
+      state.effortOverride = parseEffort(oc.effort, `${param}.output_config.effort`);
+    }
+  }
+
+  const cleared =
+    msg.clear_at === "next_user_message" &&
+    rawMessages.slice(index + 1).some((later) => asRecord(later)?.role === "user");
+
+  if (msg.content === undefined || msg.content === null) {
+    if (!hasOutputConfigField) {
+      throw badRequest(`${param} with role 'system' must include content or output_config`, `${param}.content`);
+    }
+    return;
+  }
+  if (typeof msg.content === "string") {
+    if (msg.content.length === 0 && !hasOutputConfigField) {
+      throw badRequest(`${param}.content must be a non-empty string`, `${param}.content`);
+    }
+    if (!cleared && msg.content.length > 0) state.pushSystem(msg.content);
+    return;
+  }
+  if (!Array.isArray(msg.content)) {
+    throw badRequest(`${param}.content must be a string or array`, `${param}.content`);
+  }
+  if (msg.content.length === 0 && !hasOutputConfigField) {
+    throw badRequest(`${param}.content must not be empty`, `${param}.content`);
+  }
+
+  const sysTexts: string[] = [];
+  for (let j = 0; j < msg.content.length; j++) {
+    const blockParam = `${param}.content[${j}]`;
+    const block = asRecord(msg.content[j]);
+    if (!block) throw badRequest(`${blockParam} must be an object`, blockParam);
+    switch (block.type) {
+      case "text":
+        if (typeof block.text !== "string" || block.text.length === 0) {
+          throw badRequest(`${blockParam}.text must be a non-empty string`, `${blockParam}.text`);
+        }
+        if (!cleared) sysTexts.push(block.text);
+        break;
+      case "tool_addition": {
+        const toolRef = asRecord(block.tool);
+        if (!toolRef) throw badRequest(`${blockParam}.tool must be an object`, `${blockParam}.tool`);
+        if (toolRef.type === "tool_definition") {
+          const def = asRecord(toolRef.definition);
+          if (!def) throw badRequest(`${blockParam}.tool.definition must be an object`, `${blockParam}.tool.definition`);
+          const converted = convertToolDefinition(def, `${blockParam}.tool.definition`, true);
+          if (converted) {
+            state.removedTools.delete(converted.function.name);
+            state.addedTools.set(converted.function.name, converted);
+          }
+        } else if (toolRef.type === "tool_reference") {
+          if (typeof toolRef.name !== "string" || toolRef.name.length === 0) {
+            throw badRequest(`${blockParam}.tool.name must be a non-empty string`, `${blockParam}.tool.name`);
+          }
+          state.removedTools.delete(toolRef.name);
+        } else {
+          throw badRequest(`${blockParam}.tool.type '${String(toolRef.type ?? "")}' is not supported`, `${blockParam}.tool.type`);
+        }
+        break;
+      }
+      case "tool_removal": {
+        const toolRef = asRecord(block.tool);
+        if (!toolRef) throw badRequest(`${blockParam}.tool must be an object`, `${blockParam}.tool`);
+        if (toolRef.type === "tool_reference") {
+          if (typeof toolRef.name !== "string" || toolRef.name.length === 0) {
+            throw badRequest(`${blockParam}.tool.name must be a non-empty string`, `${blockParam}.tool.name`);
+          }
+          state.removedTools.add(toolRef.name);
+        } else {
+          throw badRequest(`${blockParam}.tool.type '${String(toolRef.type ?? "")}' is not supported`, `${blockParam}.tool.type`);
+        }
+        break;
+      }
+      default:
+        throw badRequest(
+          `${blockParam}.type '${String(block.type ?? "")}' is not valid in a system message`,
+          `${blockParam}.type`,
+        );
+    }
+  }
+  if (!cleared && sysTexts.length > 0) {
+    state.pushSystem(sysTexts.join("\n\n"));
+  }
+}
+
+function leadingSystemText(system: string | null, messages: ChatMessage[]): string {
+  const parts: string[] = [];
+  if (system) parts.push(system);
+  for (const m of messages) {
+    if (m.role !== "system") break;
+    if (typeof m.content === "string" && m.content) parts.push(m.content);
+  }
+  return parts.join("\n\n");
+}
+
 function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
   if (!Array.isArray(rawMessages)) throw badRequest("messages must be an array", "messages");
   const out: ChatMessage[] = [];
   const pendingSystem: ChatMessage[] = [];
-  const addedTools = new Map<string, ChatTool>();
-  const removedTools = new Set<string>();
-  let effortOverride: string | null = null;
+  const state: SystemParseState = {
+    addedTools: new Map<string, ChatTool>(),
+    removedTools: new Set<string>(),
+    effortOverride: null,
+    pushSystem: (content: string) => {
+      if (!content) return;
+      const msg: ChatMessage = { role: "system", content };
+      const last = out.at(-1);
+      // Defer mid-conversation system messages that sit between assistant(tool_calls)
+      // (or partial tool_result turns) and following tool_result turns so Chat
+      // Completions assistant(tool_calls) -> tool* adjacency stays valid.
+      if (last && (last.role === "tool" || (last.role === "assistant" && (last.tool_calls?.length ?? 0) > 0))) {
+        pendingSystem.push(msg);
+      } else {
+        out.push(msg);
+      }
+    },
+  };
 
   const flushPendingSystem = () => {
     if (pendingSystem.length > 0) out.push(...pendingSystem.splice(0));
-  };
-
-  const pushSystem = (content: string) => {
-    if (!content) return;
-    const msg: ChatMessage = { role: "system", content };
-    const last = out.at(-1);
-    // Defer mid-conversation system messages that sit between assistant(tool_calls)
-    // (or partial tool_result turns) and following tool_result turns so Chat
-    // Completions assistant(tool_calls) -> tool* adjacency stays valid.
-    if (last && (last.role === "tool" || (last.role === "assistant" && (last.tool_calls?.length ?? 0) > 0))) {
-      pendingSystem.push(msg);
-    } else {
-      out.push(msg);
-    }
   };
 
   for (let i = 0; i < rawMessages.length; i++) {
@@ -272,74 +417,32 @@ function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
     const msg = asRecord(raw);
     if (!msg) throw badRequest(`messages[${i}] must be an object`, `messages[${i}]`);
     const role = String(msg.role ?? "");
-    if (role !== "user" && role !== "assistant" && role !== "system" && role !== "developer") {
+    if (role !== "user" && role !== "assistant" && role !== "system") {
       throw badRequest(
         `messages[${i}].role must be 'user', 'assistant', or 'system' (got '${role}')`,
         `messages[${i}].role`,
       );
     }
 
-    if (role === "system" || role === "developer") {
-      // @anthropic-ai/sdk >= 1.x supports SystemMessageParam / BetaSystemMessageParam
-      // inside `messages[]` with optional `content`, `clear_at`, `output_config`,
-      // and `tool_addition` / `tool_removal` content blocks.
-      const oc = asRecord(msg.output_config);
-      if (oc && oc.effort !== undefined) {
-        effortOverride = oc.effort == null ? null : normalizeEffort(oc.effort);
-      }
-
-      const cleared =
-        msg.clear_at === "next_user_message" &&
-        rawMessages.slice(i + 1).some((later) => asRecord(later)?.role === "user");
-
-      if (msg.content == null) continue;
-      if (typeof msg.content === "string") {
-        if (!cleared && msg.content) pushSystem(msg.content);
-        continue;
-      }
-      if (!Array.isArray(msg.content)) {
-        throw badRequest(`messages[${i}].content must be a string or array`, `messages[${i}].content`);
-      }
-
-      const sysTexts: string[] = [];
-      for (let j = 0; j < msg.content.length; j++) {
-        const block = asRecord(msg.content[j]);
-        if (!block) continue;
-        if (block.type === "tool_addition") {
-          const toolRef = asRecord(block.tool);
-          if (toolRef?.type === "tool_definition") {
-            const def = asRecord(toolRef.definition);
-            const converted = def ? convertToolDefinition(def, `messages[${i}].content[${j}].tool.definition`, true) : null;
-            if (converted) {
-              removedTools.delete(converted.function.name);
-              addedTools.set(converted.function.name, converted);
-            }
-          } else if (toolRef?.type === "tool_reference" && typeof toolRef.name === "string" && toolRef.name) {
-            removedTools.delete(toolRef.name);
-          }
-          continue;
-        }
-        if (block.type === "tool_removal") {
-          const toolRef = asRecord(block.tool);
-          if (toolRef?.type === "tool_reference" && typeof toolRef.name === "string" && toolRef.name) {
-            removedTools.add(toolRef.name);
-          }
-          continue;
-        }
-        if (!cleared && typeof block.text === "string" && block.text) {
-          sysTexts.push(block.text);
-        }
-      }
-      if (!cleared && sysTexts.length > 0) {
-        pushSystem(sysTexts.join("\n\n"));
-      }
+    if (role === "system") {
+      parseSystemMessage(msg, i, rawMessages, state);
       continue;
+    }
+
+    if (msg.clear_at !== undefined && msg.clear_at !== null) {
+      throw badRequest(`messages[${i}].clear_at is only permitted on role 'system' messages`, `messages[${i}].clear_at`);
+    }
+    if (msg.output_config !== undefined && msg.output_config !== null) {
+      throw badRequest(
+        `messages[${i}].output_config is only permitted on role 'system' messages`,
+        `messages[${i}].output_config`,
+      );
     }
 
     if (role === "assistant") {
       // BetaSystemMessageParam.output_config applies per-turn; clear any
       // earlier turn's override once an assistant turn completes.
-      effortOverride = null;
+      state.effortOverride = null;
     }
 
     if (typeof msg.content === "string") {
@@ -458,7 +561,12 @@ function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
   }
 
   flushPendingSystem();
-  return { messages: out, addedTools, removedTools, effortOverride };
+  return {
+    messages: out,
+    addedTools: state.addedTools,
+    removedTools: state.removedTools,
+    effortOverride: state.effortOverride,
+  };
 }
 
 function convertTools(rawTools: unknown): { tools: ChatTool[]; original: unknown[] } {
@@ -556,7 +664,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const requestedMaxTokens = body.max_tokens;
   const maxTokens = Math.min(requestedMaxTokens, info.output);
 
-  const system = body.system == null ? null : textBlocks(body.system);
+  const system = parseTopLevelSystem(body.system);
   const { messages, addedTools, removedTools, effortOverride } = convertMessages(body.messages);
   if (messages.length === 0) throw badRequest("messages must not be empty", "messages");
   if (!info.vision && hasImageContent(messages)) {
@@ -584,7 +692,10 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   });
   const thinking = thinkingConfig(body);
   const thinkingDisabled = asRecord(body.thinking)?.type === "disabled";
-  const topEffort = normalizeEffort(asRecord(body.output_config)?.effort);
+  if (body.output_config !== undefined && body.output_config !== null && !asRecord(body.output_config)) {
+    throw badRequest("output_config must be an object", "output_config");
+  }
+  const topEffort = parseEffort(asRecord(body.output_config)?.effort, "output_config.effort");
   const reasoningEffort = thinkingDisabled
     ? null
     : (effortOverride ?? topEffort ?? thinking.effort);
@@ -620,7 +731,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     tenantId,
     apiKey: opts.apiKey,
     model: requestedModel,
-    systemOrInstructions: system,
+    systemOrInstructions: leadingSystemText(system, messages) || null,
     firstUser: firstUserText(messages),
     clientSeed: body.metadata?.user_id ?? "",
   });

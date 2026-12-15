@@ -177,8 +177,15 @@ function isSyntheticToolImageMessage(msg: ChatMessage): boolean {
 }
 
 export function trimMessages(messages: ChatMessage[], maxTokens: number): ChatMessage[] {
-  const system = messages.filter((m) => m.role === "system");
-  const rest = messages.filter((m) => m.role !== "system");
+  // Pin only the leading system-prompt prefix. Mid-conversation role:"system"
+  // messages stay in their exact chronological order inside `rest` and are
+  // trimmed alongside older turns when the context window is exceeded.
+  let leadingEnd = 0;
+  while (leadingEnd < messages.length && messages[leadingEnd]!.role === "system") {
+    leadingEnd++;
+  }
+  const leadingSystem = messages.slice(0, leadingEnd);
+  const rest = messages.slice(leadingEnd);
 
   // Keep an assistant tool-call message, all of its tool results, and any
   // immediately following synthetic tool-image user message in the same unit.
@@ -205,7 +212,7 @@ export function trimMessages(messages: ChatMessage[], maxTokens: number): ChatMe
     }
   }
 
-  let total = estimateChatTokens(system);
+  let total = estimateChatTokens(leadingSystem);
   const keep: ChatMessage[][] = [];
   for (let i = units.length - 1; i >= 0; i--) {
     const unit = units[i]!;
@@ -214,7 +221,7 @@ export function trimMessages(messages: ChatMessage[], maxTokens: number): ChatMe
     total += cost;
     keep.unshift(unit);
   }
-  return [...system, ...keep.flat()];
+  return [...leadingSystem, ...keep.flat()];
 }
 
 export function trimToBudget(
@@ -491,10 +498,15 @@ export function parseToolInputObject(value: string): { json: string; object: Rec
 export interface InjectedToolRemap {
   fromName: string;
   targetName: string;
-  commandKey: string;
+  /** Maps injected OpenCode arg keys to the client tool's schema keys. */
+  keyMap: Record<string, string>;
+  /** Populated for `shell -> bash` remapping. */
+  commandKey?: string;
   allowedProps: Set<string>;
   propTypes?: Map<string, string>;
   timeoutInSeconds: boolean;
+  /** For `grep`: when set, `caseSensitive: false` maps to `{ [flag]: true }`. */
+  invertCaseSensitiveToFlag?: string;
 }
 
 export interface DroppedToolRecord {
@@ -527,36 +539,104 @@ function matchesJsonType(value: unknown, expectedType: string | undefined): bool
   }
 }
 
+function findClientToolByName(clientTools: ChatTool[], lowerTarget: string): ChatTool | undefined {
+  return (
+    clientTools.find((t) => t.function.name === lowerTarget) ??
+    clientTools.find((t) => t.function.name.toLowerCase() === lowerTarget)
+  );
+}
+
 /**
- * When the model calls an injected OpenCode core tool (currently `shell`)
- * instead of an equivalent client tool (`bash`/`Bash`), check whether the client's
- * tool JSON schema safely accepts a `command`/`cmd` string with no other
- * unsatisfiable required parameters. Never remap if the target schema does not
- * match cleanly.
+ * When the model calls an injected OpenCode core tool (`shell`, `read`, `edit`,
+ * `glob`, `grep`) instead of an equivalent client tool (`Bash`, `Read`, `Edit`,
+ * `Glob`, `Grep`, etc.), check whether the client tool's JSON schema safely
+ * accepts the mapped arguments with no other unsatisfiable required parameters.
+ * Never remap if the target schema does not match cleanly.
  */
 export function findInjectedToolRemap(
   injectedName: string,
   clientTools: ChatTool[],
 ): InjectedToolRemap | null {
-  if (injectedName !== "shell") return null;
-  const bashTool =
-    clientTools.find((t) => t.function.name === "bash") ??
-    clientTools.find((t) => t.function.name.toLowerCase() === "bash");
-  if (!bashTool) return null;
-  const params = asRecord(bashTool.function.parameters);
+  const clientTargetLower =
+    injectedName === "shell"
+      ? "bash"
+      : injectedName === "read" || injectedName === "edit" || injectedName === "glob" || injectedName === "grep"
+        ? injectedName
+        : null;
+  if (!clientTargetLower) return null;
+
+  const targetTool = findClientToolByName(clientTools, clientTargetLower);
+  if (!targetTool) return null;
+  const params = asRecord(targetTool.function.parameters);
   const props = asRecord(params?.properties);
   if (!props) return null;
 
-  const pickStringKey = (key: string): boolean => {
+  const hasTypedKey = (key: string, allowedTypes: string[]): boolean => {
     const prop = asRecord(props[key]);
     if (!prop) return false;
-    return prop.type === undefined || prop.type === "string";
+    return prop.type === undefined || allowedTypes.includes(String(prop.type));
   };
-  const commandKey = pickStringKey("command") ? "command" : pickStringKey("cmd") ? "cmd" : null;
-  if (!commandKey) return null;
+  const pickStringKey = (...candidates: string[]): string | null =>
+    candidates.find((k) => hasTypedKey(k, ["string"])) ?? null;
+  const pickBoolKey = (...candidates: string[]): string | null =>
+    candidates.find((k) => hasTypedKey(k, ["boolean"])) ?? null;
+  const pickNumberKey = (...candidates: string[]): string | null =>
+    candidates.find((k) => hasTypedKey(k, ["integer", "number"])) ?? null;
 
   const required = Array.isArray(params?.required) ? params.required.map(String) : [];
-  if (required.some((k) => k !== commandKey)) return null;
+  const keyMap: Record<string, string> = {};
+  const satisfiableRequired = new Set<string>();
+  let commandKey: string | undefined;
+  let timeoutInSeconds = false;
+  let invertCaseSensitiveToFlag: string | undefined;
+
+  if (injectedName === "shell") {
+    const k = pickStringKey("command", "cmd");
+    if (!k) return null;
+    commandKey = k;
+    keyMap.command = k;
+    satisfiableRequired.add(k);
+    const timeoutProp = asRecord(props.timeout);
+    const timeoutDesc = String(timeoutProp?.description ?? "");
+    timeoutInSeconds = /second/i.test(timeoutDesc) && !/milli/i.test(timeoutDesc);
+  } else if (injectedName === "read") {
+    const pathKey = pickStringKey("file_path", "path");
+    if (!pathKey) return null;
+    keyMap.path = pathKey;
+    satisfiableRequired.add(pathKey);
+  } else if (injectedName === "edit") {
+    const pathKey = pickStringKey("file_path", "path");
+    const oldKey = pickStringKey("old_string", "oldString");
+    const newKey = pickStringKey("new_string", "newString");
+    if (!pathKey || !oldKey || !newKey) return null;
+    keyMap.path = pathKey;
+    keyMap.oldString = oldKey;
+    keyMap.newString = newKey;
+    satisfiableRequired.add(pathKey);
+    satisfiableRequired.add(oldKey);
+    satisfiableRequired.add(newKey);
+    const replaceAllKey = pickBoolKey("replace_all", "replaceAll");
+    if (replaceAllKey) keyMap.replaceAll = replaceAllKey;
+  } else if (injectedName === "glob") {
+    const patternKey = pickStringKey("pattern");
+    if (!patternKey) return null;
+    keyMap.pattern = patternKey;
+    satisfiableRequired.add(patternKey);
+  } else if (injectedName === "grep") {
+    const patternKey = pickStringKey("pattern");
+    if (!patternKey) return null;
+    keyMap.pattern = patternKey;
+    satisfiableRequired.add(patternKey);
+    const includeKey = pickStringKey("include", "glob");
+    if (includeKey) keyMap.include = includeKey;
+    const limitKey = pickNumberKey("limit", "head_limit");
+    if (limitKey) keyMap.limit = limitKey;
+    if (!hasTypedKey("caseSensitive", ["boolean"]) && hasTypedKey("-i", ["boolean"])) {
+      invertCaseSensitiveToFlag = "-i";
+    }
+  }
+
+  if (required.some((k) => !satisfiableRequired.has(k))) return null;
 
   const propTypes = new Map<string, string>();
   for (const [key, rawSchema] of Object.entries(props)) {
@@ -566,21 +646,19 @@ export function findInjectedToolRemap(
     }
   }
 
-  const timeoutProp = asRecord(props.timeout);
-  const timeoutDesc = String(timeoutProp?.description ?? "");
-  const timeoutInSeconds = /second/i.test(timeoutDesc) && !/milli/i.test(timeoutDesc);
-
   return {
     fromName: injectedName,
-    targetName: bashTool.function.name,
-    commandKey,
+    targetName: targetTool.function.name,
+    keyMap,
+    ...(commandKey ? { commandKey } : {}),
     allowedProps: new Set(Object.keys(props)),
     propTypes,
     timeoutInSeconds,
+    ...(invertCaseSensitiveToFlag ? { invertCaseSensitiveToFlag } : {}),
   };
 }
 
-/** Filter and adapt arguments from an injected `shell` call to a client `bash` schema. */
+/** Filter and adapt arguments from an injected OpenCode core tool call to a client tool schema. */
 export function remapInjectedToolArgs(rawArgs: string, remap: InjectedToolRemap): string {
   const trimmed = rawArgs.trim();
   if (!trimmed) return "{}";
@@ -594,26 +672,39 @@ export function remapInjectedToolArgs(rawArgs: string, remap: InjectedToolRemap)
   if (!obj) return parseToolInputObject(rawArgs).json;
 
   const out: Record<string, unknown> = {};
-  const cmdVal =
-    typeof obj.command === "string"
-      ? obj.command
-      : typeof obj[remap.commandKey] === "string"
-        ? (obj[remap.commandKey] as string)
-        : undefined;
-  if (cmdVal !== undefined) {
-    out[remap.commandKey] = cmdVal;
-  }
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === "command" || k === remap.commandKey) continue;
-    if (!remap.allowedProps.has(k)) continue;
-    const expectedType = remap.propTypes?.get(k);
-    if (k === "timeout" && typeof v === "number" && Number.isFinite(v)) {
-      let nextTimeout = remap.timeoutInSeconds && v >= 1000 ? Math.max(1, Math.round(v / 1000)) : v;
+  const assign = (targetKey: string, val: unknown) => {
+    if (!remap.allowedProps.has(targetKey)) return;
+    const expectedType = remap.propTypes?.get(targetKey);
+    if (targetKey === "timeout" && typeof val === "number" && Number.isFinite(val)) {
+      let nextTimeout = remap.timeoutInSeconds && val >= 1000 ? Math.max(1, Math.round(val / 1000)) : val;
       if (expectedType === "integer") nextTimeout = Math.round(nextTimeout);
-      if (matchesJsonType(nextTimeout, expectedType)) out[k] = nextTimeout;
-    } else if (matchesJsonType(v, expectedType)) {
-      out[k] = v;
+      if (matchesJsonType(nextTimeout, expectedType)) out[targetKey] = nextTimeout;
+      return;
     }
+    if (matchesJsonType(val, expectedType)) {
+      out[targetKey] = val;
+    }
+  };
+
+  // First honor explicit key mappings (prefer source key, falling back to target key if already supplied).
+  const consumedKeys = new Set<string>();
+  for (const [srcKey, dstKey] of Object.entries(remap.keyMap)) {
+    consumedKeys.add(srcKey);
+    consumedKeys.add(dstKey);
+    if (obj[srcKey] !== undefined) {
+      assign(dstKey, obj[srcKey]);
+    } else if (obj[dstKey] !== undefined) {
+      assign(dstKey, obj[dstKey]);
+    }
+  }
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (consumedKeys.has(k)) continue;
+    if (k === "caseSensitive" && remap.invertCaseSensitiveToFlag) {
+      if (v === false) assign(remap.invertCaseSensitiveToFlag, true);
+      continue;
+    }
+    assign(k, v);
   }
   return JSON.stringify(out);
 }

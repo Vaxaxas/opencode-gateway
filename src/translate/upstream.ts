@@ -153,11 +153,21 @@ export function buildResponsesChat(plan: ResponsesPlan, cfg: Config): Record<str
   });
 }
 
-export function buildAnthropicChat(plan: AnthropicPlan, cfg: Config): Record<string, unknown> {
-  let messages = plan.messages;
-  if (plan.system) {
-    messages = [{ role: "system", content: plan.system }, ...messages];
+function mergeLeadingSystem(system: string | null, messages: ChatMessage[]): ChatMessage[] {
+  const leadingParts: string[] = [];
+  if (system) leadingParts.push(system);
+  let start = 0;
+  while (start < messages.length && messages[start]!.role === "system") {
+    const content = messages[start]!.content;
+    if (typeof content === "string" && content) leadingParts.push(content);
+    start++;
   }
+  if (leadingParts.length === 0) return messages.slice(start);
+  return [{ role: "system", content: leadingParts.join("\n\n") }, ...messages.slice(start)];
+}
+
+export function buildAnthropicChat(plan: AnthropicPlan, cfg: Config): Record<string, unknown> {
+  let messages = mergeLeadingSystem(plan.system, plan.messages);
   const budget = plan.wantThinking ? (plan.thinkingBudget ?? 0) : 0;
   const maxTokens = budget > 0 ? Math.min(plan.modelInfo.output, Math.max(plan.maxTokens, budget + 1024)) : plan.maxTokens;
   const effectiveTools = resolveEffectiveTools(plan.clientTools, cfg, plan.envHint).tools;

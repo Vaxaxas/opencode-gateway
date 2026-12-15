@@ -245,7 +245,7 @@ export function buildToolAliasMap(opts: {
 }): ToolAliasMap {
   const toUpstream = new Map<string, string>();
   const fromUpstream = new Map<string, string>();
-  if (!opts.cfg.injectCoreTools) return { toUpstream, fromUpstream };
+  if (!opts.cfg.aliasClaudeTools) return { toUpstream, fromUpstream };
 
   const allNames = collectToolNamesFromRequest(opts);
   if (allNames.length === 0) return { toUpstream, fromUpstream };
