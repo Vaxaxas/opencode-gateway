@@ -43,11 +43,11 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
   if (input.reasoning && input.plan.wantThinking) {
     content.push({
       type: "thinking",
-      thinking: input.reasoning,
+      thinking: input.plan.thinkingDisplay === "omitted" ? "" : input.reasoning,
       signature: signThinking(input.reasoning, input.plan.signatureSeed),
     });
   }
-  if (input.text) content.push({ type: "text", text: input.text });
+  if (input.text) content.push({ type: "text", text: input.text, citations: null });
   const { accepted: acceptedCalls } = filterAndRemapToolCalls(
     input.toolCalls,
     input.plan.clientTools,
@@ -56,9 +56,15 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
   for (const call of acceptedCalls) {
     const { object: parsed } = parseToolInputObject(call.arguments);
     const toolId = call.id.startsWith("toolu_") ? call.id : mintToolUseId();
-    content.push({ type: "tool_use", id: toolId, name: call.name, input: parsed });
+    content.push({
+      type: "tool_use",
+      id: toolId,
+      name: call.name,
+      input: parsed,
+      caller: { type: "direct" },
+    });
   }
-  if (content.length === 0) content.push({ type: "text", text: "" });
+  if (content.length === 0) content.push({ type: "text", text: "", citations: null });
 
   const toolTokens = acceptedCalls.reduce((n, c) => n + estimateTokens(c.arguments), 0);
   const usage =
@@ -143,15 +149,7 @@ export class AnthropicStream {
         stop_details: null,
         container: null,
         diagnostics: null,
-        usage: {
-          input_tokens: inputTokens,
-          output_tokens: 0,
-          cache_creation_input_tokens: 0,
-          cache_read_input_tokens: 0,
-          cache_creation: null,
-          inference_geo: null,
-          output_tokens_details: { reasoning_tokens: 0 },
-        },
+        usage: usageToAnthropic({ ...EMPTY_USAGE, inputTokens }),
       },
     });
   }
@@ -169,7 +167,7 @@ export class AnthropicStream {
     const content_block =
       kind === "thinking"
         ? { type: "thinking", thinking: "", signature: "" }
-        : { type: "text", text: "" };
+        : { type: "text", text: "", citations: null };
     this.emit({ type: "content_block_start", index: block.index, content_block });
     return block;
   }
@@ -204,7 +202,13 @@ export class AnthropicStream {
       this.emit({
         type: "content_block_start",
         index,
-        content_block: { type: "tool_use", id: tool.id, name: tool.name, input: {} },
+        content_block: {
+          type: "tool_use",
+          id: tool.id,
+          name: tool.name,
+          input: {},
+          caller: { type: "direct" },
+        },
       });
       this.emit({
         type: "content_block_delta",
@@ -224,11 +228,13 @@ export class AnthropicStream {
         if (!this.open || this.open.kind !== "thinking") this.startBlock("thinking");
         this.open!.text += ev.text;
         this.reasoning += ev.text;
-        this.emit({
-          type: "content_block_delta",
-          index: this.open!.index,
-          delta: { type: "thinking_delta", thinking: ev.text },
-        });
+        if (this.plan.thinkingDisplay !== "omitted") {
+          this.emit({
+            type: "content_block_delta",
+            index: this.open!.index,
+            delta: { type: "thinking_delta", thinking: ev.text },
+          });
+        }
         return;
       }
       case "text": {
@@ -350,9 +356,8 @@ export class AnthropicStream {
         output_tokens: resolvedUsage.outputTokens,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: resolvedUsage.cachedTokens,
-        cache_creation: null,
-        inference_geo: null,
-        output_tokens_details: { reasoning_tokens: resolvedUsage.reasoningTokens },
+        output_tokens_details: { thinking_tokens: resolvedUsage.reasoningTokens },
+        server_tool_use: null,
       },
     });
     this.emit({ type: "message_stop" });

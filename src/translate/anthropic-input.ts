@@ -35,6 +35,7 @@ export interface AnthropicPlan {
   responseFormat: Record<string, unknown> | null;
   reasoningEffort: string | null;
   wantThinking: boolean;
+  thinkingDisplay: "summarized" | "omitted";
   thinkingBudget: number | null;
   stream: boolean;
   sessionKey: string;
@@ -89,6 +90,19 @@ function documentText(block: Record<string, any>, index: number): string {
   );
 }
 
+function searchResultText(block: Record<string, any>): string {
+  const title = typeof block.title === "string" ? block.title : "";
+  const source = typeof block.source === "string" ? block.source : "";
+  const header =
+    title && source
+      ? `[Search Result: ${title} (${source})]`
+      : title || source
+        ? `[Search Result: ${title || source}]`
+        : "[Search Result]";
+  const body = textBlocks(block.content);
+  return body ? `${header}\n${body}` : header;
+}
+
 function normalizeEffort(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   switch (raw.trim().toLowerCase()) {
@@ -105,8 +119,92 @@ function normalizeEffort(raw: unknown): string | null {
   }
 }
 
+function convertClientBuiltinTool(t: Record<string, any>): ChatTool | null {
+  const type = String(t.type ?? "");
+  const strictField = typeof t.strict === "boolean" ? { strict: t.strict } : {};
+  if (type === "bash_20250124") {
+    return {
+      type: "function",
+      function: {
+        name: String(t.name || "bash"),
+        description: "Run commands in a bash shell.",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string", description: "The bash command to run." },
+            restart: { type: "boolean", description: "Restart the bash session before running." },
+          },
+          required: ["command"],
+        },
+        ...strictField,
+      },
+    };
+  }
+  if (type === "text_editor_20250124" || type === "text_editor_20250429" || type === "text_editor_20250728") {
+    const isLegacy = type === "text_editor_20250124";
+    const defaultName = isLegacy ? "str_replace_editor" : "str_replace_based_edit_tool";
+    const commands = isLegacy
+      ? ["view", "create", "str_replace", "insert", "undo_edit"]
+      : ["view", "create", "str_replace", "insert"];
+    const maxCharsNote =
+      typeof t.max_characters === "number" && Number.isFinite(t.max_characters) && t.max_characters > 0
+        ? ` View output is truncated to ${Math.floor(t.max_characters)} characters.`
+        : "";
+    return {
+      type: "function",
+      function: {
+        name: String(t.name || defaultName),
+        description: `View, create, and edit text files.${maxCharsNote}`,
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string", enum: commands },
+            path: { type: "string" },
+            file_text: { type: "string" },
+            insert_line: { type: "integer" },
+            new_str: { type: "string" },
+            old_str: { type: "string" },
+            view_range: { type: "array", items: { type: "integer" } },
+          },
+          required: ["command", "path"],
+        },
+        ...strictField,
+      },
+    };
+  }
+  if (type === "memory_20250818") {
+    return {
+      type: "function",
+      function: {
+        name: String(t.name || "memory"),
+        description: "View, create, edit, delete, or rename files in the client memory directory.",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string", enum: ["view", "create", "str_replace", "insert", "delete", "rename"] },
+            path: { type: "string" },
+            file_text: { type: "string" },
+            insert_line: { type: "integer" },
+            insert_text: { type: "string" },
+            old_str: { type: "string" },
+            new_str: { type: "string" },
+            old_path: { type: "string" },
+            new_path: { type: "string" },
+            view_range: { type: "array", items: { type: "integer" } },
+          },
+          required: ["command"],
+        },
+        ...strictField,
+      },
+    };
+  }
+  return null;
+}
+
 function convertToolDefinition(t: Record<string, any>, param: string, allowIgnoreServer = false): ChatTool | null {
   if (t.type && t.type !== "custom") {
+    const builtin = convertClientBuiltinTool(t);
+    if (builtin) return builtin;
     if (allowIgnoreServer) return null;
     throw unsupported(
       `Anthropic server tool '${String(t.type)}' is not available: the free upstream has no server-side tool runtime`,
@@ -124,6 +222,7 @@ function convertToolDefinition(t: Record<string, any>, param: string, allowIgnor
       name,
       ...(t.description ? { description: String(t.description) } : {}),
       parameters: (t.input_schema as Record<string, unknown>) ?? { type: "object", properties: {} },
+      ...(typeof t.strict === "boolean" ? { strict: t.strict } : {}),
     },
   };
 }
@@ -269,6 +368,14 @@ function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
           }
           break;
         }
+        case "search_result": {
+          const sr = searchResultText(block);
+          if (sr) {
+            if (role === "assistant") assistantTexts.push(sr);
+            else parts.push({ type: "text", text: sr });
+          }
+          break;
+        }
         case "tool_use": {
           const id = String(block.id ?? mintToolUseId());
           const name = String(block.name ?? "");
@@ -302,6 +409,7 @@ function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
         case "code_execution_tool_result":
         case "bash_code_execution_tool_result":
         case "text_editor_code_execution_tool_result":
+        case "tool_search_tool_result":
         case "container_upload":
           throw unsupported(
             `Anthropic server tool block '${block.type}' has no equivalent in the free upstream`,
@@ -368,15 +476,21 @@ function convertToolChoice(choice: unknown): unknown {
   throw unsupported(`tool_choice type '${c.type}' is not supported`, "tool_choice");
 }
 
-function thinkingConfig(body: Record<string, any>): { effort: string | null; want: boolean; budget: number | null } {
+function thinkingConfig(body: Record<string, any>): {
+  effort: string | null;
+  want: boolean;
+  display: "summarized" | "omitted";
+  budget: number | null;
+} {
   const t = asRecord(body.thinking);
-  if (!t || t.type === "disabled") return { effort: null, want: false, budget: null };
-  if (t.type !== "enabled" && t.type !== "adaptive") {
-    return { effort: null, want: false, budget: null };
+  if (!t || t.type === "disabled") return { effort: null, want: false, display: "summarized", budget: null };
+  if (t.type !== "enabled" && t.type !== "adaptive" && t.type !== "between_tools") {
+    return { effort: null, want: false, display: "summarized", budget: null };
   }
-  const budget = Number(t.budget_tokens ?? 0) || null;
+  const display = t.display === "omitted" ? "omitted" : "summarized";
+  const budget = t.type === "enabled" ? Number(t.budget_tokens ?? 0) || null : null;
   const effort = budget == null ? "medium" : budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high";
-  return { effort, want: true, budget };
+  return { effort, want: true, display, budget };
 }
 
 function outputFormat(body: Record<string, any>): Record<string, unknown> | null {
@@ -410,11 +524,15 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const resolved = opts.registry.resolve(requestedModel);
   const info = resolved.info;
 
-  const maxTokensRaw = Number(body.max_tokens);
-  if (!Number.isFinite(maxTokensRaw) || maxTokensRaw <= 0) {
-    throw badRequest("max_tokens is required and must be greater than 0", "max_tokens");
+  if (
+    typeof body.max_tokens !== "number" ||
+    !Number.isFinite(body.max_tokens) ||
+    !Number.isInteger(body.max_tokens) ||
+    body.max_tokens < 0
+  ) {
+    throw badRequest("max_tokens is required and must be a non-negative integer", "max_tokens");
   }
-  const requestedMaxTokens = Math.floor(maxTokensRaw);
+  const requestedMaxTokens = body.max_tokens;
   const maxTokens = Math.min(requestedMaxTokens, info.output);
 
   const system = body.system == null ? null : textBlocks(body.system);
@@ -441,7 +559,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const topEffort = normalizeEffort(asRecord(body.output_config)?.effort);
   const reasoningEffort = thinkingDisabled
     ? null
-    : (effortOverride ?? thinking.effort ?? topEffort);
+    : (effortOverride ?? topEffort ?? thinking.effort);
   // Validate against the client's requested max_tokens BEFORE clamping to the
   // upstream model output cap so valid extended-thinking requests (e.g.
   // max_tokens=64000, budget_tokens=32000) and count_tokens are not rejected.
@@ -501,6 +619,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     responseFormat,
     reasoningEffort,
     wantThinking: thinking.want,
+    thinkingDisplay: thinking.display,
     thinkingBudget,
     stream: body.stream === true,
     sessionKey,

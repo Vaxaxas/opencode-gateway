@@ -382,6 +382,42 @@ export function extractToolOutput(output: unknown): ExtractedToolOutput {
           }
           continue;
         }
+        if (p.type === "search_result") {
+          const title = typeof p.title === "string" ? p.title : "";
+          const source = typeof p.source === "string" ? p.source : "";
+          const header = title && source ? `[Search Result: ${title} (${source})]` : title || source ? `[Search Result: ${title || source}]` : "[Search Result]";
+          const inner = Array.isArray(p.content) ? extractToolOutput(p.content).text : typeof p.content === "string" ? p.content : "";
+          texts.push(inner ? `${header}\n${inner}` : header);
+          continue;
+        }
+        if (p.type === "tool_reference" && typeof p.tool_name === "string" && p.tool_name) {
+          texts.push(`[Tool reference: ${p.tool_name}]`);
+          continue;
+        }
+        if (p.type === "document") {
+          const src = asRecord(p.source);
+          const title = typeof p.title === "string" && p.title ? p.title : "document";
+          if (src?.type === "text" && typeof src.data === "string" && src.media_type !== "application/pdf") {
+            texts.push(`[Document: ${title}]\n${src.data}`);
+            continue;
+          }
+          if (src?.type === "content" && Array.isArray(src.content)) {
+            const inner = extractToolOutput(src.content);
+            if (inner.images.length > 0) images.push(...inner.images);
+            if (inner.text) {
+              texts.push(inner.text);
+              continue;
+            }
+          }
+          if (src?.type === "url" && typeof src.url === "string") {
+            texts.push(`[Document: ${p.title ?? src.url}] ${src.url}`);
+            continue;
+          }
+          if (src?.type === "base64" && typeof src.media_type === "string" && src.media_type.startsWith("text/")) {
+            texts.push(`[Document: ${title}]\n${decodeBase64Text(String(src.data ?? ""))}`);
+            continue;
+          }
+        }
         if (typeof p.text === "string") {
           if (p.text) texts.push(p.text);
           continue;
@@ -630,6 +666,9 @@ export function usageToAnthropic(usage: TokenUsage): Record<string, unknown> {
     cache_read_input_tokens: usage.cachedTokens,
     cache_creation: null,
     inference_geo: null,
-    output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+    output_tokens_details: { thinking_tokens: usage.reasoningTokens },
+    server_tool_use: null,
+    service_tier: null,
+    speed: null,
   };
 }

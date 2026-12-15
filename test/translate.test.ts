@@ -23,6 +23,7 @@ import {
 import { handleResponses } from "../src/routes/responses.ts";
 import { handleMessages } from "../src/routes/messages.ts";
 import { EMPTY_USAGE, type ChatMessage, type UpstreamEvent } from "../src/upstream/types.ts";
+import { badRequest, errorResponse } from "../src/util/errors.ts";
 import { readSse } from "../src/util/sse.ts";
 
 const cfg = { ...loadConfig({}), injectCoreTools: false, injectEnvBlock: false };
@@ -1307,7 +1308,7 @@ describe("translation & SSE regression fixes", () => {
     s2.finish();
     const starts = sent2.filter((e) => e.type === "content_block_start");
     expect(starts).toHaveLength(1);
-    expect(starts[0].content_block).toEqual({ type: "text", text: "" });
+    expect(starts[0].content_block).toEqual({ type: "text", text: "", citations: null });
   });
 
   test("remaps Claude Code Bash case-insensitively, preserves cmd input, validates types, and guards ResponsesStream edge cases", () => {
@@ -1611,5 +1612,252 @@ describe("translation & SSE regression fixes", () => {
         { cfg, registry, apiKey: "k" },
       ),
     ).toThrow("messages[1].role must be 'user', 'assistant', or 'system' (got 'tool')");
+  });
+
+  test("aligns Anthropic Messages API spec: usage thinking_tokens, citations/caller, thinking modes, search_result, builtin client tools, max_tokens=0, and request-id header", async () => {
+    // 1. Usage thinking_tokens + TextBlock.citations + ToolUseBlock.caller (non-stream & stream)
+    const basePlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 256,
+        thinking: { type: "between_tools" },
+        messages: [{ role: "user", content: "Run calc" }],
+        tools: [{ name: "calc", strict: true, input_schema: { type: "object", properties: { x: { type: "number" } } } }],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(basePlan.wantThinking).toBe(true);
+    expect(basePlan.clientTools[0]?.function.strict).toBe(true);
+
+    const msg = buildAnthropicMessage({
+      plan: basePlan,
+      text: "Answer",
+      reasoning: "step by step",
+      toolCalls: [{ id: "toolu_1", name: "calc", arguments: '{"x":2}' }],
+      finishReason: "tool_calls",
+      usage: { inputTokens: 10, outputTokens: 20, reasoningTokens: 7, cachedTokens: 3, totalTokens: 30 },
+      id: "msg_spec",
+    }) as any;
+    expect(msg.content).toEqual([
+      { type: "thinking", thinking: "step by step", signature: expect.any(String) },
+      { type: "text", text: "Answer", citations: null },
+      { type: "tool_use", id: "toolu_1", name: "calc", input: { x: 2 }, caller: { type: "direct" } },
+    ]);
+    expect(msg.usage).toEqual({
+      input_tokens: 10,
+      output_tokens: 20,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 3,
+      cache_creation: null,
+      inference_geo: null,
+      output_tokens_details: { thinking_tokens: 7 },
+      server_tool_use: null,
+      service_tier: null,
+      speed: null,
+    });
+
+    const sent: any[] = [];
+    const stream = new AnthropicStream(basePlan, { send: (d: any) => sent.push(d) } as any);
+    stream.start();
+    stream.onEvent({ type: "reasoning", text: "hmm" });
+    stream.onEvent({ type: "text", text: "hi" });
+    stream.onEvent({ type: "tool_start", index: 0, id: "call_1", name: "calc" });
+    stream.onEvent({ type: "tool_args", index: 0, delta: '{"x":1}' });
+    stream.onEvent({ type: "usage", usage: { inputTokens: 11, outputTokens: 19, reasoningTokens: 5, cachedTokens: 2, totalTokens: 30 } });
+    stream.onEvent({ type: "finish", reason: "tool_calls" });
+    stream.finish();
+
+    const msgStart = sent.find((e) => e.type === "message_start");
+    expect(msgStart.message.usage.output_tokens_details).toEqual({ thinking_tokens: 0 });
+    expect(msgStart.message.usage.server_tool_use).toBeNull();
+    expect(msgStart.message.usage.service_tier).toBeNull();
+    expect(msgStart.message.usage.speed).toBeNull();
+
+    const textStart = sent.find((e) => e.type === "content_block_start" && e.content_block.type === "text");
+    expect(textStart.content_block).toEqual({ type: "text", text: "", citations: null });
+    const toolStart = sent.find((e) => e.type === "content_block_start" && e.content_block.type === "tool_use");
+    expect(toolStart.content_block.caller).toEqual({ type: "direct" });
+
+    const msgDelta = sent.find((e) => e.type === "message_delta");
+    expect(msgDelta.usage).toEqual({
+      input_tokens: 11,
+      output_tokens: 19,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 2,
+      output_tokens_details: { thinking_tokens: 5 },
+      server_tool_use: null,
+    });
+
+    // 2. thinking.display:"omitted" + adaptive with output_config.effort:"high"
+    const omittedPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 256,
+        thinking: { type: "adaptive", display: "omitted" },
+        output_config: { effort: "high" },
+        messages: [{ role: "user", content: "think silently" }],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(omittedPlan.thinkingDisplay).toBe("omitted");
+    expect(omittedPlan.reasoningEffort).toBe("high");
+    const omittedMsg = buildAnthropicMessage({
+      plan: omittedPlan,
+      text: "Done",
+      reasoning: "secret reasoning",
+      toolCalls: [],
+      finishReason: "stop",
+      usage: { ...EMPTY_USAGE },
+      id: "msg_omit",
+    }) as any;
+    expect(omittedMsg.content[0]).toEqual({ type: "thinking", thinking: "", signature: expect.any(String) });
+    expect(omittedMsg.content[0].signature.length).toBeGreaterThan(0);
+
+    const omittedSent: any[] = [];
+    const omittedStream = new AnthropicStream(omittedPlan, { send: (d: any) => omittedSent.push(d) } as any);
+    omittedStream.start();
+    omittedStream.onEvent({ type: "reasoning", text: "secret" });
+    omittedStream.onEvent({ type: "text", text: "Done" });
+    omittedStream.onEvent({ type: "finish", reason: "stop" });
+    omittedStream.finish();
+    expect(omittedSent.some((e) => e.delta?.type === "thinking_delta")).toBe(false);
+    expect(omittedSent.some((e) => e.delta?.type === "signature_delta" && e.delta.signature.length > 0)).toBe(true);
+
+    // 3. SearchResultBlockParam in messages[] & tool_result, plus tool_search_tool_result rejection
+    const srPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "search_result",
+                title: "Docs",
+                source: "https://example.com",
+                content: [{ type: "text", text: "snippet body" }],
+              },
+            ],
+          },
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "toolu_sr", name: "search", input: {} }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_sr",
+                content: [
+                  { type: "search_result", title: "Hit", source: "kb://1", content: [{ type: "text", text: "found" }] },
+                  { type: "tool_reference", tool_name: "calc" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect((srPlan.messages[0]!.content as any[])[0].text).toBe("[Search Result: Docs (https://example.com)]\nsnippet body");
+    expect(srPlan.messages[2]!.content).toContain("[Search Result: Hit (kb://1)]\nfound");
+    expect(srPlan.messages[2]!.content).toContain("[Tool reference: calc]");
+
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 128,
+          messages: [{ role: "user", content: [{ type: "tool_search_tool_result" }] }],
+        },
+        { cfg, registry, apiKey: "k" },
+      ),
+    ).toThrow("tool_search_tool_result");
+
+    // 4. Built-in client-executed tools expand cleanly while server tools still fail with unsupported
+    const builtinPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "edit files" }],
+        tools: [
+          { type: "bash_20250124", name: "bash" },
+          { type: "text_editor_20250728", name: "str_replace_based_edit_tool", max_characters: 5000 },
+          { type: "memory_20250818", name: "memory" },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(builtinPlan.clientTools.map((t) => t.function.name)).toEqual(["bash", "str_replace_based_edit_tool", "memory"]);
+    expect(builtinPlan.clientTools[1]?.function.description).toContain("5000");
+    expect(findInjectedToolRemap("shell", builtinPlan.clientTools)?.targetName).toBe("bash");
+
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 128,
+          messages: [{ role: "user", content: "search web" }],
+          tools: [{ type: "web_search_20260318", name: "web_search" }],
+        },
+        { cfg, registry, apiKey: "k" },
+      ),
+    ).toThrow("web_search_20260318");
+
+    // 5. max_tokens=0 (non-stream & stream) succeeds without upstream call; non-integers/null still 400
+    for (const bad of [null, "", false, -1, 1.5]) {
+      expect(() =>
+        prepareMessages({ model: "mock", max_tokens: bad, messages: [{ role: "user", content: "hi" }] }, { cfg, registry, apiKey: "k" }),
+      ).toThrow("max_tokens");
+    }
+    const logged: any[] = [];
+    let upstreamCalled = false;
+    const zeroCtx = {
+      cfg,
+      registry,
+      store: { logRequest: (e: any) => logged.push(e) },
+      pool: { list: () => [] },
+      runner: {
+        async *stream() {
+          upstreamCalled = true;
+          yield { type: "text", text: "should not run" };
+        },
+      },
+    } as any;
+
+    const zeroRes = await handleMessages(
+      new Request("http://localhost/v1/messages", { method: "POST" }),
+      zeroCtx,
+      { model: "mock", max_tokens: 0, messages: [{ role: "user", content: "warm cache" }] },
+    );
+    expect(zeroRes.status).toBe(200);
+    expect(zeroRes.headers.get("request-id")).toBeTruthy();
+    const zeroJson = (await zeroRes.json()) as any;
+    expect(zeroJson.content).toEqual([]);
+    expect(zeroJson.stop_reason).toBe("max_tokens");
+    expect(zeroJson.usage.output_tokens).toBe(0);
+    expect(zeroJson.usage.output_tokens_details).toEqual({ thinking_tokens: 0 });
+    expect(upstreamCalled).toBe(false);
+
+    const zeroStreamRes = await handleMessages(
+      new Request("http://localhost/v1/messages", { method: "POST" }),
+      zeroCtx,
+      { model: "mock", max_tokens: 0, stream: true, messages: [{ role: "user", content: "warm cache" }] },
+    );
+    expect(zeroStreamRes.status).toBe(200);
+    expect(zeroStreamRes.headers.get("request-id")).toBeTruthy();
+    const zeroSse = await zeroStreamRes.text();
+    expect(zeroSse).toContain("event: message_start");
+    expect(zeroSse).toContain('"stop_reason":"max_tokens"');
+    expect(zeroSse).toContain("event: message_stop");
+    expect(upstreamCalled).toBe(false);
+    expect(logged).toHaveLength(2);
+
+    // 6. Anthropic errorResponse includes both x-request-id and request-id
+    const errRes = errorResponse(badRequest("bad"), "anthropic", "req_test_123");
+    expect(errRes.headers.get("x-request-id")).toBe("req_test_123");
+    expect(errRes.headers.get("request-id")).toBe("req_test_123");
   });
 });

@@ -123,6 +123,7 @@ export function errorResponse(err: GatewayError, dialect: "openai" | "anthropic"
   const headers: Record<string, string> = {
     "content-type": "application/json; charset=utf-8",
     "x-request-id": requestId,
+    ...(dialect === "anthropic" ? { "request-id": requestId } : {}),
   };
   if (err.retryAfterMs && err.retryAfterMs > 0) {
     headers["retry-after"] = String(Math.max(1, Math.ceil(err.retryAfterMs / 1000)));
