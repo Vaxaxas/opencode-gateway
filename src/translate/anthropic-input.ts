@@ -89,20 +89,148 @@ function documentText(block: Record<string, any>, index: number): string {
   );
 }
 
-function convertMessages(rawMessages: unknown): ChatMessage[] {
+function normalizeEffort(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  switch (raw.trim().toLowerCase()) {
+    case "low":
+      return "low";
+    case "medium":
+      return "medium";
+    case "high":
+    case "xhigh":
+    case "max":
+      return "high";
+    default:
+      return null;
+  }
+}
+
+function convertToolDefinition(t: Record<string, any>, param: string, allowIgnoreServer = false): ChatTool | null {
+  if (t.type && t.type !== "custom") {
+    if (allowIgnoreServer) return null;
+    throw unsupported(
+      `Anthropic server tool '${String(t.type)}' is not available: the free upstream has no server-side tool runtime`,
+      param,
+    );
+  }
+  const name = String(t.name ?? "");
+  if (!name) {
+    if (allowIgnoreServer) return null;
+    throw badRequest(`${param} is missing a name`, `${param}.name`);
+  }
+  return {
+    type: "function",
+    function: {
+      name,
+      ...(t.description ? { description: String(t.description) } : {}),
+      parameters: (t.input_schema as Record<string, unknown>) ?? { type: "object", properties: {} },
+    },
+  };
+}
+
+interface ConvertedMessagesResult {
+  messages: ChatMessage[];
+  addedTools: Map<string, ChatTool>;
+  removedTools: Set<string>;
+  effortOverride: string | null;
+}
+
+function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
   if (!Array.isArray(rawMessages)) throw badRequest("messages must be an array", "messages");
   const out: ChatMessage[] = [];
+  const pendingSystem: ChatMessage[] = [];
+  const addedTools = new Map<string, ChatTool>();
+  const removedTools = new Set<string>();
+  let effortOverride: string | null = null;
+
+  const flushPendingSystem = () => {
+    if (pendingSystem.length > 0) out.push(...pendingSystem.splice(0));
+  };
+
+  const pushSystem = (content: string) => {
+    if (!content) return;
+    const msg: ChatMessage = { role: "system", content };
+    const last = out.at(-1);
+    // Defer mid-conversation system messages that sit between assistant(tool_calls)
+    // and its following tool_result turns so Chat Completions adjacency stays valid.
+    if (last && last.role === "assistant" && (last.tool_calls?.length ?? 0) > 0) {
+      pendingSystem.push(msg);
+    } else {
+      out.push(msg);
+    }
+  };
 
   for (let i = 0; i < rawMessages.length; i++) {
     const raw = rawMessages[i];
     const msg = asRecord(raw);
     if (!msg) throw badRequest(`messages[${i}] must be an object`, `messages[${i}]`);
     const role = String(msg.role ?? "");
-    if (role !== "user" && role !== "assistant") {
-      throw badRequest(`messages[${i}].role must be 'user' or 'assistant'`, `messages[${i}].role`);
+    if (role !== "user" && role !== "assistant" && role !== "system" && role !== "developer") {
+      throw badRequest(
+        `messages[${i}].role must be 'user', 'assistant', or 'system' (got '${role}')`,
+        `messages[${i}].role`,
+      );
+    }
+
+    if (role === "system" || role === "developer") {
+      // @anthropic-ai/sdk >= 1.x supports SystemMessageParam / BetaSystemMessageParam
+      // inside `messages[]` with optional `content`, `clear_at`, `output_config`,
+      // and `tool_addition` / `tool_removal` content blocks.
+      const oc = asRecord(msg.output_config);
+      if (oc && oc.effort !== undefined) {
+        effortOverride = oc.effort == null ? null : normalizeEffort(oc.effort);
+      }
+
+      const cleared =
+        msg.clear_at === "next_user_message" &&
+        rawMessages.slice(i + 1).some((later) => asRecord(later)?.role === "user");
+
+      if (msg.content == null) continue;
+      if (typeof msg.content === "string") {
+        if (!cleared && msg.content) pushSystem(msg.content);
+        continue;
+      }
+      if (!Array.isArray(msg.content)) {
+        throw badRequest(`messages[${i}].content must be a string or array`, `messages[${i}].content`);
+      }
+
+      const sysTexts: string[] = [];
+      for (let j = 0; j < msg.content.length; j++) {
+        const block = asRecord(msg.content[j]);
+        if (!block) continue;
+        if (block.type === "tool_addition") {
+          const toolRef = asRecord(block.tool);
+          if (toolRef?.type === "tool_definition") {
+            const def = asRecord(toolRef.definition);
+            const converted = def ? convertToolDefinition(def, `messages[${i}].content[${j}].tool.definition`, true) : null;
+            if (converted) {
+              removedTools.delete(converted.function.name);
+              addedTools.set(converted.function.name, converted);
+            }
+          } else if (toolRef?.type === "tool_reference" && typeof toolRef.name === "string" && toolRef.name) {
+            removedTools.delete(toolRef.name);
+          }
+          continue;
+        }
+        if (block.type === "tool_removal") {
+          const toolRef = asRecord(block.tool);
+          if (toolRef?.type === "tool_reference" && typeof toolRef.name === "string" && toolRef.name) {
+            removedTools.add(toolRef.name);
+          }
+          continue;
+        }
+        if (!cleared && typeof block.text === "string" && block.text) {
+          sysTexts.push(block.text);
+        }
+      }
+      if (!cleared && sysTexts.length > 0) {
+        pushSystem(sysTexts.join("\n\n"));
+      }
+      continue;
     }
 
     if (typeof msg.content === "string") {
+      flushPendingSystem();
       out.push({ role, content: msg.content });
       continue;
     }
@@ -188,6 +316,7 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
       }
     }
 
+    flushPendingSystem();
     if (role === "assistant") {
       const joinedText = assistantTexts.join("\n");
       if (assistantCalls.length > 0) {
@@ -206,7 +335,8 @@ function convertMessages(rawMessages: unknown): ChatMessage[] {
     }
   }
 
-  return out;
+  flushPendingSystem();
+  return { messages: out, addedTools, removedTools, effortOverride };
 }
 
 function convertTools(rawTools: unknown): { tools: ChatTool[]; original: unknown[] } {
@@ -217,22 +347,8 @@ function convertTools(rawTools: unknown): { tools: ChatTool[]; original: unknown
     const t = asRecord(rawTools[i]);
     if (!t) continue;
     original.push(t);
-    if (t.type && t.type !== "custom") {
-      throw unsupported(
-        `Anthropic server tool '${String(t.type)}' is not available: the free upstream has no server-side tool runtime`,
-        `tools[${i}]`,
-      );
-    }
-    const name = String(t.name ?? "");
-    if (!name) throw badRequest(`tools[${i}] is missing a name`, `tools[${i}].name`);
-    tools.push({
-      type: "function",
-      function: {
-        name,
-        ...(t.description ? { description: String(t.description) } : {}),
-        parameters: (t.input_schema as Record<string, unknown>) ?? { type: "object", properties: {} },
-      },
-    });
+    const converted = convertToolDefinition(t, `tools[${i}]`, false);
+    if (converted) tools.push(converted);
   }
   return { tools, original };
 }
@@ -302,18 +418,30 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const maxTokens = Math.min(requestedMaxTokens, info.output);
 
   const system = body.system == null ? null : textBlocks(body.system);
-  const messages = convertMessages(body.messages);
+  const { messages, addedTools, removedTools, effortOverride } = convertMessages(body.messages);
   if (messages.length === 0) throw badRequest("messages must not be empty", "messages");
   if (!info.vision && hasImageContent(messages)) {
     throw unsupported(`Model '${requestedModel}' does not support image inputs`, "messages");
   }
 
-  const { tools, original } = convertTools(body.tools);
+  const { tools: baseTools, original } = convertTools(body.tools);
+  const tools: ChatTool[] = baseTools.filter((t) => !removedTools.has(t.function.name));
+  for (const added of addedTools.values()) {
+    if (removedTools.has(added.function.name)) continue;
+    const idx = tools.findIndex((t) => t.function.name === added.function.name);
+    if (idx >= 0) tools[idx] = added;
+    else tools.push(added);
+  }
   const envMessages: ChatMessage[] = system ? [{ role: "system", content: system }, ...messages] : messages;
   const resolvedEnvHint = resolveEnvHintForMessages(envMessages, opts.cfg, opts.envHint);
   const effective = resolveEffectiveTools(tools, opts.cfg, resolvedEnvHint);
   const injectedTools = effective.injected;
   const thinking = thinkingConfig(body);
+  const thinkingDisabled = asRecord(body.thinking)?.type === "disabled";
+  const topEffort = normalizeEffort(asRecord(body.output_config)?.effort);
+  const reasoningEffort = thinkingDisabled
+    ? null
+    : (effortOverride ?? thinking.effort ?? topEffort);
   // Validate against the client's requested max_tokens BEFORE clamping to the
   // upstream model output cap so valid extended-thinking requests (e.g.
   // max_tokens=64000, budget_tokens=32000) and count_tokens are not rejected.
@@ -371,7 +499,7 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     topP: topP != null && Number.isFinite(topP) ? topP : null,
     stopSequences: stopSequences && stopSequences.length > 0 ? stopSequences : null,
     responseFormat,
-    reasoningEffort: thinking.effort,
+    reasoningEffort,
     wantThinking: thinking.want,
     thinkingBudget,
     stream: body.stream === true,

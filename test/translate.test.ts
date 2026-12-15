@@ -1423,4 +1423,193 @@ describe("translation & SSE regression fixes", () => {
     const c2 = deriveSessionKey({ kind: "responses", conversationId: "conv-1", tenantId: "t-b", apiKey: "key-b", model: "m", firstUser: "hi" });
     expect(c1).not.toBe(c2);
   });
+
+  test("accepts Anthropic SDK 1.21.0 SystemMessageParam and BetaSystemMessageParam inside messages[]", () => {
+    // 1. Top-level system + mid-conversation role:"system" (string & TextBlockParam[]) + developer + assistant prefill
+    const basic = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 256,
+        system: "Global instructions",
+        messages: [
+          { role: "user", content: "Turn 1" },
+          { role: "system", content: "Mid-turn rule" },
+          { role: "developer", content: [{ type: "text", text: "Dev note A" }, { type: "text", text: "Dev note B" }] },
+          { role: "assistant", content: "Prefill:" },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(basic.system).toBe("Global instructions");
+    expect(basic.messages).toEqual([
+      { role: "user", content: "Turn 1" },
+      { role: "system", content: "Mid-turn rule" },
+      { role: "system", content: "Dev note A\n\nDev note B" },
+      { role: "assistant", content: "Prefill:" },
+    ]);
+    const built = buildAnthropicChat(basic, { ...cfg, injectEnvBlock: true }) as any;
+    expect(built.messages[0].role).toBe("system");
+    expect(built.messages[0].content).toContain("Global instructions");
+    expect(built.messages[0].content).toContain("<env>");
+    expect(built.messages[2]).toEqual({ role: "system", content: "Mid-turn rule" });
+
+    // 2. BetaSystemMessageParam clear_at:"next_user_message"
+    const activeEphemeral = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: "First" },
+          { role: "system", clear_at: "next_user_message", content: "Only for this turn" },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(activeEphemeral.messages).toEqual([
+      { role: "user", content: "First" },
+      { role: "system", content: "Only for this turn" },
+    ]);
+
+    const clearedEphemeral = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: "First" },
+          { role: "system", clear_at: "next_user_message", content: "Expired note" },
+          { role: "assistant", content: "Reply" },
+          { role: "user", content: "Second" },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(clearedEphemeral.messages).toEqual([
+      { role: "user", content: "First" },
+      { role: "assistant", content: "Reply" },
+      { role: "user", content: "Second" },
+    ]);
+
+    // 3. BetaSystemMessageParam omitted content + output_config.effort + reset + thinking.disabled precedence
+    const effortHigh = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        output_config: { effort: "low" },
+        messages: [
+          { role: "user", content: "Solve hard problem" },
+          { role: "system", output_config: { effort: "xhigh" } },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(effortHigh.reasoningEffort).toBe("high");
+    expect(effortHigh.messages).toEqual([{ role: "user", content: "Solve hard problem" }]);
+
+    const effortReset = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        output_config: { effort: "low" },
+        messages: [
+          { role: "user", content: "Turn 1" },
+          { role: "system", output_config: { effort: "high" } },
+          { role: "user", content: "Turn 2" },
+          { role: "system", output_config: { effort: null } },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(effortReset.reasoningEffort).toBe("low");
+
+    const effortDisabled = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        thinking: { type: "disabled" },
+        messages: [
+          { role: "user", content: "No thinking" },
+          { role: "system", output_config: { effort: "max" } },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(effortDisabled.reasoningEffort).toBeNull();
+
+    // 4. Mid-conversation tool_addition (definition & reference restore) and tool_removal
+    const toolPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        tools: [
+          { name: "keep_me", input_schema: { type: "object", properties: {} } },
+          { name: "drop_me", input_schema: { type: "object", properties: {} } },
+          { name: "restore_me", input_schema: { type: "object", properties: {} } },
+        ],
+        messages: [
+          { role: "user", content: "Start" },
+          {
+            role: "system",
+            content: [
+              { type: "tool_removal", tool: { type: "tool_reference", name: "drop_me" } },
+              { type: "tool_removal", tool: { type: "tool_reference", name: "restore_me" } },
+              {
+                type: "tool_addition",
+                tool: {
+                  type: "tool_definition",
+                  definition: { name: "added_mid", description: "New tool", input_schema: { type: "object", properties: {} } },
+                },
+              },
+            ],
+          },
+          {
+            role: "system",
+            content: [{ type: "tool_addition", tool: { type: "tool_reference", name: "restore_me" } }],
+          },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(toolPlan.clientTools.map((t) => t.function.name)).toEqual(["keep_me", "restore_me", "added_mid"]);
+
+    // 5. System message between assistant(tool_use) and user(tool_result) preserves assistant->tool adjacency
+    const adjPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: "Run tool" },
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "toolu_1", name: "calc", input: { x: 1 } }],
+          },
+          { role: "system", content: "Mid-tool guidance" },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_1", content: "42" },
+              { type: "text", text: "Explain it" },
+            ],
+          },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(adjPlan.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "system", "user"]);
+    expect(adjPlan.messages[3]).toEqual({ role: "system", content: "Mid-tool guidance" });
+
+    // 6. Invalid role still fails cleanly with actual role reported
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 128,
+          messages: [
+            { role: "user", content: "hi" },
+            { role: "tool", content: "bad" },
+          ],
+        },
+        { cfg, registry, apiKey: "k" },
+      ),
+    ).toThrow("messages[1].role must be 'user', 'assistant', or 'system' (got 'tool')");
+  });
 });

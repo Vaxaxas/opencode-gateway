@@ -235,18 +235,17 @@ export function ensureEnvBlock(
   if (!cfg.injectEnvBlock) return messages;
   if (hasEnvBlockInMessages(messages)) return messages;
   const block = buildEnvBlock(cfg, hint);
-  const idx = messages.findIndex((m) => m.role === "system");
-  if (idx === -1) {
+  const first = messages[0];
+  if (!first || first.role !== "system") {
     return [{ role: "system", content: block }, ...messages];
   }
-  const msg = messages[idx]!;
   const next = messages.slice();
-  if (typeof msg.content === "string") {
-    next[idx] = { ...msg, content: msg.content ? `${msg.content}\n\n${block}` : block };
-  } else if (Array.isArray(msg.content)) {
-    next[idx] = { ...msg, content: [...msg.content, { type: "text", text: block }] };
+  if (typeof first.content === "string") {
+    next[0] = { ...first, content: first.content ? `${first.content}\n\n${block}` : block };
+  } else if (Array.isArray(first.content)) {
+    next[0] = { ...first, content: [...first.content, { type: "text", text: block }] };
   } else {
-    next[idx] = { ...msg, content: block };
+    next[0] = { ...first, content: block };
   }
   return next;
 }

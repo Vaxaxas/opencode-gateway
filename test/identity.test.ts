@@ -94,6 +94,18 @@ describe("identity", () => {
     const proseOnly = [{ role: "system" as const, content: "Documentation example:\nPlatform: win32" }];
     expect(extractPlatformFromEnvBlock(proseOnly)).toBeNull();
     expect(resolveEnvHintForMessages(proseOnly, cfg, linuxHint).platform).toBe("linux");
+
+    // ensureEnvBlock prepends at index 0 when messages[0] is user and a mid-conversation system message exists.
+    const midSys = [
+      { role: "user" as const, content: "hi" },
+      { role: "system" as const, content: "mid-turn directive" },
+    ];
+    const withEnv = ensureEnvBlock(midSys, cfg, linuxHint);
+    expect(withEnv).toHaveLength(3);
+    expect(withEnv[0]?.role).toBe("system");
+    expect(withEnv[0]?.content).toContain("<env>");
+    expect(withEnv[1]).toEqual({ role: "user", content: "hi" });
+    expect(withEnv[2]).toEqual({ role: "system", content: "mid-turn directive" });
   });
 
   test("resolveEffectiveTools preserves client definitions and tracks injected core tools", () => {
