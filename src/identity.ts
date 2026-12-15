@@ -507,10 +507,8 @@ export function mergeCoreTools(
   return { tools: merged, injected, defaultNothing: false };
 }
 
-export function buildUpstreamHeaders(
-  cfg: Config,
-  sessionId: string,
-  projectId: string,
+export function buildUpstreamBaseHeaders(
+  cfg: Pick<Config, "upstreamApiKey" | "userAgent">,
 ): Record<string, string> {
   const auth = cfg.upstreamApiKey.trim() || "public";
   return {
@@ -520,11 +518,30 @@ export function buildUpstreamHeaders(
     authorization: `Bearer ${auth}`,
     "user-agent": cfg.userAgent,
     "x-opencode-client": "cli",
+  };
+}
+
+export function buildUpstreamIdentityHeaders(
+  sessionId: string,
+  projectId: string,
+): Record<string, string> {
+  return {
     "x-opencode-project": projectId,
     "x-opencode-session": sessionId,
     "x-opencode-session-id": sessionId,
     "x-session-id": sessionId,
     "x-session-affinity": sessionId,
     ...traceHeaders(),
+  };
+}
+
+export function buildUpstreamHeaders(
+  cfg: Config,
+  sessionId: string,
+  projectId: string,
+): Record<string, string> {
+  return {
+    ...buildUpstreamBaseHeaders(cfg),
+    ...buildUpstreamIdentityHeaders(sessionId, projectId),
   };
 }

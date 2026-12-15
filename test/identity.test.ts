@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mintProjectId, mintSessionId } from "../src/util/ids.ts";
+import { egressScopedCreatedAt, mintProjectId, mintSessionId } from "../src/util/ids.ts";
 import { nextUtcMidnight, normalizeEgressIp, retryAfterToMs } from "../src/util/text.ts";
 import { loadConfig } from "../src/config.ts";
 import {
   aliasToolToUpstream,
   buildEnvBlock,
   buildToolAliasMap,
+  buildUpstreamBaseHeaders,
   CORE_TOOL_NAMES,
   ensureEnvBlock,
   extractPlatformFromEnvBlock,
@@ -34,6 +35,34 @@ describe("identity", () => {
 
   test("project id is 40 lowercase hex", () => {
     expect(mintProjectId("workdir")).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("egressScopedCreatedAt offsets deterministically into the past and buildUpstreamBaseHeaders omits identity headers", () => {
+    const base = 1_797_366_000_000;
+    const tA1 = egressScopedCreatedAt(base, "sess:v4:198.51.100.1");
+    const tA2 = egressScopedCreatedAt(base, "sess:v4:198.51.100.1");
+    const tB = egressScopedCreatedAt(base, "sess:v4:198.51.100.2");
+    expect(tA1).toBe(tA2);
+    expect(tA1).toBeLessThanOrEqual(base - 1_000);
+    expect(tA1).toBeGreaterThanOrEqual(base - 3_601_000);
+    expect(tB).toBeLessThanOrEqual(base - 1_000);
+    expect(tA1).not.toBe(tB);
+
+    const sidA = mintSessionId("sess:v4:198.51.100.1", tA1);
+    const sidB = mintSessionId("sess:v4:198.51.100.2", tB);
+    expect(sidA.slice(4, 16)).not.toBe(sidB.slice(4, 16));
+    expect(sidA.slice(4, 13)).not.toBe(sidB.slice(4, 13));
+
+    const cfg = loadConfig({});
+    const baseHeaders = buildUpstreamBaseHeaders(cfg);
+    expect(baseHeaders["x-opencode-client"]).toBe("cli");
+    expect(baseHeaders["x-opencode-session"]).toBeUndefined();
+    expect(baseHeaders["x-opencode-session-id"]).toBeUndefined();
+    expect(baseHeaders["x-session-id"]).toBeUndefined();
+    expect(baseHeaders["x-session-affinity"]).toBeUndefined();
+    expect(baseHeaders["x-opencode-project"]).toBeUndefined();
+    expect(baseHeaders.traceparent).toBeUndefined();
+    expect(baseHeaders.b3).toBeUndefined();
   });
 
   test("defaults are OS-neutral and multi-OS headers align <env> and shell tool", () => {

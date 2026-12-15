@@ -20,6 +20,7 @@ function makeRoute(overrides: Partial<Route> = {}): Route {
     configuredCountry: "US",
     egressIp: null,
     egressKey: null,
+    identityScope: null,
     country: "US",
     latencyMs: 100,
     ewmaLatencyMs: 100,

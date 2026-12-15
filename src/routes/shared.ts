@@ -1,6 +1,6 @@
 import type { AppContext } from "../context.ts";
 import { linkAbortSignal, trackInflight } from "../context.ts";
-import { buildUpstreamHeaders } from "../identity.ts";
+import { buildUpstreamBaseHeaders } from "../identity.ts";
 import type { SessionRecord } from "../store.ts";
 import type { UpstreamMeta } from "../upstream/runner.ts";
 import { collectEvents } from "../upstream/stream.ts";
@@ -146,12 +146,11 @@ export function buildUpstreamRequest(
   return {
     baseUrl: ctx.cfg.upstreamBaseUrl,
     body,
-    sessionId: session.upstreamSessionId,
     sessionCreatedAt: session.createdAt,
     projectId: session.projectId,
     apiKey: ctx.cfg.upstreamApiKey,
     userAgent: ctx.cfg.userAgent,
-    headers: buildUpstreamHeaders(ctx.cfg, session.upstreamSessionId, session.projectId),
+    headers: buildUpstreamBaseHeaders(ctx.cfg),
     headerTimeoutMs: ctx.cfg.headerTimeoutMs,
     chunkTimeoutMs: ctx.cfg.chunkTimeoutMs,
     totalTimeoutMs: ctx.cfg.totalTimeoutMs,

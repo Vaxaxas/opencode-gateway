@@ -15,6 +15,12 @@ export interface Route {
   configuredCountry: string | null;
   egressIp: string | null;
   egressKey: string | null;
+  /**
+   * Latched identity scope for upstream session/project derivation. Preserves
+   * continuity when the first probe discovers `egressKey` after pre-probe traffic,
+   * and rotates immediately when a known `egressKey` changes to a different IP.
+   */
+  identityScope: string | null;
   country: string | null;
   latencyMs: number | null;
   ewmaLatencyMs: number | null;

@@ -1,10 +1,10 @@
 import type { Config } from "../config.ts";
-import { CORE_TOOL_NAMES, hasEnvBlockInMessages } from "../identity.ts";
+import { buildUpstreamIdentityHeaders, CORE_TOOL_NAMES, hasEnvBlockInMessages } from "../identity.ts";
 import type { EgressPool, Route, RouteLease } from "../pool/pool.ts";
 import { retryAfterFromHeader } from "../pool/pool.ts";
 import type { Logger } from "../util/log.ts";
 import { GatewayError, rateLimited, upstreamError } from "../util/errors.ts";
-import { mintProjectId, mintSessionId, traceHeaders } from "../util/ids.ts";
+import { egressScopedCreatedAt, mintProjectId, mintSessionId, shortHash } from "../util/ids.ts";
 import { nextUtcMidnight, parseRetryAfterHeader } from "../util/text.ts";
 import { parseChatStream, UpstreamStreamError } from "./stream.ts";
 import type { TokenUsage, UpstreamCallOptions, UpstreamEvent, UpstreamRequest } from "./types.ts";
@@ -182,24 +182,24 @@ export class UpstreamRunner {
         try {
           const fetchStart = Date.now();
           const apiKey = req.apiKey.trim() || "public";
-          // Scope upstream session/project identity to the actual egress IP so
-          // failover retries and route migrations never replay the same session,
-          // project, or traceparent across two different exit IPs, while keeping
-          // multi-turn conversations stable on the same egress.
-          const egressScope = route.egressKey ?? `route:${route.id}`;
-          const sessionCreatedAt = req.sessionCreatedAt ?? fetchStart;
-          const attemptSessionId = mintSessionId(`${opts.sessionKey}:${egressScope}`, sessionCreatedAt);
+          // Scope upstream session/project identity and creation timestamp to the
+          // latched egress identity scope so failover retries and route migrations
+          // never replay the same session, millisecond prefix, project, or trace
+          // across two different exit IPs, while keeping multi-turn conversations
+          // stable even if a route's first probe finishes mid-conversation.
+          const egressScope =
+            route.identityScope ??
+            (route.identityScope =
+              route.egressKey ?? (route.url ? `url:${shortHash("egress-url", route.url)}` : "direct"));
+          const scopeSeed = `${opts.sessionKey}:${egressScope}`;
+          const sessionCreatedAt = egressScopedCreatedAt(req.sessionCreatedAt ?? fetchStart, scopeSeed);
+          const attemptSessionId = mintSessionId(scopeSeed, sessionCreatedAt);
           const attemptProjectId = mintProjectId(`${req.projectId}:${egressScope}`);
           const attemptHeaders: Record<string, string> = {
             ...(req as any).headers,
             authorization: `Bearer ${apiKey}`,
             "user-agent": req.userAgent,
-            "x-opencode-project": attemptProjectId,
-            "x-opencode-session": attemptSessionId,
-            "x-opencode-session-id": attemptSessionId,
-            "x-session-id": attemptSessionId,
-            "x-session-affinity": attemptSessionId,
-            ...traceHeaders(),
+            ...buildUpstreamIdentityHeaders(attemptSessionId, attemptProjectId),
           };
           const res = await fetch(`${req.baseUrl}/chat/completions`, {
             method: "POST",

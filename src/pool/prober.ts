@@ -188,8 +188,18 @@ export class RouteProber {
       }
       route.ewmaLatencyMs = updateEwmaLatency(route.ewmaLatencyMs, result.latencyMs);
       if (result.ip) {
+        const prevKey = route.egressKey;
+        const nextKey = result.egressKey ?? normalizeEgressIp(result.ip).key;
         route.egressIp = result.ip;
-        route.egressKey = result.egressKey ?? normalizeEgressIp(result.ip).key;
+        route.egressKey = nextKey;
+        if (prevKey === null) {
+          // First probe discovery: keep any pre-probe latched scope for this same IP.
+          if (!route.identityScope) route.identityScope = nextKey;
+        } else if (prevKey !== nextKey) {
+          // Underlying exit IP actually changed (e.g. rotating proxy / reconnect):
+          // rotate identityScope immediately so the new IP never reuses the old IP's IDs.
+          route.identityScope = nextKey;
+        }
         const fallbackKey = `route:${route.id}`;
         if (route.egressKey !== fallbackKey) {
           // A 429 can arrive before the first probe and be recorded under the

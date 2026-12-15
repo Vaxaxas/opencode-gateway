@@ -6,7 +6,7 @@ import { loadConfig } from "../src/config.ts";
 import { ModelRegistry } from "../src/models.ts";
 import { EgressPool } from "../src/pool/pool.ts";
 import { Store } from "../src/store.ts";
-import { getOrCreateSession } from "../src/routes/shared.ts";
+import { buildUpstreamRequest, getOrCreateSession } from "../src/routes/shared.ts";
 import { bodyHasCliFingerprint, isExactMidnightGate429, UpstreamRunner } from "../src/upstream/runner.ts";
 import { mintProjectId } from "../src/util/ids.ts";
 import { Logger } from "../src/util/log.ts";
@@ -501,7 +501,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -563,7 +562,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -792,7 +790,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -911,7 +908,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1037,7 +1033,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1074,7 +1069,6 @@ describe("egress pool", () => {
     const reqSpec = {
       baseUrl: "http://mock-upstream",
       body: {},
-      sessionId: "ses_1",
       projectId: "proj_1",
       apiKey: "public",
       userAgent: "opencode/latest/2.4.3/cli",
@@ -1197,7 +1191,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1240,7 +1233,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_1",
           projectId: "proj_1",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1477,7 +1469,6 @@ describe("egress pool", () => {
     const reqSpec = {
       baseUrl: "http://mock-upstream",
       body: {},
-      sessionId: "ses_1",
       projectId: "proj_1",
       apiKey: "",
       userAgent: "opencode/latest/2.4.3/cli",
@@ -1598,7 +1589,6 @@ describe("egress pool", () => {
     const reqSpec = {
       baseUrl: "http://mock-upstream",
       body: {},
-      sessionId: "ses_gate",
       projectId: "proj_gate",
       apiKey: "public",
       userAgent: "opencode/latest/2.4.3/cli",
@@ -1756,7 +1746,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_4xx",
           projectId: "proj_4xx",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1805,7 +1794,6 @@ describe("egress pool", () => {
         {
           baseUrl: "http://mock-upstream",
           body: {},
-          sessionId: "ses_ib429",
           projectId: "proj_ib429",
           apiKey: "public",
           userAgent: "opencode/latest/2.4.3/cli",
@@ -1897,7 +1885,6 @@ describe("egress pool", () => {
             {
               baseUrl: "http://mock-upstream",
               body: {},
-              sessionId: "ses_refusal",
               projectId: "proj_refusal",
               apiKey: "public",
               userAgent: "opencode/latest/2.4.3/cli",
@@ -1945,7 +1932,6 @@ describe("egress pool", () => {
             {
               baseUrl: "http://mock-upstream",
               body: {},
-              sessionId: "ses_mix",
               projectId: "proj_mix",
               apiKey: "public",
               userAgent: "opencode/latest/2.4.3/cli",
@@ -2065,7 +2051,6 @@ describe("egress pool", () => {
               messages: [{ role: "system", content: "<env>\n  Working directory: .\n</env>" }],
               tools: ["edit", "glob", "grep", "read", "shell"].map((name) => ({ type: "function", function: { name } })),
             },
-            sessionId: "ses_base",
             sessionCreatedAt: fixedCreatedAt,
             projectId: mintProjectId("session:s-iso"),
             apiKey: "public",
@@ -2088,12 +2073,14 @@ describe("egress pool", () => {
       const [att1, att2, turn2] = captured as [typeof captured[0], typeof captured[0], typeof captured[0]];
       expect(att1.proxy).not.toBe(att2.proxy);
       expect(att2.proxy).toBe(turn2.proxy);
-      // Failover across IPs must emit disjoint session, project, traceparent, and b3
+      // Failover across IPs must emit disjoint session, millisecond prefix, project, traceparent, and b3
       expect(att1.session).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
       expect(att2.session).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
       expect(att1.project).toMatch(/^[0-9a-f]{40}$/);
       expect(att2.project).toMatch(/^[0-9a-f]{40}$/);
       expect(att1.session).not.toBe(att2.session);
+      expect(att1.session.slice(4, 16)).not.toBe(att2.session.slice(4, 16));
+      expect(att1.session.slice(4, 13)).not.toBe(att2.session.slice(4, 13));
       expect(att1.project).not.toBe(att2.project);
       expect(att1.traceparent).not.toBe(att2.traceparent);
       expect(att1.b3).not.toBe(att2.b3);
@@ -2102,6 +2089,82 @@ describe("egress pool", () => {
       expect(turn2.project).toBe(att2.project);
       expect(turn2.traceparent).not.toBe(att2.traceparent);
       expect(turn2.b3).not.toBe(att2.b3);
+
+      // 1b. F2: Pre-probe traffic latches identityScope so first probe discovery does not shift
+      //     mid-conversation identity on the same IP, while an actual IP change rotates it immediately.
+      const storeLatch = new Store(":memory:");
+      let probeIp = "198.51.100.80";
+      const latchCaptured: Array<{ session: string; project: string }> = [];
+      (globalThis as any).fetch = async (url: string, init: any) => {
+        if (String(url).includes("trace")) return new Response(`ip=${probeIp}\nloc=US\n`, { status: 200 });
+        if (String(url).includes("/models")) return new Response("{}", { status: 200 });
+        const h = init.headers as Record<string, string>;
+        latchCaptured.push({
+          session: h["x-opencode-session"] ?? "",
+          project: h["x-opencode-project"] ?? "",
+        });
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      const latchCfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        probeIntervalMs: 60_000,
+        proxies: [{ id: "p-latch", label: "p-latch", url: "http://127.0.0.1:19979", country: "US" }],
+      };
+      const latchPool = new EgressPool(latchCfg as any, storeLatch, new Logger("none"));
+      const latchRunner = new UpstreamRunner(latchCfg as any, latchPool, new Logger("none"));
+      const runLatchTurn = async () => {
+        for await (const _ev of latchRunner.stream(
+          {
+            baseUrl: "http://127.0.0.1:9/v1",
+            body: { model: "m", stream: true },
+            sessionCreatedAt: fixedCreatedAt,
+            projectId: mintProjectId("session:s-latch"),
+            apiKey: "public",
+            userAgent: "opencode/latest/2.4.3/cli",
+            headerTimeoutMs: 5000,
+            chunkTimeoutMs: 5000,
+            totalTimeoutMs: 5000,
+          },
+          { sessionKey: "s-latch", model: "m" },
+        )) {
+          // drain
+        }
+      };
+      // Turn 1 before first probe (egressKey === null)
+      await runLatchTurn();
+      // First probe discovers 198.51.100.80 -> identity must NOT shift
+      await latchPool.probeAll();
+      await runLatchTurn();
+      // Rotating proxy changes IP to 198.51.100.81 -> identity MUST rotate
+      probeIp = "198.51.100.81";
+      await latchPool.probeAll();
+      await runLatchTurn();
+
+      expect(latchCaptured).toHaveLength(3);
+      expect(latchCaptured[1]!.session).toBe(latchCaptured[0]!.session);
+      expect(latchCaptured[1]!.project).toBe(latchCaptured[0]!.project);
+      expect(latchCaptured[2]!.session).not.toBe(latchCaptured[1]!.session);
+      expect(latchCaptured[2]!.session.slice(4, 16)).not.toBe(latchCaptured[1]!.session.slice(4, 16));
+      expect(latchCaptured[2]!.project).not.toBe(latchCaptured[1]!.project);
+      storeLatch.close();
+
+      // 1c. F3: buildUpstreamRequest never pre-populates stale session/project/trace headers
+      const storeReq = new Store(":memory:");
+      const reqCtx = { cfg: testConfig(), store: storeReq } as any;
+      const reqSess = getOrCreateSession(reqCtx, "sess-base-hdrs", "m", ".");
+      const builtReq = buildUpstreamRequest(reqCtx, reqSess, { model: "m" });
+      expect((builtReq as any).sessionId).toBeUndefined();
+      expect(builtReq.sessionCreatedAt).toBe(reqSess.createdAt);
+      expect(builtReq.headers["x-opencode-session"]).toBeUndefined();
+      expect(builtReq.headers["x-opencode-project"]).toBeUndefined();
+      expect(builtReq.headers.traceparent).toBeUndefined();
+      expect(builtReq.headers.b3).toBeUndefined();
+      storeReq.close();
 
       // 2. Explicit workdir is also session-scoped (no shared projectId across sessions) + migrates legacy shared hash
       const store2 = new Store(":memory:");
