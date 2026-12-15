@@ -1626,6 +1626,50 @@ describe("ModelRegistry and config edge cases", () => {
       const bSingle = (await rSingle.json()) as any;
       const legacyKey = `hdr:${new Bun.CryptoHasher("sha256").update("hdr").update("pi-session-1").digest("hex").slice(0, 40)}`;
       expect(singleKeyApp.ctx.store.getResponse(bSingle.id)?.sessionKey).toBe(legacyKey);
+
+      // 9. SQLITE_FULL during live requests must not fail /v1/responses or /v1/messages with 500
+      const origQ = singleKeyApp.ctx.store.db.query.bind(singleKeyApp.ctx.store.db);
+      (singleKeyApp.ctx.store.db as any).query = (sql: string) => {
+        if (/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql)) {
+          return {
+            run: () => {
+              throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+            },
+            get: () => null,
+            all: () => [],
+          };
+        }
+        return origQ(sql);
+      };
+      try {
+        const resResp = await singleKeyApp.fetch(
+          new Request("http://local/v1/responses", {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: "Bearer sk-single-only" },
+            body: JSON.stringify({ model: "deepseek-v4.1-flash-free", input: "disk full test", stream: false }),
+          }),
+        );
+        expect(resResp.status).toBe(200);
+        const resMsg = await singleKeyApp.fetch(
+          new Request("http://local/v1/messages", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-api-key": "sk-single-only",
+              "anthropic-version": "2023-06-01",
+            },
+            body: JSON.stringify({
+              model: "deepseek-v4.1-flash-free",
+              max_tokens: 64,
+              messages: [{ role: "user", content: "disk full msg" }],
+            }),
+          }),
+        );
+        expect(resMsg.status).toBe(200);
+        expect(singleKeyApp.ctx.store.storageWriteFailures).toBeGreaterThan(0);
+      } finally {
+        (singleKeyApp.ctx.store.db as any).query = origQ;
+      }
     } finally {
       singleKeyApp.close();
     }

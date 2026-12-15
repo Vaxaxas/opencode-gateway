@@ -1,10 +1,22 @@
 import type { Database } from "bun:sqlite";
-import { StoreDb, type CleanupCounts, type CleanupOptions } from "./store/db.ts";
+import {
+  isStorageFullError,
+  StoreDb,
+  type CleanupCounts,
+  type CleanupOptions,
+  type StorageErrorHandler,
+} from "./store/db.ts";
 import { EgressStore, type QuotaRecord, type RouteStateRecord } from "./store/egress.ts";
 import { ResponseStore, type SessionRecord, type StoredResponse } from "./store/responses.ts";
 import { TelemetryStore, type RequestLogEntry } from "./store/telemetry.ts";
 
-export { StoreDb, type CleanupCounts, type CleanupOptions } from "./store/db.ts";
+export {
+  isStorageFullError,
+  StoreDb,
+  type CleanupCounts,
+  type CleanupOptions,
+  type StorageErrorHandler,
+} from "./store/db.ts";
 export { EgressStore, type QuotaRecord, type RouteStateRecord } from "./store/egress.ts";
 export { ResponseStore, type SessionRecord, type StoredResponse } from "./store/responses.ts";
 export { TelemetryStore, type RequestLogEntry } from "./store/telemetry.ts";
@@ -16,8 +28,8 @@ export class Store {
   readonly egress: EgressStore;
   readonly telemetry: TelemetryStore;
 
-  constructor(path: string) {
-    this.core = new StoreDb(path);
+  constructor(path: string, onStorageError?: StorageErrorHandler) {
+    this.core = new StoreDb(path, onStorageError);
     this.db = this.core.db;
     this.responses = new ResponseStore(this.core);
     this.egress = new EgressStore(this.core);
@@ -26,6 +38,10 @@ export class Store {
 
   get isClosed(): boolean {
     return this.core.isClosed;
+  }
+
+  get storageWriteFailures(): number {
+    return this.core.storageWriteFailures;
   }
 
   checkpoint(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "TRUNCATE"): void {

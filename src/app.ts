@@ -129,7 +129,13 @@ export class App {
   constructor(cfg?: Config, reloader: ConfigReloader = new ConfigReloader()) {
     const initialCfg = cfg ?? reloader.loadStartup();
     const log = new Logger(initialCfg.logLevel);
-    const store = new Store(initialCfg.dbPath);
+    const store = new Store(initialCfg.dbPath, (op, err) => {
+      log.warn("sqlite write degraded due to storage full/io error", {
+        component: "store",
+        op,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
     const interrupted = store.markInterruptedResponses();
     if (interrupted > 0) {
       log.warn("marked interrupted background responses as failed", { count: interrupted });

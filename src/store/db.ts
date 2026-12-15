@@ -33,11 +33,26 @@ export function parseJson<T>(value: string | null): T | null {
   }
 }
 
+export type StorageErrorHandler = (op: string, err: unknown) => void;
+
+export function isStorageFullError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = String((err as { code?: unknown }).code ?? "");
+  if (code === "SQLITE_FULL" || code.startsWith("SQLITE_IOERR")) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /database or disk is full|no space left|disk i\/o error/i.test(msg);
+}
+
 export class StoreDb {
   readonly db: Database;
   private closed = false;
+  private lastStorageWarnAt = 0;
+  private writeFailures = 0;
 
-  constructor(path: string) {
+  constructor(
+    path: string,
+    private readonly onStorageError?: StorageErrorHandler,
+  ) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
@@ -48,6 +63,35 @@ export class StoreDb {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get storageWriteFailures(): number {
+    return this.writeFailures;
+  }
+
+  /**
+   * Run a non-fatal SQLite write while degrading gracefully on disk-full / I/O
+   * errors (`SQLITE_FULL`, `SQLITE_IOERR*`) so live inference requests keep
+   * succeeding even when the host filesystem runs out of space.
+   */
+  runBestEffort<T>(op: string, fallback: T, fn: () => T): T {
+    if (this.closed) return fallback;
+    try {
+      return fn();
+    } catch (err) {
+      if (!isStorageFullError(err)) throw err;
+      this.writeFailures++;
+      const now = Date.now();
+      if (this.onStorageError && now - this.lastStorageWarnAt >= 30_000) {
+        this.lastStorageWarnAt = now;
+        try {
+          this.onStorageError(op, err);
+        } catch {
+          // ignore logger failure
+        }
+      }
+      return fallback;
+    }
   }
 
   private migrate(): void {
@@ -177,50 +221,57 @@ export class StoreDb {
   }
 
   cleanup(opts: CleanupOptions = {}): CleanupCounts {
-    if (this.closed) {
-      return { responses: 0, affinities: 0, requestLogs: 0, sessions: 0, conversations: 0, quotas: 0 };
-    }
-    const now = opts.now ?? Date.now();
-    const requestLogCutoff = now - (opts.requestLogTtlMs ?? 14 * 86_400_000);
-    const sessionCutoff = now - (opts.sessionTtlMs ?? 7 * 86_400_000);
-    const conversationCutoff = now - (opts.conversationTtlMs ?? 7 * 86_400_000);
-    const quotaCutoffDay = utcDay(now - (opts.quotaRetentionDays ?? 30) * 86_400_000);
+    const empty: CleanupCounts = {
+      responses: 0,
+      affinities: 0,
+      requestLogs: 0,
+      sessions: 0,
+      conversations: 0,
+      quotas: 0,
+    };
+    return this.runBestEffort("cleanup", empty, () => {
+      const now = opts.now ?? Date.now();
+      const requestLogCutoff = now - (opts.requestLogTtlMs ?? 14 * 86_400_000);
+      const sessionCutoff = now - (opts.sessionTtlMs ?? 7 * 86_400_000);
+      const conversationCutoff = now - (opts.conversationTtlMs ?? 7 * 86_400_000);
+      const quotaCutoffDay = utcDay(now - (opts.quotaRetentionDays ?? 30) * 86_400_000);
 
-    const tx = this.db.transaction(() => {
-      const responses = this.db.query("DELETE FROM responses WHERE expires_at < ?").run(now).changes;
-      const affinities = this.db.query("DELETE FROM affinity WHERE expires_at < ?").run(now).changes;
-      const requestLogs = this.db.query("DELETE FROM request_log WHERE at < ?").run(requestLogCutoff).changes;
-      const sessions = this.db
-        .query(
-          `DELETE FROM sessions
-            WHERE last_used_at < ?
-              AND key NOT IN (SELECT session_key FROM affinity)
-              AND key NOT IN (SELECT session_key FROM responses)`,
-        )
-        .run(sessionCutoff).changes;
-      const conversations = this.db
-        .query("DELETE FROM conversations WHERE updated_at < ?")
-        .run(conversationCutoff).changes;
-      if (conversations > 0) {
-        this.db.query("DELETE FROM conversation_items WHERE conversation_id NOT IN (SELECT id FROM conversations)").run();
+      const tx = this.db.transaction(() => {
+        const responses = this.db.query("DELETE FROM responses WHERE expires_at < ?").run(now).changes;
+        const affinities = this.db.query("DELETE FROM affinity WHERE expires_at < ?").run(now).changes;
+        const requestLogs = this.db.query("DELETE FROM request_log WHERE at < ?").run(requestLogCutoff).changes;
+        const sessions = this.db
+          .query(
+            `DELETE FROM sessions
+              WHERE last_used_at < ?
+                AND key NOT IN (SELECT session_key FROM affinity)
+                AND key NOT IN (SELECT session_key FROM responses)`,
+          )
+          .run(sessionCutoff).changes;
+        const conversations = this.db
+          .query("DELETE FROM conversations WHERE updated_at < ?")
+          .run(conversationCutoff).changes;
+        if (conversations > 0) {
+          this.db.query("DELETE FROM conversation_items WHERE conversation_id NOT IN (SELECT id FROM conversations)").run();
+        }
+        const quotas = this.db.query("DELETE FROM quotas WHERE day < ?").run(quotaCutoffDay).changes;
+        this.db.query("DELETE FROM media_blobs WHERE expires_at < ?").run(now);
+        return { responses, affinities, requestLogs, sessions, conversations, quotas };
+      });
+      const result = tx();
+      if (
+        result.responses +
+          result.affinities +
+          result.requestLogs +
+          result.sessions +
+          result.conversations +
+          result.quotas >
+        0
+      ) {
+        this.checkpoint("TRUNCATE");
       }
-      const quotas = this.db.query("DELETE FROM quotas WHERE day < ?").run(quotaCutoffDay).changes;
-      this.db.query("DELETE FROM media_blobs WHERE expires_at < ?").run(now);
-      return { responses, affinities, requestLogs, sessions, conversations, quotas };
+      return result;
     });
-    const result = tx();
-    if (
-      result.responses +
-        result.affinities +
-        result.requestLogs +
-        result.sessions +
-        result.conversations +
-        result.quotas >
-      0
-    ) {
-      this.checkpoint("TRUNCATE");
-    }
-    return result;
   }
 
   close(): void {

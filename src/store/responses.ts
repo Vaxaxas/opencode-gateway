@@ -101,8 +101,22 @@ function expiredPlaceholder(partType: unknown): Record<string, unknown> {
   return { type, text: "[previous image expired]" };
 }
 
+const MAX_FALLBACK_SESSIONS = 512;
+
 export class ResponseStore {
+  /** In-memory session fallback used only when SQLite writes fail with SQLITE_FULL/IOERR. */
+  private readonly fallbackSessions = new Map<string, SessionRecord>();
+
   constructor(private readonly core: StoreDb) {}
+
+  private rememberFallbackSession(record: SessionRecord): void {
+    if (this.fallbackSessions.has(record.key)) this.fallbackSessions.delete(record.key);
+    this.fallbackSessions.set(record.key, { ...record });
+    if (this.fallbackSessions.size > MAX_FALLBACK_SESSIONS) {
+      const oldest = this.fallbackSessions.keys().next().value;
+      if (oldest !== undefined) this.fallbackSessions.delete(oldest);
+    }
+  }
 
   private upsertBlob(mime: string, data: string, expiresAt: number): string {
     const sha256 = createHash("sha256").update(mime).update(":").update(data).digest("hex");
@@ -392,7 +406,10 @@ export class ResponseStore {
            FROM sessions WHERE key = ?`,
       )
       .get(key) as Record<string, unknown> | null;
-    if (!row) return null;
+    if (!row) {
+      const cached = this.fallbackSessions.get(key);
+      return cached ? { ...cached } : null;
+    }
     return {
       key: String(row.key),
       upstreamSessionId: String(row.upstream_session_id),
@@ -406,98 +423,122 @@ export class ResponseStore {
   }
 
   upsertSession(record: SessionRecord): void {
-    if (this.core.isClosed) return;
-    this.core.db
-      .query(
-        `INSERT INTO sessions
-           (key, upstream_session_id, project_id, created_at, last_used_at, requested_model, country, route_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-           last_used_at = excluded.last_used_at,
-           requested_model = COALESCE(excluded.requested_model, sessions.requested_model),
-           country = COALESCE(excluded.country, sessions.country),
-           route_id = COALESCE(excluded.route_id, sessions.route_id)`,
-      )
-      .run(
-        record.key,
-        record.upstreamSessionId,
-        record.projectId,
-        record.createdAt,
-        record.lastUsedAt,
-        record.requestedModel,
-        record.country,
-        record.routeId,
-      );
+    const ok = this.core.runBestEffort("upsertSession", false, () => {
+      this.core.db
+        .query(
+          `INSERT INTO sessions
+             (key, upstream_session_id, project_id, created_at, last_used_at, requested_model, country, route_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             last_used_at = excluded.last_used_at,
+             requested_model = COALESCE(excluded.requested_model, sessions.requested_model),
+             country = COALESCE(excluded.country, sessions.country),
+             route_id = COALESCE(excluded.route_id, sessions.route_id)`,
+        )
+        .run(
+          record.key,
+          record.upstreamSessionId,
+          record.projectId,
+          record.createdAt,
+          record.lastUsedAt,
+          record.requestedModel,
+          record.country,
+          record.routeId,
+        );
+      return true;
+    });
+    if (ok) {
+      this.fallbackSessions.delete(record.key);
+    } else if (!this.core.isClosed) {
+      this.rememberFallbackSession(record);
+    }
   }
 
   touchSession(key: string, requestedModel?: string, country?: string): void {
-    if (this.core.isClosed) return;
-    this.core.db
-      .query(
-        `UPDATE sessions SET last_used_at = ?,
-           requested_model = COALESCE(?, requested_model),
-           country = COALESCE(?, country)
-         WHERE key = ?`,
-      )
-      .run(Date.now(), requestedModel ?? null, country ?? null, key);
+    const now = Date.now();
+    const cached = this.fallbackSessions.get(key);
+    if (cached) {
+      cached.lastUsedAt = now;
+      if (requestedModel !== undefined) cached.requestedModel = requestedModel;
+      if (country !== undefined) cached.country = country;
+    }
+    this.core.runBestEffort("touchSession", undefined, () => {
+      this.core.db
+        .query(
+          `UPDATE sessions SET last_used_at = ?,
+             requested_model = COALESCE(?, requested_model),
+             country = COALESCE(?, country)
+           WHERE key = ?`,
+        )
+        .run(now, requestedModel ?? null, country ?? null, key);
+    });
   }
 
   setSessionRoute(key: string, routeId: string, country: string | null): void {
-    if (this.core.isClosed) return;
+    const now = Date.now();
+    const cached = this.fallbackSessions.get(key);
+    if (cached) {
+      cached.routeId = routeId;
+      cached.country = country;
+      cached.lastUsedAt = now;
+    }
     // The route row is authoritative. COALESCE here would keep the old
     // country after a cross-country failover and filter the new affinity out
     // of the next acquisition.
-    this.core.db
-      .query("UPDATE sessions SET route_id = ?, country = ?, last_used_at = ? WHERE key = ?")
-      .run(routeId, country, Date.now(), key);
+    this.core.runBestEffort("setSessionRoute", undefined, () => {
+      this.core.db
+        .query("UPDATE sessions SET route_id = ?, country = ?, last_used_at = ? WHERE key = ?")
+        .run(routeId, country, now, key);
+    });
   }
 
   // ---- responses ---------------------------------------------------------
 
   putResponse(r: StoredResponse): void {
-    if (this.core.isClosed) return;
-    const tx = this.core.db.transaction(() => {
-      const compactContext = this.externalizeMedia(r.context, r.expiresAt);
-      const compactInput = this.externalizeMedia(r.inputItems, r.expiresAt);
-      this.core.db
-        .query(
-          `INSERT INTO responses
-             (id, session_key, tenant_id, requested_model, upstream_model, created_at, completed_at, status,
-              store, previous_response_id, conversation_id, response_json, context_json,
-              input_json, output_json, usage_json, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             tenant_id = COALESCE(excluded.tenant_id, responses.tenant_id),
-             completed_at = excluded.completed_at,
-             status = excluded.status,
-             response_json = excluded.response_json,
-             context_json = excluded.context_json,
-             input_json = excluded.input_json,
-             output_json = excluded.output_json,
-             usage_json = excluded.usage_json,
-             expires_at = excluded.expires_at`,
-        )
-        .run(
-          r.id,
-          r.sessionKey,
-          r.tenantId ?? null,
-          r.requestedModel,
-          r.upstreamModel,
-          r.createdAt,
-          r.completedAt,
-          r.status,
-          r.store ? 1 : 0,
-          r.previousResponseId,
-          r.conversationId,
-          r.response ? serializeJson(r.response) : null,
-          serializeJson(compactContext),
-          serializeJson(compactInput),
-          serializeJson(r.outputItems),
-          r.usage ? serializeJson(r.usage) : null,
-          r.expiresAt,
-        );
+    this.core.runBestEffort("putResponse", undefined, () => {
+      const tx = this.core.db.transaction(() => {
+        const compactContext = this.externalizeMedia(r.context, r.expiresAt);
+        const compactInput = this.externalizeMedia(r.inputItems, r.expiresAt);
+        this.core.db
+          .query(
+            `INSERT INTO responses
+               (id, session_key, tenant_id, requested_model, upstream_model, created_at, completed_at, status,
+                store, previous_response_id, conversation_id, response_json, context_json,
+                input_json, output_json, usage_json, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               tenant_id = COALESCE(excluded.tenant_id, responses.tenant_id),
+               completed_at = excluded.completed_at,
+               status = excluded.status,
+               response_json = excluded.response_json,
+               context_json = excluded.context_json,
+               input_json = excluded.input_json,
+               output_json = excluded.output_json,
+               usage_json = excluded.usage_json,
+               expires_at = excluded.expires_at`,
+          )
+          .run(
+            r.id,
+            r.sessionKey,
+            r.tenantId ?? null,
+            r.requestedModel,
+            r.upstreamModel,
+            r.createdAt,
+            r.completedAt,
+            r.status,
+            r.store ? 1 : 0,
+            r.previousResponseId,
+            r.conversationId,
+            r.response ? serializeJson(r.response) : null,
+            serializeJson(compactContext),
+            serializeJson(compactInput),
+            serializeJson(r.outputItems),
+            r.usage ? serializeJson(r.usage) : null,
+            r.expiresAt,
+          );
+      });
+      tx();
     });
-    tx();
   }
 
   getResponse(id: string, tenantId?: string | null): StoredResponse | null {
@@ -512,12 +553,14 @@ export class ResponseStore {
       if (storedTenant === null) {
         // Legacy pre-migration row: claim ownership on first multi-tenant access
         // so subsequent tenants cannot read or delete it.
-        const claimed = this.core.db
-          .query("UPDATE responses SET tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
-          .run(tenantId, id);
-        if (claimed.changes > 0) {
+        const claimed = this.core.runBestEffort("claimLegacyResponse", null, () =>
+          this.core.db
+            .query("UPDATE responses SET tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
+            .run(tenantId, id),
+        );
+        if (claimed && claimed.changes > 0) {
           storedTenant = tenantId;
-        } else {
+        } else if (claimed) {
           const refreshed = this.core.db
             .query("SELECT tenant_id FROM responses WHERE id = ?")
             .get(id) as { tenant_id: string | null } | null;
@@ -581,67 +624,73 @@ export class ResponseStore {
     }
     if (sets.length === 0) return;
     params.push(id);
-    this.core.db.query(`UPDATE responses SET ${sets.join(", ")} WHERE id = ?`).run(...(params as any[]));
+    this.core.runBestEffort("patchResponse", undefined, () => {
+      this.core.db.query(`UPDATE responses SET ${sets.join(", ")} WHERE id = ?`).run(...(params as any[]));
+    });
   }
 
   deleteResponse(id: string, tenantId?: string | null): boolean {
-    if (this.core.isClosed) return false;
-    const result = tenantId
-      ? this.core.db.query("DELETE FROM responses WHERE id = ? AND (tenant_id IS NULL OR tenant_id = ?)").run(id, tenantId)
-      : this.core.db.query("DELETE FROM responses WHERE id = ?").run(id);
-    return result.changes > 0;
+    return this.core.runBestEffort("deleteResponse", false, () => {
+      const result = tenantId
+        ? this.core.db.query("DELETE FROM responses WHERE id = ? AND (tenant_id IS NULL OR tenant_id = ?)").run(id, tenantId)
+        : this.core.db.query("DELETE FROM responses WHERE id = ?").run(id);
+      return result.changes > 0;
+    });
   }
 
   /** Mark background responses left non-terminal by a previous process. */
   markInterruptedResponses(now = Date.now()): number {
-    if (this.core.isClosed) return 0;
-    const completedAt = Math.floor(now / 1000);
-    const tx = this.core.db.transaction(() => {
-      const rows = this.core.db
-        .query("SELECT id, response_json FROM responses WHERE status IN ('queued', 'in_progress')")
-        .all() as Array<{ id: string; response_json: string | null }>;
-      if (rows.length === 0) return 0;
-      const update = this.core.db.query(
-        "UPDATE responses SET status = 'failed', completed_at = ?, response_json = ? WHERE id = ?",
-      );
-      for (const row of rows) {
-        const response = parseJson<Record<string, unknown>>(row.response_json) ?? {};
-        response.status = "failed";
-        response.completed_at = completedAt;
-        response.error = {
-          code: "gateway_restarted",
-          message: "The gateway restarted before this response completed",
-        };
-        update.run(completedAt, serializeJson(response), row.id);
-      }
-      return rows.length;
+    return this.core.runBestEffort("markInterruptedResponses", 0, () => {
+      const completedAt = Math.floor(now / 1000);
+      const tx = this.core.db.transaction(() => {
+        const rows = this.core.db
+          .query("SELECT id, response_json FROM responses WHERE status IN ('queued', 'in_progress')")
+          .all() as Array<{ id: string; response_json: string | null }>;
+        if (rows.length === 0) return 0;
+        const update = this.core.db.query(
+          "UPDATE responses SET status = 'failed', completed_at = ?, response_json = ? WHERE id = ?",
+        );
+        for (const row of rows) {
+          const response = parseJson<Record<string, unknown>>(row.response_json) ?? {};
+          response.status = "failed";
+          response.completed_at = completedAt;
+          response.error = {
+            code: "gateway_restarted",
+            message: "The gateway restarted before this response completed",
+          };
+          update.run(completedAt, serializeJson(response), row.id);
+        }
+        return rows.length;
+      });
+      return tx();
     });
-    return tx();
   }
 
   // ---- conversations -----------------------------------------------------
 
   private claimLegacyConversation(id: string, tenantId: string): void {
-    const scoped = conversationStorageKey(id, tenantId);
-    const hasScoped = this.core.db
-      .query("SELECT 1 FROM conversations WHERE id = ?")
-      .get(scoped);
-    if (hasScoped) return;
-    const tx = this.core.db.transaction(() => {
-      const legacy = this.core.db
-        .query("SELECT 1 FROM conversations WHERE id = ? AND tenant_id IS NULL")
-        .get(id);
-      if (!legacy) return;
-      const moved = this.core.db
-        .query("UPDATE conversations SET id = ?, tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
-        .run(scoped, tenantId, id);
-      if (moved.changes > 0) {
-        this.core.db
-          .query("UPDATE conversation_items SET conversation_id = ? WHERE conversation_id = ?")
-          .run(scoped, id);
-      }
+    this.core.runBestEffort("claimLegacyConversation", undefined, () => {
+      const scoped = conversationStorageKey(id, tenantId);
+      const hasScoped = this.core.db
+        .query("SELECT 1 FROM conversations WHERE id = ?")
+        .get(scoped);
+      if (hasScoped) return;
+      const tx = this.core.db.transaction(() => {
+        const legacy = this.core.db
+          .query("SELECT 1 FROM conversations WHERE id = ? AND tenant_id IS NULL")
+          .get(id);
+        if (!legacy) return;
+        const moved = this.core.db
+          .query("UPDATE conversations SET id = ?, tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
+          .run(scoped, tenantId, id);
+        if (moved.changes > 0) {
+          this.core.db
+            .query("UPDATE conversation_items SET conversation_id = ? WHERE conversation_id = ?")
+            .run(scoped, id);
+        }
+      });
+      tx();
     });
-    tx();
   }
 
   ensureConversation(id: string, tenantId?: string | null): void {
@@ -649,9 +698,11 @@ export class ResponseStore {
     if (tenantId) this.claimLegacyConversation(id, tenantId);
     const now = Date.now();
     const key = conversationStorageKey(id, tenantId);
-    this.core.db
-      .query("INSERT OR IGNORE INTO conversations (id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
-      .run(key, tenantId ?? null, now, now);
+    this.core.runBestEffort("ensureConversation", undefined, () => {
+      this.core.db
+        .query("INSERT OR IGNORE INTO conversations (id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .run(key, tenantId ?? null, now, now);
+    });
   }
 
   getConversationItems(id: string, tenantId?: string | null): unknown[] {
@@ -672,35 +723,37 @@ export class ResponseStore {
     if (this.core.isClosed || items.length === 0) return;
     if (tenantId) this.claimLegacyConversation(id, tenantId);
     const key = conversationStorageKey(id, tenantId);
-    const insert = this.core.db.query(
-      "INSERT INTO conversation_items (conversation_id, idx, item_json) VALUES (?, ?, ?)",
-    );
-    const tx = this.core.db.transaction((entries: unknown[]) => {
-      const now = Date.now();
-      const expiresAt = now + ttlMs;
-      this.core.db
-        .query("INSERT OR IGNORE INTO conversations (id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
-        .run(key, tenantId ?? null, now, now);
-      // Keep previously stored media blobs alive as long as the conversation stays active.
-      const existing = this.core.db
-        .query("SELECT item_json FROM conversation_items WHERE conversation_id = ?")
-        .all(key) as Array<{ item_json: string }>;
-      if (existing.length > 0) {
-        this.extendReferencedBlobs(
-          existing.map((r) => r.item_json),
-          expiresAt,
-        );
-      }
-      const row = this.core.db
-        .query("SELECT COALESCE(MAX(idx), -1) AS max_idx FROM conversation_items WHERE conversation_id = ?")
-        .get(key) as { max_idx: number } | null;
-      let idx = (row?.max_idx ?? -1) + 1;
-      for (const item of entries) {
-        const compact = this.externalizeMedia(item, expiresAt);
-        insert.run(key, idx++, serializeJson(compact));
-      }
-      this.core.db.query("UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, key);
+    this.core.runBestEffort("appendConversationItems", undefined, () => {
+      const insert = this.core.db.query(
+        "INSERT INTO conversation_items (conversation_id, idx, item_json) VALUES (?, ?, ?)",
+      );
+      const tx = this.core.db.transaction((entries: unknown[]) => {
+        const now = Date.now();
+        const expiresAt = now + ttlMs;
+        this.core.db
+          .query("INSERT OR IGNORE INTO conversations (id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
+          .run(key, tenantId ?? null, now, now);
+        // Keep previously stored media blobs alive as long as the conversation stays active.
+        const existing = this.core.db
+          .query("SELECT item_json FROM conversation_items WHERE conversation_id = ?")
+          .all(key) as Array<{ item_json: string }>;
+        if (existing.length > 0) {
+          this.extendReferencedBlobs(
+            existing.map((r) => r.item_json),
+            expiresAt,
+          );
+        }
+        const row = this.core.db
+          .query("SELECT COALESCE(MAX(idx), -1) AS max_idx FROM conversation_items WHERE conversation_id = ?")
+          .get(key) as { max_idx: number } | null;
+        let idx = (row?.max_idx ?? -1) + 1;
+        for (const item of entries) {
+          const compact = this.externalizeMedia(item, expiresAt);
+          insert.run(key, idx++, serializeJson(compact));
+        }
+        this.core.db.query("UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, key);
+      });
+      tx(items);
     });
-    tx(items);
   }
 }

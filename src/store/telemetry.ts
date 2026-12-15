@@ -15,28 +15,35 @@ export class TelemetryStore {
   constructor(private readonly core: StoreDb) {}
 
   logRequest(entry: RequestLogEntry): void {
-    if (this.core.isClosed) return;
-    this.core.db
-      .query(
-        `INSERT INTO request_log (at, endpoint, model, route_id, status, latency_ms, tokens_in, tokens_out, error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        Date.now(),
-        entry.endpoint,
-        entry.model ?? null,
-        entry.routeId ?? null,
-        entry.status,
-        entry.latencyMs ?? null,
-        entry.tokensIn ?? null,
-        entry.tokensOut ?? null,
-        entry.error ?? null,
-      );
+    this.core.runBestEffort("logRequest", undefined, () => {
+      this.core.db
+        .query(
+          `INSERT INTO request_log (at, endpoint, model, route_id, status, latency_ms, tokens_in, tokens_out, error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          Date.now(),
+          entry.endpoint,
+          entry.model ?? null,
+          entry.routeId ?? null,
+          entry.status,
+          entry.latencyMs ?? null,
+          entry.tokensIn ?? null,
+          entry.tokensOut ?? null,
+          entry.error ?? null,
+        );
+    });
   }
 
   stats(): Record<string, unknown> {
     if (this.core.isClosed) {
-      return { requests24h: 0, errors24h: 0, avgLatencyMs: null, byRoute: [] };
+      return {
+        requests24h: 0,
+        errors24h: 0,
+        avgLatencyMs: null,
+        storageWriteFailures: this.core.storageWriteFailures,
+        byRoute: [],
+      };
     }
     const since = Date.now() - 24 * 60 * 60 * 1000;
     const total = this.core.db
@@ -56,6 +63,7 @@ export class TelemetryStore {
       requests24h: total.n,
       errors24h: errors.n,
       avgLatencyMs: total.avg == null ? null : Math.round(total.avg),
+      storageWriteFailures: this.core.storageWriteFailures,
       byRoute,
     };
   }

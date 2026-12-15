@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Store } from "../src/store.ts";
+import { isStorageFullError, Store } from "../src/store.ts";
 import { utcDay } from "../src/util/text.ts";
 
 describe("store recovery", () => {
@@ -487,6 +487,109 @@ describe("store recovery", () => {
       type: "text",
       text: "[previous image expired]",
     });
+    store.close();
+  });
+
+  test("degrades gracefully on SQLITE_FULL/IOERR writes, keeps in-memory session fallback, throttles warnings, and rethrows syntax errors", () => {
+    expect(isStorageFullError(Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" }))).toBe(true);
+    expect(isStorageFullError(Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR_WRITE" }))).toBe(true);
+    expect(isStorageFullError(Object.assign(new Error("no such table"), { code: "SQLITE_ERROR" }))).toBe(false);
+
+    const warnings: Array<{ op: string; msg: string }> = [];
+    const store = new Store(":memory:", (op, err) => {
+      warnings.push({ op, msg: err instanceof Error ? err.message : String(err) });
+    });
+
+    // Inject SQLITE_FULL on all write statements while keeping SELECTs working
+    const origQuery = store.db.query.bind(store.db);
+    let failWrites = true;
+    (store.db as any).query = (sql: string) => {
+      if (failWrites && /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql)) {
+        return {
+          run: () => {
+            throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+          },
+          get: () => null,
+          all: () => [],
+        };
+      }
+      return origQuery(sql);
+    };
+
+    const sess = {
+      key: "s-full",
+      upstreamSessionId: "ses_abc",
+      projectId: "proj_1",
+      createdAt: 100,
+      lastUsedAt: 100,
+      requestedModel: "m",
+      country: null,
+      routeId: null,
+    };
+    store.upsertSession(sess);
+    store.touchSession("s-full", "m2", "SG");
+    store.setSessionRoute("s-full", "wg-sin", "SG");
+    // Session stays consistent in memory during outage
+    expect(store.getSession("s-full")).toMatchObject({
+      upstreamSessionId: "ses_abc",
+      requestedModel: "m2",
+      routeId: "wg-sin",
+      country: "SG",
+    });
+
+    // All other non-fatal writes degrade without throwing
+    store.logRequest({ endpoint: "responses", status: 200 });
+    store.setAffinity("s-full", "wg-sin", 60_000);
+    store.incrementQuota("v4:1.1.1.1", utcDay());
+    store.blockQuota("v4:1.1.1.1", utcDay(), Date.now() + 60_000);
+    store.saveRouteState({
+      routeId: "wg-sin",
+      egressIp: "1.1.1.1",
+      egressKey: "v4:1.1.1.1",
+      country: "SG",
+      latencyMs: 50,
+      healthy: 1,
+      checkedAt: Date.now(),
+      lastError: null,
+    });
+    store.putResponse({
+      id: "resp_full",
+      sessionKey: "s-full",
+      requestedModel: "m",
+      upstreamModel: "m",
+      createdAt: 1,
+      completedAt: 2,
+      status: "completed",
+      store: true,
+      previousResponseId: null,
+      conversationId: null,
+      response: { id: "resp_full" },
+      context: [],
+      inputItems: [],
+      outputItems: [],
+      usage: null,
+      expiresAt: Date.now() + 60_000,
+    });
+    store.appendConversationItems("conv_full", [{ type: "message", role: "user", content: "hi" }]);
+
+    expect(store.storageWriteFailures).toBeGreaterThanOrEqual(10);
+    expect((store.stats() as any).storageWriteFailures).toBe(store.storageWriteFailures);
+    // Warning callback is rate-limited (1 warning within 30s window)
+    expect(warnings).toHaveLength(1);
+
+    // Non-storage errors still throw
+    (store.db as any).query = () => ({
+      run: () => {
+        throw Object.assign(new Error("syntax error"), { code: "SQLITE_ERROR" });
+      },
+    });
+    expect(() => store.logRequest({ endpoint: "responses", status: 200 })).toThrow("syntax error");
+
+    // Recovery: normal SQLite write succeeds again and persists session
+    failWrites = false;
+    (store.db as any).query = origQuery;
+    store.upsertSession(sess);
+    expect(store.getSession("s-full")?.upstreamSessionId).toBe("ses_abc");
     store.close();
   });
 });

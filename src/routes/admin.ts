@@ -17,6 +17,9 @@ export function handleMetrics(ctx: AppContext): Response {
     "# HELP opencode_gateway_models Free models in the catalog",
     "# TYPE opencode_gateway_models gauge",
     `opencode_gateway_models ${ctx.registry.size}`,
+    "# HELP opencode_gateway_storage_write_failures Degraded SQLite write failures due to disk full or I/O errors",
+    "# TYPE opencode_gateway_storage_write_failures counter",
+    `opencode_gateway_storage_write_failures ${ctx.store.storageWriteFailures}`,
   ];
   for (const route of stats.routes ?? []) {
     const labels = `route="${promLabel(String(route.id))}",country="${promLabel(String(route.country ?? ""))}"`;
