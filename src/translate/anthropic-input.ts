@@ -3,7 +3,13 @@ import type { ModelInfo, ModelRegistry } from "../models.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, unsupported } from "../util/errors.ts";
 import { mintToolUseId } from "../util/ids.ts";
-import { resolveEffectiveTools, resolveEnvHintForMessages, type RequestEnvHint } from "../identity.ts";
+import {
+  buildToolAliasMap,
+  resolveEffectiveTools,
+  resolveEnvHintForMessages,
+  type RequestEnvHint,
+  type ToolAliasMap,
+} from "../identity.ts";
 import {
   asRecord,
   decodeBase64Text,
@@ -26,6 +32,7 @@ export interface AnthropicPlan {
   effectiveTools?: ChatTool[];
   originalTools: unknown[];
   injectedTools: Set<string>;
+  toolAliases?: ToolAliasMap;
   toolChoice: unknown;
   parallelToolCalls: boolean;
   maxTokens: number;
@@ -251,8 +258,9 @@ function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
     const msg: ChatMessage = { role: "system", content };
     const last = out.at(-1);
     // Defer mid-conversation system messages that sit between assistant(tool_calls)
-    // and its following tool_result turns so Chat Completions adjacency stays valid.
-    if (last && last.role === "assistant" && (last.tool_calls?.length ?? 0) > 0) {
+    // (or partial tool_result turns) and following tool_result turns so Chat
+    // Completions assistant(tool_calls) -> tool* adjacency stays valid.
+    if (last && (last.role === "tool" || (last.role === "assistant" && (last.tool_calls?.length ?? 0) > 0))) {
       pendingSystem.push(msg);
     } else {
       out.push(msg);
@@ -326,6 +334,12 @@ function convertMessages(rawMessages: unknown): ConvertedMessagesResult {
         pushSystem(sysTexts.join("\n\n"));
       }
       continue;
+    }
+
+    if (role === "assistant") {
+      // BetaSystemMessageParam.output_config applies per-turn; clear any
+      // earlier turn's override once an assistant turn completes.
+      effortOverride = null;
     }
 
     if (typeof msg.content === "string") {
@@ -488,7 +502,14 @@ function thinkingConfig(body: Record<string, any>): {
     return { effort: null, want: false, display: "summarized", budget: null };
   }
   const display = t.display === "omitted" ? "omitted" : "summarized";
-  const budget = t.type === "enabled" ? Number(t.budget_tokens ?? 0) || null : null;
+  let budget: number | null = null;
+  if (t.type === "enabled" && t.budget_tokens !== undefined && t.budget_tokens !== null) {
+    const rawBudget = Number(t.budget_tokens);
+    if (!Number.isFinite(rawBudget) || !Number.isInteger(rawBudget) || rawBudget <= 0) {
+      throw badRequest("thinking.budget_tokens must be a positive integer", "thinking.budget_tokens");
+    }
+    budget = rawBudget;
+  }
   const effort = budget == null ? "medium" : budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high";
   return { effort, want: true, display, budget };
 }
@@ -554,6 +575,13 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
   const resolvedEnvHint = resolveEnvHintForMessages(envMessages, opts.cfg, opts.envHint);
   const effective = resolveEffectiveTools(tools, opts.cfg, resolvedEnvHint);
   const injectedTools = effective.injected;
+  const toolChoice = convertToolChoice(body.tool_choice);
+  const toolAliases = buildToolAliasMap({
+    clientTools: tools,
+    messages,
+    toolChoice,
+    cfg: opts.cfg,
+  });
   const thinking = thinkingConfig(body);
   const thinkingDisabled = asRecord(body.thinking)?.type === "disabled";
   const topEffort = normalizeEffort(asRecord(body.output_config)?.effort);
@@ -610,7 +638,8 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     effectiveTools: effective.tools,
     originalTools: original,
     injectedTools,
-    toolChoice: convertToolChoice(body.tool_choice),
+    toolAliases,
+    toolChoice,
     parallelToolCalls: !body.tool_choice?.disable_parallel_tool_use,
     maxTokens,
     temperature: temperature != null && Number.isFinite(temperature) ? temperature : null,

@@ -1,5 +1,6 @@
 import type { FinishReason, TokenUsage, UpstreamEvent } from "../upstream/types.ts";
 import { EMPTY_USAGE } from "../upstream/types.ts";
+import { restoreToolName } from "../identity.ts";
 import { mintReasoningItemId, mintResponseItemId } from "../util/ids.ts";
 import {
   ensureJsonArguments,
@@ -113,6 +114,7 @@ export function buildOutputItems(input: ResponseBuildInput): unknown[] {
     input.toolCalls,
     input.plan.clientTools,
     input.plan.injectedTools,
+    input.plan.toolAliases,
   );
   for (const call of acceptedCalls.slice(0, input.plan.maxToolCalls ?? undefined)) {
     const custom = input.plan.customTools.has(call.name);
@@ -151,6 +153,7 @@ export function buildResponse(input: ResponseBuildInput): Record<string, unknown
     input.toolCalls,
     input.plan.clientTools,
     input.plan.injectedTools,
+    input.plan.toolAliases,
   ).accepted.slice(0, input.plan.maxToolCalls ?? undefined);
   const toolTokens = acceptedCalls.reduce((n, c) => n + estimateTokens(c.arguments), 0);
   const estInput = estimateChatTokens(input.plan.messages, input.plan.clientTools);
@@ -443,12 +446,12 @@ export class ResponsesStream {
         return;
       }
       case "tool_start": {
-        let targetName = ev.name;
+        let targetName = restoreToolName(ev.name, this.plan.toolAliases);
         let remap: InjectedToolRemap | undefined;
-        if (this.plan.injectedTools.has(ev.name)) {
-          const found = findInjectedToolRemap(ev.name, this.plan.clientTools);
+        if (this.plan.injectedTools.has(targetName)) {
+          const found = findInjectedToolRemap(targetName, this.plan.clientTools);
           if (!found) {
-            this.droppedTools.set(ev.index, { name: ev.name, argsLen: 0 });
+            this.droppedTools.set(ev.index, { name: targetName, argsLen: 0 });
             return;
           }
           remap = found;

@@ -62,6 +62,7 @@ function persist(
     result.toolCalls,
     plan.clientTools,
     plan.injectedTools,
+    plan.toolAliases,
   );
   // Apply the same maxToolCalls cap and JSON argument normalization as client output
   // so stored context never replays orphaned tool_calls or empty-string arguments.
@@ -131,6 +132,7 @@ async function execute(
     result.toolCalls,
     plan.clientTools,
     plan.injectedTools,
+    plan.toolAliases,
   );
   const response = buildResponse({
     plan,

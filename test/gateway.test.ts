@@ -477,6 +477,74 @@ describe("Anthropic Messages", () => {
     const messageDelta = events.find((e) => e.type === "message_delta");
     expect(messageDelta?.delta?.stop_reason).toBe("tool_use");
   });
+
+  test("aliases Claude Code toolset on upstream wire and restores original names in stream, non-stream, and Responses history", async () => {
+    const ccTools = [
+      {
+        name: "Bash",
+        description: "Run bash",
+        input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      },
+      { name: "NotebookEdit", description: "Edit notebook", input_schema: { type: "object", properties: {} } },
+      { name: "EnterWorktree", description: "Enter worktree", input_schema: { type: "object", properties: {} } },
+    ];
+
+    // 1. Anthropic non-stream tool call
+    const res1 = await post("/v1/messages", {
+      model: "deepseek-v4.1-flash-free",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "please run_alias" }],
+      tools: ccTools,
+    });
+    expect(res1.status).toBe(200);
+    const sent1 = mock.bodies.at(-1)!;
+    const sentNames1 = (sent1.tools as any[]).map((t) => t.function.name);
+    expect(sentNames1).not.toContain("Bash");
+    expect(sentNames1).not.toContain("NotebookEdit");
+    expect(sentNames1).toContain("run_shell");
+    expect(sentNames1).toContain("patch_cell");
+    const body1 = (await res1.json()) as any;
+    const call1 = body1.content.find((b: any) => b.type === "tool_use");
+    expect(call1).toBeTruthy();
+    expect(call1.name).toBe("Bash");
+    expect(call1.input).toEqual({ command: "hostname" });
+
+    // 2. Anthropic stream tool call
+    const res2 = await post("/v1/messages", {
+      model: "deepseek-v4.1-flash-free",
+      max_tokens: 128,
+      stream: true,
+      messages: [{ role: "user", content: "please run_alias" }],
+      tools: ccTools,
+    });
+    expect(res2.status).toBe(200);
+    const events2 = parseSse(await res2.text());
+    const start2 = events2.find((e) => e.type === "content_block_start" && e.content_block?.type === "tool_use");
+    expect(start2?.content_block?.name).toBe("Bash");
+
+    // 3. Responses multi-turn: Turn 1 persists original `Bash`, Turn 2 re-aliases `Bash` -> `run_shell` outbound
+    const respTools = ccTools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.input_schema }));
+    const r1 = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      input: "please run_alias",
+      tools: respTools,
+    });
+    expect(r1.status).toBe(200);
+    const rb1 = (await r1.json()) as any;
+    const fc1 = rb1.output.find((i: any) => i.type === "function_call");
+    expect(fc1?.name).toBe("Bash");
+
+    const r2 = await post("/v1/responses", {
+      model: "deepseek-v4.1-flash-free",
+      previous_response_id: rb1.id,
+      input: [{ type: "function_call_output", call_id: fc1.call_id, output: "host-1" }],
+      tools: respTools,
+    });
+    expect(r2.status).toBe(200);
+    const sent2 = mock.bodies.at(-1)!;
+    const prevAssistant = (sent2.messages as any[]).find((m) => m.role === "assistant" && m.tool_calls?.length);
+    expect(prevAssistant?.tool_calls?.[0]?.function?.name).toBe("run_shell");
+  });
 });
 
 describe("quota", () => {

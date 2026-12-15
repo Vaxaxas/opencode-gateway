@@ -184,6 +184,7 @@ export async function handleMessages(req: Request, ctx: AppContext, body: Record
       result.toolCalls,
       plan.clientTools,
       plan.injectedTools,
+      plan.toolAliases,
     );
     const message = buildAnthropicMessage({
       plan,

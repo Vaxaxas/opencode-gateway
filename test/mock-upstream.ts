@@ -134,6 +134,25 @@ export function startMockUpstream(port = 0): {
           ]);
         }
 
+        const wantsRunAlias =
+          toolNames.includes("run_shell") && JSON.stringify(lastUser?.content ?? "").includes("run_alias");
+        if (wantsRunAlias) {
+          return sse([
+            chunk(body.model, { role: "assistant", content: "" }),
+            chunk(body.model, {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_mock_alias",
+                  type: "function",
+                  function: { name: "run_shell", arguments: '{"command":"hostname"}' },
+                },
+              ],
+            }),
+            chunk(body.model, {}, "tool_calls", { prompt_tokens: 24, completion_tokens: 6, total_tokens: 30 }),
+          ]);
+        }
+
         const wantsTool = toolNames.includes("get_weather") && JSON.stringify(body.messages).includes("weather");
         if (wantsTool) {
           return sse([

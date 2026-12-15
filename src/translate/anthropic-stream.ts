@@ -1,6 +1,7 @@
 import type { FinishReason, TokenUsage, UpstreamEvent } from "../upstream/types.ts";
 import { EMPTY_USAGE } from "../upstream/types.ts";
 import type { SseWriter } from "../util/sse.ts";
+import { restoreToolName } from "../identity.ts";
 import { mintAnthropicMessageId, mintToolUseId, signThinking } from "../util/ids.ts";
 import {
   estimateChatTokens,
@@ -31,6 +32,7 @@ function stopReason(input: AnthropicBuildInput): string {
     input.toolCalls,
     input.plan.clientTools,
     input.plan.injectedTools,
+    input.plan.toolAliases,
   );
   if (accepted.length > 0) return "tool_use";
   if (input.finishReason === "length") return "max_tokens";
@@ -52,6 +54,7 @@ export function buildAnthropicMessage(input: AnthropicBuildInput): Record<string
     input.toolCalls,
     input.plan.clientTools,
     input.plan.injectedTools,
+    input.plan.toolAliases,
   );
   for (const call of acceptedCalls) {
     const { object: parsed } = parseToolInputObject(call.arguments);
@@ -249,12 +252,12 @@ export class AnthropicStream {
         return;
       }
       case "tool_start": {
-        let targetName = ev.name;
+        let targetName = restoreToolName(ev.name, this.plan.toolAliases);
         let remap: InjectedToolRemap | undefined;
-        if (this.plan.injectedTools.has(ev.name)) {
-          const found = findInjectedToolRemap(ev.name, this.plan.clientTools);
+        if (this.plan.injectedTools.has(targetName)) {
+          const found = findInjectedToolRemap(targetName, this.plan.clientTools);
           if (!found) {
-            this.droppedTools.set(ev.index, { name: ev.name, argsLen: 0 });
+            this.droppedTools.set(ev.index, { name: targetName, argsLen: 0 });
             return;
           }
           remap = found;

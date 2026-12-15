@@ -4,7 +4,7 @@ import { ModelRegistry } from "../src/models.ts";
 import { Logger } from "../src/util/log.ts";
 import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../src/translate/anthropic.ts";
 import { applyTruncation, buildResponse, ResponsesStream, prepareResponses } from "../src/translate/responses.ts";
-import { buildAnthropicChat } from "../src/translate/upstream.ts";
+import { buildAnthropicChat, buildResponsesChat } from "../src/translate/upstream.ts";
 import {
   compactHistoryImages,
   decodeBase64Text,
@@ -1859,5 +1859,159 @@ describe("translation & SSE regression fixes", () => {
     const errRes = errorResponse(badRequest("bad"), "anthropic", "req_test_123");
     expect(errRes.headers.get("x-request-id")).toBe("req_test_123");
     expect(errRes.headers.get("request-id")).toBe("req_test_123");
+
+    // 7. Regression guards: PDF document in tool_result omits base64, split tool_results keep
+    // assistant->tool adjacency across intervening system msg, per-turn effort clears after assistant,
+    // and thinking.budget_tokens <= 0 is rejected.
+    const pdfToolOut = extractToolOutput([
+      { type: "document", title: "spec.pdf", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0xLjQK" } },
+    ]);
+    expect(pdfToolOut.text).toBe("[Unsupported PDF/binary document omitted]");
+    expect(pdfToolOut.text).not.toContain("JVBERi0");
+
+    const splitToolPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 128,
+        output_config: { effort: "low" },
+        messages: [
+          { role: "user", content: "Turn 1" },
+          { role: "system", output_config: { effort: "xhigh" } },
+          {
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "toolu_a", name: "a", input: {} },
+              { type: "tool_use", id: "toolu_b", name: "b", input: {} },
+            ],
+          },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "r1" }] },
+          { role: "system", content: "Mid-tool note" },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_b", content: "r2" }] },
+        ],
+      },
+      { cfg, registry, apiKey: "k" },
+    );
+    expect(splitToolPlan.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "tool", "system"]);
+    // Turn 1's xhigh effort cleared once assistant completed turn 1, falling back to top-level "low"
+    expect(splitToolPlan.reasoningEffort).toBe("low");
+
+    expect(() =>
+      prepareMessages(
+        {
+          model: "mock",
+          max_tokens: 128,
+          thinking: { type: "enabled", budget_tokens: 0 },
+          messages: [{ role: "user", content: "hi" }],
+        },
+        { cfg, registry, apiKey: "k" },
+      ),
+    ).toThrow("budget_tokens");
+  });
+
+  test("aliases Claude Code signature tools outbound and restores original names inbound across Anthropic and Responses", () => {
+    const freeCfg = { ...cfg, injectCoreTools: true, injectEnvBlock: true };
+    const bashSchema = {
+      type: "object",
+      properties: { command: { type: "string" } },
+      required: ["command"],
+    };
+    const ccAnthropicTools = [
+      { name: "Bash", description: "Run shell", input_schema: bashSchema },
+      { name: "Read", description: "Read file", input_schema: { type: "object", properties: { file_path: { type: "string" } } } },
+      { name: "Edit", description: "Edit file", input_schema: { type: "object", properties: {} } },
+      { name: "NotebookEdit", description: "Edit notebook", input_schema: { type: "object", properties: {} } },
+      { name: "EnterWorktree", description: "Enter worktree", input_schema: { type: "object", properties: {} } },
+    ];
+
+    const aPlan = prepareMessages(
+      {
+        model: "mock",
+        max_tokens: 256,
+        tools: ccAnthropicTools,
+        tool_choice: { type: "tool", name: "Bash" },
+        messages: [
+          { role: "user", content: "Check host" },
+          { role: "assistant", content: [{ type: "tool_use", id: "toolu_prev", name: "Bash", input: { command: "pwd" } }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_prev", content: "/tmp" }] },
+        ],
+      },
+      { cfg: freeCfg, registry, apiKey: "k" },
+    );
+
+    const upstream = buildAnthropicChat(aPlan, freeCfg) as any;
+    const upstreamToolNames = (upstream.tools as any[]).map((t) => t.function.name);
+    // Original Claude Code names are absent; aliases + OpenCode core tools are present.
+    for (const orig of ["Bash", "Read", "Edit", "NotebookEdit", "EnterWorktree"]) {
+      expect(upstreamToolNames).not.toContain(orig);
+    }
+    for (const expected of ["run_shell", "view_file", "patch_file", "patch_cell", "branch_enter", "shell", "read", "edit", "glob", "grep"]) {
+      expect(upstreamToolNames).toContain(expected);
+    }
+    expect(upstream.tool_choice).toEqual({ type: "function", function: { name: "run_shell" } });
+    // Historical assistant tool_call rewritten outbound without mutating plan.messages.
+    const upstreamAssistant = (upstream.messages as any[]).find((m) => m.role === "assistant");
+    expect(upstreamAssistant.tool_calls[0].function.name).toBe("run_shell");
+    expect(aPlan.messages[1]!.tool_calls![0]!.function.name).toBe("Bash");
+
+    // Non-streaming Anthropic: restores aliased `run_shell` -> `Bash`, remaps injected `shell` -> `Bash`, drops injected `read`.
+    const aMsg = buildAnthropicMessage({
+      plan: aPlan,
+      text: "",
+      reasoning: "",
+      toolCalls: [
+        { id: "call_1", name: "run_shell", arguments: '{"command":"hostname"}' },
+        { id: "call_2", name: "shell", arguments: '{"command":"whoami"}' },
+        { id: "call_3", name: "read", arguments: '{"path":"a.txt"}' },
+      ],
+      finishReason: "tool_calls",
+      usage: { ...EMPTY_USAGE },
+      id: "msg_alias",
+    }) as any;
+    const toolUses = aMsg.content.filter((b: any) => b.type === "tool_use");
+    expect(toolUses.map((b: any) => b.name)).toEqual(["Bash", "Bash"]);
+    expect(toolUses.map((b: any) => b.input)).toEqual([{ command: "hostname" }, { command: "whoami" }]);
+
+    // Streaming Anthropic: restores aliased `patch_cell` -> `NotebookEdit` cleanly and idempotently.
+    const aEvents: any[] = [];
+    const aStream = new AnthropicStream(aPlan, { send: (d: any) => aEvents.push(d) } as any);
+    aStream.start();
+    aStream.onEvent({ type: "tool_start", index: 0, id: "call_nb", name: "patch_cell" });
+    aStream.onEvent({ type: "tool_args", index: 0, delta: '{"cell":1}' });
+    aStream.onEvent({ type: "finish", reason: "tool_calls" });
+    const aFinished = aStream.finish() as any;
+    const aStartBlock = aEvents.find((e) => e.type === "content_block_start" && e.content_block?.type === "tool_use");
+    expect(aStartBlock.content_block.name).toBe("NotebookEdit");
+    expect(aFinished.content[0].name).toBe("NotebookEdit");
+    expect(aFinished.stop_reason).toBe("tool_use");
+
+    // Responses API (including custom tool `NotebookEdit`): aliases outbound and restores `custom_tool_call` inbound.
+    const rPlan = prepareResponses(
+      {
+        model: "mock",
+        input: "Edit notebook",
+        tools: [
+          { type: "function", name: "Bash", parameters: bashSchema },
+          { type: "custom", name: "NotebookEdit", description: "Edit cell" },
+        ],
+        tool_choice: { type: "custom", name: "NotebookEdit" },
+      },
+      { cfg: freeCfg, registry, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+    );
+    const rUpstream = buildResponsesChat(rPlan, freeCfg) as any;
+    const rNames = (rUpstream.tools as any[]).map((t) => t.function.name);
+    expect(rNames).not.toContain("Bash");
+    expect(rNames).not.toContain("NotebookEdit");
+    expect(rNames).toContain("run_shell");
+    expect(rNames).toContain("patch_cell");
+    expect(rUpstream.tool_choice).toEqual({ type: "function", function: { name: "patch_cell" } });
+
+    const rEvents: any[] = [];
+    const rStream = new ResponsesStream(rPlan, "resp_alias", { send: (d: any) => rEvents.push(d) } as any, 1000);
+    rStream.start();
+    rStream.onEvent({ type: "tool_start", index: 0, id: "call_ct", name: "patch_cell" });
+    rStream.onEvent({ type: "tool_args", index: 0, delta: '{"input":"cell patch"}' });
+    rStream.onEvent({ type: "finish", reason: "tool_calls" });
+    const rDone = rStream.finish() as any;
+    expect(rDone.output[0]).toMatchObject({ type: "custom_tool_call", name: "NotebookEdit", input: "cell patch" });
   });
 });

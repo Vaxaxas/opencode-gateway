@@ -1,4 +1,5 @@
 import type { ChatMessage, ChatTool, TokenUsage } from "../upstream/types.ts";
+import { restoreToolName, type ToolAliasMap } from "../identity.ts";
 import { badRequest, unsupported } from "../util/errors.ts";
 import { estimateJsonTokens, estimateTokens } from "../util/text.ts";
 import { hashKey, shortHash } from "../util/ids.ts";
@@ -417,6 +418,8 @@ export function extractToolOutput(output: unknown): ExtractedToolOutput {
             texts.push(`[Document: ${title}]\n${decodeBase64Text(String(src.data ?? ""))}`);
             continue;
           }
+          texts.push("[Unsupported PDF/binary document omitted]");
+          continue;
         }
         if (typeof p.text === "string") {
           if (p.text) texts.push(p.text);
@@ -615,11 +618,12 @@ export function remapInjectedToolArgs(rawArgs: string, remap: InjectedToolRemap)
   return JSON.stringify(out);
 }
 
-/** Apply injected-tool filtering and schema-validated remapping consistently for non-streaming/storage paths. */
+/** Apply tool-alias restoration, injected-tool filtering, and schema-validated remapping consistently for non-streaming/storage paths. */
 export function filterAndRemapToolCalls(
   toolCalls: Array<{ id: string; name: string; arguments: string }>,
   clientTools: ChatTool[],
   injectedTools: Set<string>,
+  toolAliases?: ToolAliasMap,
 ): {
   accepted: Array<{ id: string; name: string; arguments: string }>;
   remapped: RemappedToolRecord[];
@@ -629,20 +633,21 @@ export function filterAndRemapToolCalls(
   const remapped: RemappedToolRecord[] = [];
   const dropped: DroppedToolRecord[] = [];
   for (const call of toolCalls) {
-    if (!injectedTools.has(call.name)) {
-      accepted.push(call);
+    const restoredName = restoreToolName(call.name, toolAliases);
+    if (!injectedTools.has(restoredName)) {
+      accepted.push(restoredName === call.name ? call : { ...call, name: restoredName });
       continue;
     }
-    const remap = findInjectedToolRemap(call.name, clientTools);
+    const remap = findInjectedToolRemap(restoredName, clientTools);
     if (remap) {
-      remapped.push({ from: call.name, to: remap.targetName });
+      remapped.push({ from: restoredName, to: remap.targetName });
       accepted.push({
         id: call.id,
         name: remap.targetName,
         arguments: remapInjectedToolArgs(call.arguments, remap),
       });
     } else {
-      dropped.push({ name: call.name, argsLen: call.arguments.length });
+      dropped.push({ name: restoredName, argsLen: call.arguments.length });
     }
   }
   return { accepted, remapped, dropped };

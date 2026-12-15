@@ -4,7 +4,13 @@ import type { Store, StoredResponse } from "../store.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, notFound, unsupported } from "../util/errors.ts";
 import { mintResponseItemId } from "../util/ids.ts";
-import { resolveEffectiveTools, resolveEnvHintForMessages, type RequestEnvHint } from "../identity.ts";
+import {
+  buildToolAliasMap,
+  resolveEffectiveTools,
+  resolveEnvHintForMessages,
+  type RequestEnvHint,
+  type ToolAliasMap,
+} from "../identity.ts";
 import {
   asRecord,
   compactHistoryImages,
@@ -30,6 +36,7 @@ export interface ResponsesPlan {
   originalTools: unknown[];
   customTools: Set<string>;
   injectedTools: Set<string>;
+  toolAliases?: ToolAliasMap;
   toolChoice: unknown;
   parallelToolCalls: boolean;
   maxTokens: number;
@@ -558,6 +565,13 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
   const resolvedEnvHint = resolveEnvHintForMessages(messages, opts.cfg, opts.envHint);
   const effective = resolveEffectiveTools(tools, opts.cfg, resolvedEnvHint);
   const injectedTools = effective.injected;
+  const toolChoice = convertToolChoice(body.tool_choice);
+  const toolAliases = buildToolAliasMap({
+    clientTools: tools,
+    messages,
+    toolChoice,
+    cfg: opts.cfg,
+  });
   const reasoning = convertReasoning(body);
   const text = asRecord(body.text) ?? null;
 
@@ -605,7 +619,8 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     originalTools: original,
     customTools,
     injectedTools,
-    toolChoice: convertToolChoice(body.tool_choice),
+    toolAliases,
+    toolChoice,
     parallelToolCalls: body.parallel_tool_calls !== false,
     maxTokens,
     temperature: Number.isFinite(temperature) ? temperature : null,

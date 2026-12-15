@@ -500,6 +500,25 @@ describe("store recovery", () => {
       warnings.push({ op, msg: err instanceof Error ? err.message : String(err) });
     });
 
+    // Pre-existing SQLite session + legacy NULL-tenant response before disk fills up
+    const preExisting = {
+      key: "s-pre",
+      upstreamSessionId: "ses_pre",
+      projectId: "proj_pre",
+      createdAt: 50,
+      lastUsedAt: 50,
+      requestedModel: "m1",
+      country: "US",
+      routeId: "wg-old",
+    };
+    store.upsertSession(preExisting);
+    store.db
+      .query(
+        `INSERT INTO responses (id, session_key, tenant_id, requested_model, upstream_model, created_at, status, store, context_json, input_json, output_json, expires_at)
+         VALUES ('resp_leg_full', 's-pre', NULL, 'm', 'm', 1, 'completed', 1, '[]', '[]', '[]', ?)`,
+      )
+      .run(Date.now() + 60_000);
+
     // Inject SQLITE_FULL on all write statements while keeping SELECTs working
     const origQuery = store.db.query.bind(store.db);
     let failWrites = true;
@@ -515,6 +534,17 @@ describe("store recovery", () => {
       }
       return origQuery(sql);
     };
+
+    // Updating a pre-existing SQLite session during outage uses fallbackSessions (not stale SQLite row)
+    store.setSessionRoute("s-pre", "wg-new", "SG");
+    expect(store.getSession("s-pre")).toMatchObject({
+      upstreamSessionId: "ses_pre",
+      routeId: "wg-new",
+      country: "SG",
+    });
+
+    // Multi-tenant claim of legacy NULL-tenant response fails closed when UPDATE fails
+    expect(store.getResponse("resp_leg_full", "tenant-a")).toBeNull();
 
     const sess = {
       key: "s-full",

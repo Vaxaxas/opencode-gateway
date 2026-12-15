@@ -399,6 +399,10 @@ export class ResponseStore {
 
   getSession(key: string): SessionRecord | null {
     if (this.core.isClosed) return null;
+    // Any entry in fallbackSessions represents an in-memory write made after a
+    // SQLITE_FULL/IOERR failure and is strictly newer than the on-disk row.
+    const cached = this.fallbackSessions.get(key);
+    if (cached) return { ...cached };
     const row = this.core.db
       .query(
         `SELECT key, upstream_session_id, project_id, created_at, last_used_at,
@@ -406,10 +410,7 @@ export class ResponseStore {
            FROM sessions WHERE key = ?`,
       )
       .get(key) as Record<string, unknown> | null;
-    if (!row) {
-      const cached = this.fallbackSessions.get(key);
-      return cached ? { ...cached } : null;
-    }
+    if (!row) return null;
     return {
       key: String(row.key),
       upstreamSessionId: String(row.upstream_session_id),
@@ -456,13 +457,7 @@ export class ResponseStore {
 
   touchSession(key: string, requestedModel?: string, country?: string): void {
     const now = Date.now();
-    const cached = this.fallbackSessions.get(key);
-    if (cached) {
-      cached.lastUsedAt = now;
-      if (requestedModel !== undefined) cached.requestedModel = requestedModel;
-      if (country !== undefined) cached.country = country;
-    }
-    this.core.runBestEffort("touchSession", undefined, () => {
+    const ok = this.core.runBestEffort("touchSession", false, () => {
       this.core.db
         .query(
           `UPDATE sessions SET last_used_at = ?,
@@ -471,25 +466,49 @@ export class ResponseStore {
            WHERE key = ?`,
         )
         .run(now, requestedModel ?? null, country ?? null, key);
+      return true;
     });
+    const cached = this.fallbackSessions.get(key);
+    if (cached) {
+      cached.lastUsedAt = now;
+      if (requestedModel !== undefined) cached.requestedModel = requestedModel;
+      if (country !== undefined) cached.country = country;
+    } else if (!ok && !this.core.isClosed) {
+      const existing = this.getSession(key);
+      if (existing) {
+        existing.lastUsedAt = now;
+        if (requestedModel !== undefined) existing.requestedModel = requestedModel;
+        if (country !== undefined) existing.country = country;
+        this.rememberFallbackSession(existing);
+      }
+    }
   }
 
   setSessionRoute(key: string, routeId: string, country: string | null): void {
     const now = Date.now();
+    // The route row is authoritative. COALESCE here would keep the old
+    // country after a cross-country failover and filter the new affinity out
+    // of the next acquisition.
+    const ok = this.core.runBestEffort("setSessionRoute", false, () => {
+      this.core.db
+        .query("UPDATE sessions SET route_id = ?, country = ?, last_used_at = ? WHERE key = ?")
+        .run(routeId, country, now, key);
+      return true;
+    });
     const cached = this.fallbackSessions.get(key);
     if (cached) {
       cached.routeId = routeId;
       cached.country = country;
       cached.lastUsedAt = now;
+    } else if (!ok && !this.core.isClosed) {
+      const existing = this.getSession(key);
+      if (existing) {
+        existing.routeId = routeId;
+        existing.country = country;
+        existing.lastUsedAt = now;
+        this.rememberFallbackSession(existing);
+      }
     }
-    // The route row is authoritative. COALESCE here would keep the old
-    // country after a cross-country failover and filter the new affinity out
-    // of the next acquisition.
-    this.core.runBestEffort("setSessionRoute", undefined, () => {
-      this.core.db
-        .query("UPDATE sessions SET route_id = ?, country = ?, last_used_at = ? WHERE key = ?")
-        .run(routeId, country, now, key);
-    });
   }
 
   // ---- responses ---------------------------------------------------------
@@ -558,9 +577,10 @@ export class ResponseStore {
             .query("UPDATE responses SET tenant_id = ? WHERE id = ? AND tenant_id IS NULL")
             .run(tenantId, id),
         );
-        if (claimed && claimed.changes > 0) {
+        if (!claimed) return null;
+        if (claimed.changes > 0) {
           storedTenant = tenantId;
-        } else if (claimed) {
+        } else {
           const refreshed = this.core.db
             .query("SELECT tenant_id FROM responses WHERE id = ?")
             .get(id) as { tenant_id: string | null } | null;

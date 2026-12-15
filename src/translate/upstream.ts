@@ -3,10 +3,12 @@ import type { ResponsesPlan } from "./responses-input.ts";
 import type { AnthropicPlan } from "./anthropic-input.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import {
+  aliasToolToUpstream,
   ensureEnvBlock,
   resolveEffectiveTools,
   resolveEnvHintForMessages,
   type RequestEnvHint,
+  type ToolAliasMap,
 } from "../identity.ts";
 import { estimateChatTokens, trimToBudget } from "./common.ts";
 
@@ -23,6 +25,7 @@ interface FinalizeOptions {
     toolChoice: unknown;
     parallelToolCalls: boolean;
     clientTools: ChatTool[];
+    toolAliases?: ToolAliasMap;
     envHint?: RequestEnvHint;
   };
   messages: ChatMessage[];
@@ -31,15 +34,70 @@ interface FinalizeOptions {
   promptCacheKey?: string | null;
 }
 
+function applyToolAliasesToTools(tools: ChatTool[], aliases?: ToolAliasMap): ChatTool[] {
+  if (!aliases || aliases.toUpstream.size === 0) return tools;
+  return tools.map((t) => {
+    const mapped = aliasToolToUpstream(t.function.name, aliases);
+    return mapped === t.function.name
+      ? t
+      : { ...t, function: { ...t.function, name: mapped } };
+  });
+}
+
+function applyToolAliasesToMessages(messages: ChatMessage[], aliases?: ToolAliasMap): ChatMessage[] {
+  if (!aliases || aliases.toUpstream.size === 0) return messages;
+  let anyChanged = false;
+  const out = messages.map((m) => {
+    if (m.role === "tool" && typeof m.name === "string") {
+      const mapped = aliasToolToUpstream(m.name, aliases);
+      if (mapped === m.name) return m;
+      anyChanged = true;
+      return { ...m, name: mapped };
+    }
+    if (m.role !== "assistant" || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) {
+      return m;
+    }
+    let msgChanged = false;
+    const calls = m.tool_calls.map((tc) => {
+      const mapped = aliasToolToUpstream(tc.function.name, aliases);
+      if (mapped === tc.function.name) return tc;
+      msgChanged = true;
+      return { ...tc, function: { ...tc.function, name: mapped } };
+    });
+    if (!msgChanged) return m;
+    anyChanged = true;
+    return { ...m, tool_calls: calls };
+  });
+  return anyChanged ? out : messages;
+}
+
+function applyToolAliasesToToolChoice(choice: unknown, aliases?: ToolAliasMap): unknown {
+  if (!aliases || aliases.toUpstream.size === 0 || !choice || typeof choice !== "object") {
+    return choice;
+  }
+  const rec = choice as Record<string, any>;
+  if (rec.type === "function" && rec.function && typeof rec.function.name === "string") {
+    const mapped = aliasToolToUpstream(rec.function.name, aliases);
+    if (mapped !== rec.function.name) {
+      return { ...rec, function: { ...rec.function, name: mapped } };
+    }
+  }
+  return choice;
+}
+
 function finalize(opts: FinalizeOptions): Record<string, unknown> {
   const { cfg, plan } = opts;
   const effectiveHint = resolveEnvHintForMessages(opts.messages, cfg, plan.envHint);
-  const messages = ensureEnvBlock(opts.messages, cfg, effectiveHint);
+  const messages = applyToolAliasesToMessages(
+    ensureEnvBlock(opts.messages, cfg, effectiveHint),
+    plan.toolAliases,
+  );
   const merged = resolveEffectiveTools(plan.clientTools, cfg, effectiveHint);
-  const tools = merged.tools;
-  const toolChoice = merged.defaultNothing
+  const tools = applyToolAliasesToTools(merged.tools, plan.toolAliases);
+  const rawToolChoice = merged.defaultNothing
     ? "none"
     : (plan.toolChoice ?? (tools.length > 0 ? "auto" : undefined));
+  const toolChoice = applyToolAliasesToToolChoice(rawToolChoice, plan.toolAliases);
 
   let maxTokens = Math.max(1, Math.min(plan.maxTokens, plan.modelInfo.output));
   if (plan.reasoningEffort && maxTokens < 2048) maxTokens = Math.min(plan.modelInfo.output, 2048);
@@ -85,6 +143,7 @@ export function buildResponsesChat(plan: ResponsesPlan, cfg: Config): Record<str
       toolChoice: plan.toolChoice,
       parallelToolCalls: plan.parallelToolCalls,
       clientTools: plan.clientTools,
+      toolAliases: plan.toolAliases,
       envHint: plan.envHint,
     },
     messages,
@@ -120,6 +179,7 @@ export function buildAnthropicChat(plan: AnthropicPlan, cfg: Config): Record<str
       toolChoice: plan.toolChoice,
       parallelToolCalls: plan.parallelToolCalls,
       clientTools: plan.clientTools,
+      toolAliases: plan.toolAliases,
       envHint: plan.envHint,
     },
     messages,

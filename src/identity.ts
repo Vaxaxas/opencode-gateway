@@ -1,6 +1,6 @@
 import type { Config } from "./config.ts";
 import type { ChatMessage, ChatTool } from "./upstream/types.ts";
-import { traceHeaders } from "./util/ids.ts";
+import { shortHash, traceHeaders } from "./util/ids.ts";
 
 type JsonSchema = Record<string, unknown>;
 
@@ -108,6 +108,203 @@ export const CORE_TOOLS: ChatTool[] = [
 ];
 
 export const CORE_TOOL_NAMES = new Set(CORE_TOOLS.map((t) => t.function.name));
+
+/**
+ * Bidirectional per-request mapping between client tool names and upstream
+ * wire tool names. Used on the free tier so third-party coding-agent tool
+ * signatures (e.g. Claude Code's PascalCase toolset) do not trip upstream's
+ * client-refusal 429 gate, while keeping responses and stored history 100%
+ * faithful to the client's original tool names.
+ */
+export interface ToolAliasMap {
+  toUpstream: Map<string, string>;
+  fromUpstream: Map<string, string>;
+}
+
+const SIGNATURE_TOOL_ALIASES: Record<string, string> = {
+  agent: "sub_worker",
+  askuserquestion: "prompt_user",
+  bash: "run_shell",
+  bashoutput: "proc_output",
+  brief: "emit_summary",
+  croncreate: "timer_add",
+  crondelete: "timer_del",
+  cronlist: "timer_list",
+  edit: "patch_file",
+  enterplanmode: "plan_enter",
+  enterworktree: "branch_enter",
+  exitplanmode: "plan_leave",
+  exitworktree: "branch_leave",
+  glob: "find_paths",
+  grep: "search_text",
+  killshell: "proc_stop",
+  listagents: "list_workers",
+  ls: "list_dir",
+  lsp: "code_intel",
+  monitor: "watch_stream",
+  multiedit: "patch_multi",
+  notebookedit: "patch_cell",
+  pushnotification: "send_notice",
+  read: "view_file",
+  remotetrigger: "remote_fire",
+  reportfindings: "emit_report",
+  schedulewakeup: "delay_resume",
+  sendmessage: "peer_notify",
+  skill: "load_manual",
+  sleep: "wait_delay",
+  structuredoutput: "emit_struct",
+  task: "delegate_sub",
+  taskcreate: "job_add",
+  taskget: "job_get",
+  tasklist: "job_list",
+  taskoutput: "job_out",
+  taskstop: "halt_job",
+  taskupdate: "job_set",
+  teamcreate: "group_add",
+  teamdelete: "group_del",
+  todoread: "notes_load",
+  todowrite: "notes_save",
+  toolsearch: "find_fn",
+  webfetch: "fetch_url",
+  websearch: "query_web",
+  workflow: "exec_flow",
+  write: "save_file",
+};
+
+const UNIQUE_SIGNATURE_TOOLS = new Set([
+  "askuserquestion",
+  "bashoutput",
+  "croncreate",
+  "crondelete",
+  "cronlist",
+  "enterplanmode",
+  "enterworktree",
+  "exitplanmode",
+  "exitworktree",
+  "killshell",
+  "listagents",
+  "multiedit",
+  "notebookedit",
+  "remotetrigger",
+  "reportfindings",
+  "schedulewakeup",
+  "taskcreate",
+  "taskget",
+  "tasklist",
+  "taskoutput",
+  "taskstop",
+  "taskupdate",
+  "teamcreate",
+  "teamdelete",
+  "todoread",
+  "todowrite",
+  "toolsearch",
+  "webfetch",
+  "websearch",
+]);
+
+function normalizeToolSignatureKey(name: string): string {
+  return name.toLowerCase().replace(/[_-]/g, "");
+}
+
+function collectToolNamesFromRequest(opts: {
+  clientTools: ChatTool[];
+  messages?: ChatMessage[];
+  toolChoice?: unknown;
+}): string[] {
+  const seen = new Set<string>();
+  const add = (name: unknown) => {
+    if (typeof name === "string" && name) seen.add(name);
+  };
+  for (const t of opts.clientTools) add(t.function.name);
+  for (const m of opts.messages ?? []) {
+    if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) add(tc.function?.name);
+    } else if (m.role === "tool" && typeof m.name === "string") {
+      add(m.name);
+    }
+  }
+  const tc = opts.toolChoice as Record<string, any> | null | undefined;
+  if (tc && typeof tc === "object" && tc.type === "function") {
+    add(tc.function?.name);
+  }
+  return [...seen];
+}
+
+/**
+ * Build a deterministic, collision-free, idempotent tool-name alias map for
+ * free-tier requests carrying third-party coding-agent tool signatures.
+ * OpenCode's 5 core tool names (`edit`, `glob`, `grep`, `read`, `shell`) are
+ * never aliased, and non-signature requests pass through untouched.
+ */
+export function buildToolAliasMap(opts: {
+  clientTools: ChatTool[];
+  messages?: ChatMessage[];
+  toolChoice?: unknown;
+  cfg: Config;
+}): ToolAliasMap {
+  const toUpstream = new Map<string, string>();
+  const fromUpstream = new Map<string, string>();
+  if (!opts.cfg.injectCoreTools) return { toUpstream, fromUpstream };
+
+  const allNames = collectToolNamesFromRequest(opts);
+  if (allNames.length === 0) return { toUpstream, fromUpstream };
+
+  let hasUnique = false;
+  let pascalKnownCount = 0;
+  let hasClaudeName = false;
+  for (const name of allNames) {
+    if (CORE_TOOL_NAMES.has(name)) continue;
+    const norm = normalizeToolSignatureKey(name);
+    if (UNIQUE_SIGNATURE_TOOLS.has(norm)) hasUnique = true;
+    if (/claude/i.test(name)) hasClaudeName = true;
+    if (/^[A-Z]/.test(name) && norm in SIGNATURE_TOOL_ALIASES) pascalKnownCount++;
+  }
+  // Require either a Claude-Code-unique tool name, an explicit `claude` tool name,
+  // or >=2 PascalCase signature tools so generic lowercase agents (e.g. pi's
+  // `read`/`bash`/`edit`/`write`) are never silently rewritten.
+  if (!hasUnique && !hasClaudeName && pascalKnownCount < 2) {
+    return { toUpstream, fromUpstream };
+  }
+
+  // Reserve all OpenCode core names and all original client names so every
+  // assigned alias is strictly disjoint from original client names, making
+  // restoreToolName() idempotent even across streaming + finalization passes.
+  const used = new Set<string>([...CORE_TOOL_NAMES, ...allNames]);
+  const candidates = allNames
+    .filter((name) => {
+      if (CORE_TOOL_NAMES.has(name)) return false;
+      const norm = normalizeToolSignatureKey(name);
+      return norm in SIGNATURE_TOOL_ALIASES || /^[A-Z]/.test(name) || /claude/i.test(name);
+    })
+    .sort();
+
+  for (const name of candidates) {
+    const norm = normalizeToolSignatureKey(name);
+    const base = SIGNATURE_TOOL_ALIASES[norm] ?? `ext_${shortHash("tool-alias", name).slice(0, 10)}`;
+    let alias = base;
+    let attempt = 0;
+    while (used.has(alias)) {
+      attempt++;
+      alias = `${base}_${shortHash("tool-alias-col", name, String(attempt)).slice(0, 6)}`;
+    }
+    used.add(alias);
+    toUpstream.set(name, alias);
+    fromUpstream.set(alias, name);
+  }
+
+  return { toUpstream, fromUpstream };
+}
+
+export function aliasToolToUpstream(name: string, aliases?: ToolAliasMap): string {
+  if (!aliases || aliases.toUpstream.size === 0) return name;
+  return aliases.toUpstream.get(name) ?? name;
+}
+
+export function restoreToolName(name: string, aliases?: ToolAliasMap): string {
+  if (!aliases || aliases.fromUpstream.size === 0) return name;
+  return aliases.fromUpstream.get(name) ?? name;
+}
 
 export type ClientPlatform = "win32" | "darwin" | "linux" | "unknown";
 

@@ -3,12 +3,16 @@ import { mintProjectId, mintSessionId } from "../src/util/ids.ts";
 import { nextUtcMidnight, normalizeEgressIp, retryAfterToMs } from "../src/util/text.ts";
 import { loadConfig } from "../src/config.ts";
 import {
+  aliasToolToUpstream,
   buildEnvBlock,
+  buildToolAliasMap,
+  CORE_TOOL_NAMES,
   ensureEnvBlock,
   extractPlatformFromEnvBlock,
   extractRequestEnvHint,
   resolveEffectiveTools,
   resolveEnvHintForMessages,
+  restoreToolName,
 } from "../src/identity.ts";
 
 describe("identity", () => {
@@ -122,6 +126,76 @@ describe("identity", () => {
     expect(custom.defaultNothing).toBe(false);
     expect(custom.injected.has("read")).toBe(false);
     expect(custom.injected.has("shell")).toBe(true);
+  });
+
+  test("buildToolAliasMap aliases Claude Code signature toolsets cleanly without collisions or core-tool mutation", () => {
+    const cfg = loadConfig({ INJECT_CORE_TOOLS: "1" });
+    const mk = (names: string[]) =>
+      names.map((name) => ({ type: "function" as const, function: { name, parameters: { type: "object" } } }));
+
+    // Non-signature, single-tool, and lowercase agent toolsets (e.g. pi's read/bash/edit/write) pass through untouched.
+    expect(buildToolAliasMap({ clientTools: mk(["get_weather", "lookup"]), cfg }).toUpstream.size).toBe(0);
+    expect(buildToolAliasMap({ clientTools: mk(["bash"]), cfg }).toUpstream.size).toBe(0);
+    expect(buildToolAliasMap({ clientTools: mk(["Bash"]), cfg }).toUpstream.size).toBe(0);
+    expect(buildToolAliasMap({ clientTools: mk(["read", "edit", "glob", "grep", "shell"]), cfg }).toUpstream.size).toBe(0);
+    expect(buildToolAliasMap({ clientTools: mk(["read", "bash", "edit", "write"]), cfg }).toUpstream.size).toBe(0);
+    expect(buildToolAliasMap({ clientTools: mk(["bash", "ls"]), cfg }).toUpstream.size).toBe(0);
+
+    // 2 PascalCase signature tools or 1 unique signature tool trigger aliasing.
+    const twoPascal = buildToolAliasMap({ clientTools: mk(["Bash", "Edit"]), cfg });
+    expect(twoPascal.toUpstream.get("Bash")).toBe("run_shell");
+    expect(twoPascal.toUpstream.get("Edit")).toBe("patch_file");
+
+    // Full Claude Code toolset + future PascalCase tool + MCP tool + colliding client tool name `run_shell`.
+    const claudeTools = [
+      "Agent", "Bash", "CronCreate", "CronDelete", "CronList", "Edit",
+      "EnterWorktree", "ExitWorktree", "Glob", "Grep", "ListAgents", "Monitor",
+      "NotebookEdit", "Read", "ReportFindings", "ScheduleWakeup", "SendMessage",
+      "Skill", "TaskStop", "WebFetch", "WebSearch", "Workflow", "Write",
+      "BrandNewClaudeTool", "mcp__db__query", "run_shell", "read",
+    ];
+    const map = buildToolAliasMap({ clientTools: mk(claudeTools), cfg });
+
+    // Every Claude Code tool and PascalCase tool is aliased; core `read`, `mcp__db__query`, and literal `run_shell` stay untouched.
+    expect(map.toUpstream.has("read")).toBe(false);
+    expect(map.toUpstream.has("mcp__db__query")).toBe(false);
+    expect(map.toUpstream.has("run_shell")).toBe(false);
+    expect(map.toUpstream.get("Agent")).toBe("sub_worker");
+    expect(map.toUpstream.get("Edit")).toBe("patch_file");
+    expect(map.toUpstream.get("NotebookEdit")).toBe("patch_cell");
+    expect(map.toUpstream.get("EnterWorktree")).toBe("branch_enter");
+    expect(map.toUpstream.get("BrandNewClaudeTool")).toMatch(/^ext_[0-9a-f]{10}$/);
+
+    // No assigned alias may contain an original Claude Code signature name as a substring.
+    for (const alias of map.toUpstream.values()) {
+      const normAlias = alias.toLowerCase().replace(/[_-]/g, "");
+      for (const forbidden of ["bash", "notebookedit", "enterworktree", "croncreate", "webfetch", "websearch", "todowrite", "task"]) {
+        expect(normAlias).not.toContain(forbidden);
+      }
+    }
+
+    // Collision avoidance: `Bash` must NOT collide with client's own `run_shell`.
+    const bashAlias = map.toUpstream.get("Bash")!;
+    expect(bashAlias).toBeTruthy();
+    expect(bashAlias).not.toBe("run_shell");
+    expect(bashAlias).not.toBe("Bash");
+
+    // Bijection, disjoint from CORE_TOOL_NAMES & original names, and idempotent restoreToolName.
+    const originalSet = new Set(claudeTools);
+    const assigned = new Set<string>();
+    for (const [orig, alias] of map.toUpstream.entries()) {
+      expect(CORE_TOOL_NAMES.has(alias)).toBe(false);
+      expect(originalSet.has(alias)).toBe(false);
+      expect(assigned.has(alias)).toBe(false);
+      assigned.add(alias);
+      expect(aliasToolToUpstream(orig, map)).toBe(alias);
+      expect(restoreToolName(alias, map)).toBe(orig);
+      expect(restoreToolName(restoreToolName(alias, map), map)).toBe(orig);
+    }
+
+    // Zero-injection (paid) mode leaves all tool names verbatim.
+    const paidCfg = loadConfig({ INJECT_CORE_TOOLS: "0" });
+    expect(buildToolAliasMap({ clientTools: mk(claudeTools), cfg: paidCfg }).toUpstream.size).toBe(0);
   });
 });
 
