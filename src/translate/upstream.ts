@@ -1,4 +1,5 @@
 import type { Config } from "../config.ts";
+import { resolveModelReasoningEffort } from "../models.ts";
 import type { ResponsesPlan } from "./responses-input.ts";
 import type { AnthropicPlan } from "./anthropic-input.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
@@ -15,7 +16,7 @@ import { estimateChatTokens, trimToBudget } from "./common.ts";
 interface FinalizeOptions {
   plan: {
     upstreamModel: string;
-    modelInfo: { output: number };
+    modelInfo: { output: number; reasoningEfforts?: string[] };
     maxTokens: number;
     temperature: number | null;
     topP: number | null;
@@ -99,8 +100,11 @@ function finalize(opts: FinalizeOptions): Record<string, unknown> {
     : (plan.toolChoice ?? (tools.length > 0 ? "auto" : undefined));
   const toolChoice = applyToolAliasesToToolChoice(rawToolChoice, plan.toolAliases);
 
+  const resolvedEffort = resolveModelReasoningEffort(plan.reasoningEffort, plan.modelInfo.reasoningEfforts);
   let maxTokens = Math.max(1, Math.min(plan.maxTokens, plan.modelInfo.output));
-  if (plan.reasoningEffort && maxTokens < 2048) maxTokens = Math.min(plan.modelInfo.output, 2048);
+  if (resolvedEffort && resolvedEffort !== "none" && maxTokens < 2048) {
+    maxTokens = Math.min(plan.modelInfo.output, 2048);
+  }
 
   const body: Record<string, unknown> = {
     model: plan.upstreamModel,
@@ -118,7 +122,7 @@ function finalize(opts: FinalizeOptions): Record<string, unknown> {
   if (plan.topP != null) body.top_p = plan.topP;
   if (plan.stop && plan.stop.length > 0) body.stop = plan.stop;
   if (plan.responseFormat) body.response_format = plan.responseFormat;
-  if (plan.reasoningEffort) body.reasoning_effort = plan.reasoningEffort;
+  if (resolvedEffort) body.reasoning_effort = resolvedEffort;
   if (opts.user) body.user = opts.user;
   if (opts.promptCacheKey) body.prompt_cache_key = opts.promptCacheKey;
   return body;

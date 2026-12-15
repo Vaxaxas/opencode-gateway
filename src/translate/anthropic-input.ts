@@ -1,5 +1,5 @@
 import type { Config } from "../config.ts";
-import type { ModelInfo, ModelRegistry } from "../models.ts";
+import { resolveModelReasoningEffort, type ModelInfo, type ModelRegistry } from "../models.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, unsupported } from "../util/errors.ts";
 import { mintToolUseId } from "../util/ids.ts";
@@ -138,13 +138,11 @@ function parseEffort(raw: unknown, param: string): string | null {
   }
   switch (raw) {
     case "low":
-      return "low";
     case "medium":
-      return "medium";
     case "high":
     case "xhigh":
     case "max":
-      return "high";
+      return raw;
     default:
       throw badRequest(`${param} must be 'low', 'medium', 'high', 'xhigh', or 'max' (got '${raw}')`, param);
   }
@@ -696,9 +694,8 @@ export function prepareMessages(body: Record<string, any>, opts: PrepareMessages
     throw badRequest("output_config must be an object", "output_config");
   }
   const topEffort = parseEffort(asRecord(body.output_config)?.effort, "output_config.effort");
-  const reasoningEffort = thinkingDisabled
-    ? null
-    : (effortOverride ?? topEffort ?? thinking.effort);
+  const requestedEffort = thinkingDisabled ? null : (effortOverride ?? topEffort ?? thinking.effort);
+  const reasoningEffort = resolveModelReasoningEffort(requestedEffort, info.reasoningEfforts);
   // Validate against the client's requested max_tokens BEFORE clamping to the
   // upstream model output cap so valid extended-thinking requests (e.g.
   // max_tokens=64000, budget_tokens=32000) and count_tokens are not rejected.

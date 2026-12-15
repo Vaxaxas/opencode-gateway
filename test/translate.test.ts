@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
-import { ModelRegistry } from "../src/models.ts";
+import { ModelRegistry, resolveModelReasoningEffort } from "../src/models.ts";
 import { Logger } from "../src/util/log.ts";
 import { AnthropicStream, buildAnthropicMessage, prepareMessages } from "../src/translate/anthropic.ts";
 import { applyTruncation, buildResponse, ResponsesStream, prepareResponses } from "../src/translate/responses.ts";
@@ -2241,5 +2241,107 @@ describe("translation & SSE regression fixes", () => {
       { role: "system", content: "RECENT_MID" },
       { role: "user", content: "latest follow-up" },
     ]);
+  });
+
+  test("aligns reasoning_effort with DeepSeek V4.1 Flash 1214 tiers and filters non-chat models from ModelRegistry", async () => {
+    // 1. resolveModelReasoningEffort matrix across real upstream effort declarations
+    const deepseekEfforts = ["low", "high", "max"];
+    expect(resolveModelReasoningEffort("max", deepseekEfforts)).toBe("max");
+    expect(resolveModelReasoningEffort("xhigh", deepseekEfforts)).toBe("max");
+    expect(resolveModelReasoningEffort("high", deepseekEfforts)).toBe("high");
+    expect(resolveModelReasoningEffort("medium", deepseekEfforts)).toBe("high");
+    expect(resolveModelReasoningEffort("low", deepseekEfforts)).toBe("low");
+    expect(resolveModelReasoningEffort("minimal", deepseekEfforts)).toBe("low");
+    expect(resolveModelReasoningEffort("none", deepseekEfforts)).toBeNull();
+
+    const nemotronEfforts = ["none", "minimal", "low", "medium", "high", "xhigh"];
+    expect(resolveModelReasoningEffort("none", nemotronEfforts)).toBe("none");
+    expect(resolveModelReasoningEffort("minimal", nemotronEfforts)).toBe("minimal");
+    expect(resolveModelReasoningEffort("xhigh", nemotronEfforts)).toBe("xhigh");
+    expect(resolveModelReasoningEffort("max", nemotronEfforts)).toBe("xhigh");
+
+    expect(resolveModelReasoningEffort("low", ["none", "high"])).toBe("high");
+    expect(resolveModelReasoningEffort("none", ["none", "high"])).toBe("none");
+
+    // Generic fallback (no declared list)
+    expect(resolveModelReasoningEffort("max", undefined)).toBe("high");
+    expect(resolveModelReasoningEffort("xhigh", undefined)).toBe("high");
+    expect(resolveModelReasoningEffort("minimal", undefined)).toBe("low");
+    expect(resolveModelReasoningEffort("none", undefined)).toBeNull();
+
+    // 2. ModelRegistry.refresh() excludes type:"decision" models and captures reasoning.effort
+    const origFetch = globalThis.fetch;
+    (globalThis as any).fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "deepseek-v4.1-flash-free",
+              name: "DeepSeek V4.1 Flash 1214 Free",
+              type: "chat",
+              modalities: { input: ["text", "image/jpeg", "image/png", "image/gif", "image/webp"] },
+              capabilities: { reasoning: { supported: true, effort: ["low", "high", "max"] } },
+              limit: { context: 200_000, output: 32_000 },
+            },
+            {
+              id: "jev-1.13-free",
+              name: "Jev 1.13",
+              type: "decision",
+              modalities: { input: ["text"], output: ["decision"] },
+              limit: { context: 64_000 },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    try {
+      const reg = new ModelRegistry({ ...loadConfig({}), egressMode: "direct", freeModelsOnly: true } as any, new Logger("none"));
+      await reg.refresh();
+      expect(reg.get("jev-1.13-free")).toBeUndefined();
+      const ds = reg.get("deepseek-v4.1-flash-free")!;
+      expect(ds.reasoningEfforts).toEqual(["low", "high", "max"]);
+      expect((reg.openAIModel(ds) as any).capabilities.reasoning).toEqual({
+        supported: true,
+        effort: ["low", "high", "max"],
+      });
+
+      // 3. Anthropic & Responses requests preserve native "max" and align "medium" -> "high" for 1214
+      const aMax = prepareMessages(
+        {
+          model: "deepseek-v4.1-flash-free",
+          max_tokens: 256,
+          output_config: { effort: "max" },
+          messages: [{ role: "user", content: "solve deeply" }],
+        },
+        { cfg, registry: reg, apiKey: "k" },
+      );
+      expect(aMax.reasoningEffort).toBe("max");
+      expect((buildAnthropicChat(aMax, cfg) as any).reasoning_effort).toBe("max");
+
+      const aAdaptive = prepareMessages(
+        {
+          model: "deepseek-v4.1-flash-free",
+          max_tokens: 256,
+          thinking: { type: "adaptive" },
+          messages: [{ role: "user", content: "think" }],
+        },
+        { cfg, registry: reg, apiKey: "k" },
+      );
+      expect(aAdaptive.reasoningEffort).toBe("high");
+      expect((buildAnthropicChat(aAdaptive, cfg) as any).reasoning_effort).toBe("high");
+
+      const rXhigh = prepareResponses(
+        {
+          model: "deepseek-v4.1-flash-free",
+          input: "hard task",
+          reasoning: { effort: "xhigh" },
+        },
+        { cfg, registry: reg, store: { getResponse: () => null, getConversationItems: () => [] } as any, apiKey: "k" },
+      );
+      expect(rXhigh.reasoningEffort).toBe("max");
+      expect((buildResponsesChat(rXhigh, cfg) as any).reasoning_effort).toBe("max");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

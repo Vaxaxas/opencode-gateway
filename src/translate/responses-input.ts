@@ -1,5 +1,5 @@
 import type { Config } from "../config.ts";
-import type { ModelInfo, ModelRegistry } from "../models.ts";
+import { resolveModelReasoningEffort, type ModelInfo, type ModelRegistry } from "../models.ts";
 import type { Store, StoredResponse } from "../store.ts";
 import type { ChatMessage, ChatTool } from "../upstream/types.ts";
 import { badRequest, notFound, unsupported } from "../util/errors.ts";
@@ -468,13 +468,15 @@ function convertFormat(body: Record<string, any>): Record<string, unknown> | nul
   throw unsupported(`text.format type '${f.type}' is not supported`, "text.format");
 }
 
-function convertReasoning(body: Record<string, any>): { effort: string | null; want: boolean } {
+function convertReasoning(
+  body: Record<string, any>,
+  supportedEfforts?: readonly string[],
+): { effort: string | null; want: boolean } {
   const r = asRecord(body.reasoning);
   if (!r) return { effort: null, want: false };
   const effortRaw = typeof r.effort === "string" ? r.effort : null;
-  const effort =
-    effortRaw === "xhigh" ? "high" : effortRaw === "minimal" ? "low" : effortRaw;
-  const want = !!(r.summary || r.effort || r.generate_summary);
+  const effort = resolveModelReasoningEffort(effortRaw, supportedEfforts);
+  const want = !!(r.summary || (effort && effort !== "none") || r.generate_summary);
   return { effort, want };
 }
 
@@ -572,7 +574,7 @@ export function prepareResponses(body: Record<string, any>, opts: PrepareOptions
     toolChoice,
     cfg: opts.cfg,
   });
-  const reasoning = convertReasoning(body);
+  const reasoning = convertReasoning(body, info.reasoningEfforts);
   const text = asRecord(body.text) ?? null;
 
   const rawMax = Number(body.max_output_tokens ?? 0);

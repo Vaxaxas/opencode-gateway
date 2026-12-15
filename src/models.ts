@@ -11,22 +11,108 @@ export interface ModelInfo {
   tools: boolean;
   vision: boolean;
   reasoning: boolean;
+  reasoningEfforts?: string[];
   raw: Record<string, unknown>;
 }
 
-const FALLBACK_FREE_MODELS = [
-  "big-pickle",
-  "deepseek-v4.1-flash-free",
-  "flint-v1.1-free",
-  "hy4-flash-free",
-  "iceman-free",
-  "mimo-v2.6-flash-free",
-  "muse-ember-1.1-free",
-  "nemotron-3.5-lightning-free",
-  "nemotron-3.5-super-vl-free",
-  "seaglass-alpha-free",
-  "subq-savant-1.4-free",
-  "tidepool-alpha-free",
+const EFFORT_RANK = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * Align a requested reasoning effort level with the target model's declared
+ * `capabilities.reasoning.effort` list. Preserves native values such as `max`
+ * or `xhigh` when supported, avoids emitting undeclared levels (e.g. `medium`
+ * on models that only accept `low | high | max`), and falls back to OpenAI's
+ * standard `low | medium | high` set when the model omits an explicit list.
+ */
+export function resolveModelReasoningEffort(
+  requested: string | null | undefined,
+  supported?: readonly string[],
+): string | null {
+  if (!requested) return null;
+  const norm = requested.trim().toLowerCase();
+  if (!norm) return null;
+
+  if (!supported || supported.length === 0) {
+    if (norm === "none") return null;
+    if (norm === "minimal") return "low";
+    if (norm === "xhigh" || norm === "max") return "high";
+    return norm;
+  }
+
+  const allowed = supported.map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (allowed.includes(norm)) return norm;
+  if (norm === "none") return null;
+
+  const nonNone = allowed.filter((s) => s !== "none");
+  if (nonNone.length === 0) return null;
+
+  const reqIdx = EFFORT_RANK.indexOf(norm as (typeof EFFORT_RANK)[number]);
+  if (reqIdx === -1) return nonNone[0]!;
+
+  // Find nearest supported non-none tier; break ties upward so we don't under-reason.
+  let best = nonNone[0]!;
+  let bestDist = Infinity;
+  let bestIdx = -1;
+  for (const cand of nonNone) {
+    const idx = EFFORT_RANK.indexOf(cand as (typeof EFFORT_RANK)[number]);
+    if (idx === -1) continue;
+    const dist = Math.abs(idx - reqIdx);
+    if (dist < bestDist || (dist === bestDist && idx > bestIdx)) {
+      best = cand;
+      bestDist = dist;
+      bestIdx = idx;
+    }
+  }
+  return best;
+}
+
+const FALLBACK_FREE_MODELS: Array<Record<string, any>> = [
+  { id: "big-pickle", name: "Big Pickle", limit: { context: 200_000, output: 32_000 }, capabilities: { reasoning: { supported: true } } },
+  {
+    id: "deepseek-v4.1-flash-free",
+    name: "DeepSeek V4.1 Flash 1214 Free",
+    modalities: { input: ["text", "image/jpeg", "image/png", "image/gif", "image/webp"] },
+    limit: { context: 200_000, output: 32_000 },
+    capabilities: { reasoning: { supported: true, effort: ["low", "high", "max"] } },
+  },
+  { id: "flint-v1.1-free", name: "flint-v1.1-free", limit: { context: 262_144, output: 262_144 }, capabilities: { reasoning: { supported: true } } },
+  {
+    id: "hy4-flash-free",
+    name: "hy4-flash-free",
+    modalities: { input: ["text", "image/jpeg", "image/png", "image/webp", "image/gif"] },
+    limit: { context: 1_048_576, output: 65_536 },
+    capabilities: { reasoning: { supported: true, effort: ["none", "high"] } },
+  },
+  { id: "iceman-free", name: "iceman-free", limit: { context: 262_144, output: 131_072 }, capabilities: { reasoning: { supported: true } } },
+  {
+    id: "mimo-v2.6-flash-free",
+    name: "mimo-v2.6-flash-free",
+    modalities: { input: ["text", "image/jpeg", "image/png", "image/gif", "image/webp"] },
+    limit: { context: 200_000, output: 32_000 },
+    capabilities: { reasoning: { supported: true } },
+  },
+  {
+    id: "muse-ember-1.1-free",
+    name: "muse-ember-1.1-free",
+    modalities: { input: ["text", "image/jpeg", "image/png", "image/gif", "image/webp"] },
+    limit: { context: 1_048_576, output: 270_000 },
+    capabilities: { reasoning: { supported: true, effort: ["minimal", "low", "medium", "high", "xhigh", "max"] } },
+  },
+  { id: "nemotron-3.5-lightning-free", name: "nemotron-3.5-lightning-free", limit: { context: 262_144, output: 262_144 }, capabilities: { reasoning: { supported: true } } },
+  {
+    id: "nemotron-3.5-super-vl-free",
+    name: "nemotron-3.5-super-vl-free",
+    modalities: { input: ["text", "image/jpeg", "image/png"] },
+    limit: { context: 1_048_576, output: 131_072 },
+    capabilities: { reasoning: { supported: true, effort: ["none", "minimal", "low", "medium", "high", "xhigh"] } },
+  },
+  {
+    id: "subq-savant-1.4-free",
+    name: "subq-savant-1.4-free",
+    modalities: { input: ["text", "image/png", "image/jpeg", "image/webp"] },
+    limit: { context: 4_194_304, output: 4_194_304 },
+    capabilities: { reasoning: { supported: true, effort: ["low", "high", "max"] } },
+  },
 ];
 
 function isFree(id: string): boolean {
@@ -41,6 +127,9 @@ function toModelInfo(raw: Record<string, any>): ModelInfo {
     : Array.isArray(caps.input)
       ? caps.input
       : ["text"];
+  const rawEfforts = Array.isArray(caps.reasoning?.effort)
+    ? caps.reasoning.effort.map((e: unknown) => String(e ?? "").trim().toLowerCase()).filter(Boolean)
+    : undefined;
   return {
     id: String(raw.id),
     name: String(raw.name ?? raw.id),
@@ -52,6 +141,7 @@ function toModelInfo(raw: Record<string, any>): ModelInfo {
       return s === "image" || s.startsWith("image/");
     }),
     reasoning: !!(caps.reasoning?.supported ?? raw.reasoning),
+    ...(rawEfforts && rawEfforts.length > 0 ? { reasoningEfforts: rawEfforts } : {}),
     raw,
   };
 }
@@ -72,16 +162,8 @@ export class ModelRegistry {
     private readonly getProxyUrls?: () => string[],
     private readonly fetchTimeoutMs = 10_000,
   ) {
-    for (const id of FALLBACK_FREE_MODELS) {
-      this.models.set(
-        id,
-        toModelInfo({
-          id,
-          name: id,
-          ...(/-vl-/i.test(id) ? { modalities: { input: ["text", "image"] } } : {}),
-          limit: { context: 128_000, output: 32_000 },
-        }),
-      );
+    for (const raw of FALLBACK_FREE_MODELS) {
+      this.models.set(String(raw.id), toModelInfo(raw));
     }
   }
 
@@ -186,6 +268,7 @@ export class ModelRegistry {
       const next = new Map<string, ModelInfo>();
       for (const raw of data) {
         if (!raw?.id) continue;
+        if (raw.type && raw.type !== "chat") continue;
         const id = String(raw.id);
         if (this.cfg.freeModelsOnly && !isFree(id)) continue;
         next.set(id, toModelInfo(raw));
@@ -268,7 +351,10 @@ export class ModelRegistry {
         tools: m.tools,
         input: m.vision ? ["text", "image"] : ["text"],
         output: ["text"],
-        reasoning: { supported: m.reasoning },
+        reasoning: {
+          supported: m.reasoning,
+          ...(m.reasoningEfforts?.length ? { effort: m.reasoningEfforts } : {}),
+        },
       },
       limit: { context: m.context, output: m.output },
     };
