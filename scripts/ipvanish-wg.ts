@@ -508,6 +508,9 @@ async function serve(): Promise<void> {
       proc = Bun.spawn([bin, "-c", conf], {
         stdout: "ignore",
         stderr: "inherit",
+        // Default GOMAXPROCS=1 per single-tunnel wireproxy child so dozens of
+        // tunnels stay well under container cgroup pids.max thread limits.
+        env: { GOMAXPROCS: "1", ...process.env },
       });
     } catch (err) {
       const waitMs = scheduleRestart(conf, currentDelayMs, 0);
