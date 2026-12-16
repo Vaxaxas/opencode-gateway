@@ -292,12 +292,16 @@ export function renderAdminConsoleHtml(): string {
       const totalRequestsToday = routes.reduce((acc, r) => acc + (r.requestsToday || 0), 0);
       const blockedCount = routes.filter((r) => !!r.blockedUntil).length;
 
+      const rpmCapText = cfg.routeRpm > 0 ? cfg.routeRpm + " RPM" : "無 RPM 上限";
+      const concCapText = cfg.maxConcurrentPerRoute > 0 ? cfg.maxConcurrentPerRoute + " 併發" : "無併發上限";
+      const rateLimitSummary =
+        cfg.routeRpm <= 0 && cfg.maxConcurrentPerRoute <= 0 ? "無限制（單人模式）" : rpmCapText + " / " + concCapText;
       $("summaryGrid").innerHTML = [
         ["可用出口 / 總出口", healthyCount + " / " + routes.length],
         ["今日請求 / 額度封鎖", totalRequestsToday + " / " + blockedCount],
         ["24h 總請求 / 錯誤", (usage.requests24h ?? 0) + " / " + (usage.errors24h ?? 0)],
         ["24h 平均延遲", usage.avgLatencyMs != null ? usage.avgLatencyMs + " ms" : "-"],
-        ["單出口限速", (cfg.routeRpm ?? "-") + " RPM / " + (cfg.maxConcurrentPerRoute ?? "-") + " 併發"],
+        ["單出口限速", rateLimitSummary],
         ["額度策略", "上游 429 動態切換（無本地上限）"],
       ].map(([k, v]) => '<div class="stat"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + "</div></div>").join("");
 
@@ -306,6 +310,7 @@ export function renderAdminConsoleHtml(): string {
         const statusText = r.blockedUntil ? "quota blocked" : r.cooldownUntil ? "cooldown" : (r.healthy || "unknown");
         const lat = r.ewmaLatencyMs ?? r.latencyMs;
         const limitAt = r.blockedUntil || r.cooldownUntil;
+        const rpmCap = cfg.routeRpm > 0 ? cfg.routeRpm : "無限";
         return "<tr>"
           + '<td class="mono">' + esc(r.id) + "</td>"
           + '<td class="mono">T' + esc(r.tier ?? 1) + "</td>"
@@ -314,7 +319,7 @@ export function renderAdminConsoleHtml(): string {
           + '<td><span class="badge ' + cls + '">' + esc(statusText) + "</span></td>"
           + '<td class="mono">' + (lat != null ? esc(lat + " ms") : "-") + "</td>"
           + '<td class="mono">' + esc((r.active ?? 0) + " / " + (r.sessions ?? 0)) + "</td>"
-          + '<td class="mono">' + esc((r.rpm ?? 0) + " / " + (cfg.routeRpm ?? "-")) + "</td>"
+          + '<td class="mono">' + esc((r.rpm ?? 0) + " / " + rpmCap) + "</td>"
           + '<td class="mono">' + esc(r.requestsToday ?? 0) + "</td>"
           + '<td class="mono">' + esc(fmtIso(limitAt)) + "</td>"
           + '<td class="err-text">' + esc(r.lastError || "") + "</td>"

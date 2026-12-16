@@ -410,12 +410,15 @@ export function loadConfig(env?: Record<string, string | undefined>): Config {
     probeFailureThreshold: Math.max(1, num(effectiveEnv, "PROBE_FAILURE_THRESHOLD", 2)),
     quarantineMs: num(effectiveEnv, "QUARANTINE_MS", 60_000),
     maxAttempts: num(effectiveEnv, "MAX_ATTEMPTS", 3),
-    maxConcurrentPerRoute: isolationMode === "strict" ? 1 : num(effectiveEnv, "MAX_CONCURRENT_PER_ROUTE", 2),
-    maxSessionsPerRoute: isolationMode === "strict" ? 1 : num(effectiveEnv, "MAX_SESSIONS_PER_ROUTE", 8),
+    // Local per-route rate limits default to 0 (disabled / unlimited) for
+    // single-user deployments so the gateway never self-throttles tool loops.
+    // Set any of these > 0 in .env if multi-user per-egress throttling is needed.
+    maxConcurrentPerRoute: isolationMode === "strict" ? 1 : num(effectiveEnv, "MAX_CONCURRENT_PER_ROUTE", 0),
+    maxSessionsPerRoute: isolationMode === "strict" ? 1 : num(effectiveEnv, "MAX_SESSIONS_PER_ROUTE", 0),
     isolationMode,
     sessionTtlMs: num(effectiveEnv, "SESSION_TTL_MS", 12 * 60 * 60 * 1000),
-    routeRpm: num(effectiveEnv, "ROUTE_RPM", 10),
-    minRequestGapMs: num(effectiveEnv, "MIN_REQUEST_GAP_MS", 150),
+    routeRpm: num(effectiveEnv, "ROUTE_RPM", 0),
+    minRequestGapMs: num(effectiveEnv, "MIN_REQUEST_GAP_MS", 0),
     quotaFailover: bool(effectiveEnv, "QUOTA_FAILOVER", true),
     lockCountry: bool(effectiveEnv, "LOCK_COUNTRY", true),
     acquireWaitMs: Math.max(0, num(effectiveEnv, "ACQUIRE_WAIT_MS", 2500)),

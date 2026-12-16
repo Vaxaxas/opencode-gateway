@@ -97,20 +97,20 @@ export function isRouteUsable(route: Route, ctx: UsabilityContext): UsableCheck 
       waitMs: quotaBlockedUntil - now,
     };
   }
-  if (route.active >= cfg.maxConcurrentPerRoute) {
+  // A value <= 0 disables local concurrency throttling (single-user unlimited mode).
+  if (cfg.maxConcurrentPerRoute > 0 && route.active >= cfg.maxConcurrentPerRoute) {
     return { ok: false, reason: "concurrency", waitMs: 150 };
   }
-  // Check RPM before session-slot limits so balanced LRU eviction never
-  // discards an idle session on a route that is already RPM-exhausted.
+  // Always prune the 60s RPM window for telemetry; only enforce when routeRpm > 0.
   const rpm = pruneRpmWindow(route, now);
-  if (rpm >= cfg.routeRpm) {
+  if (cfg.routeRpm > 0 && rpm >= cfg.routeRpm) {
     const oldest = route.rpm[0] ?? now;
     return { ok: false, reason: "rpm", waitMs: Math.max(100, oldest + 60_000 - now) };
   }
   // Pinned sessions already own an affinity slot on their route; checking
   // maxSessionsPerRoute against them would fail when another session holds
-  // a sibling slot or when limits change across reloads.
-  if (!isPinned) {
+  // a sibling slot or when limits change across reloads. <= 0 disables slot caps.
+  if (!isPinned && cfg.maxSessionsPerRoute > 0) {
     if (sessionCount >= cfg.maxSessionsPerRoute) {
       return { ok: false, reason: "sessions", waitMs: 500 };
     }
@@ -167,7 +167,7 @@ export function updateEwmaLatency(prev: number | null, sampleMs: number, alpha =
 export function scoreRoute(m: RouteMetrics, cfg: ScoringConfig): number {
   const latencyMs = Math.min(m.ewmaLatencyMs ?? 1500, 15_000);
   const activePenalty = m.active * 400;
-  const rpmPenalty = (m.rpm / Math.max(1, cfg.routeRpm)) * 300;
+  const rpmPenalty = cfg.routeRpm > 0 ? (m.rpm / cfg.routeRpm) * 300 : 0;
   const sessionPenalty = m.sessions * 40 + m.sameIpSessions * 20;
   const usageSpreadPenalty = Math.min(250, Math.max(0, m.requestsToday));
   const tierPenalty = Math.max(0, m.tier - 1) * 250;

@@ -839,7 +839,7 @@ describe("admin console", () => {
       const state2 = (await (
         await reloadApp.fetch(new Request("http://local/admin/state", { headers: { "x-admin-token": "test-admin" } }))
       ).json()) as any;
-      expect(state2.config.routeRpm).toBe(10);
+      expect(state2.config.routeRpm).toBe(0);
       expect(state2.config.maxConcurrentPerRoute).toBe(7);
     } finally {
       reloadApp.close();

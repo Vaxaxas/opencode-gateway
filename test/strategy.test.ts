@@ -161,4 +161,46 @@ describe("routing strategy", () => {
       }),
     ).toBe(true);
   });
+
+  test("0 values disable routeRpm, maxConcurrentPerRoute, and maxSessionsPerRoute limits", () => {
+    const now = Date.now();
+    const busy = makeRoute({
+      active: 50,
+      rpm: Array.from({ length: 100 }, (_, i) => now - i * 100),
+    });
+    const check = isRouteUsable(busy, {
+      cfg: {
+        probeFailureThreshold: 2,
+        probeIntervalMs: 0,
+        maxConcurrentPerRoute: 0,
+        maxSessionsPerRoute: 0,
+        routeRpm: 0,
+      },
+      now,
+      isPinned: false,
+      quotaBlockedUntil: 0,
+      sessionCount: 200,
+      sameIpSessionCount: 200,
+    });
+    expect(check).toEqual({ ok: true, halfOpen: false });
+    expect(
+      scoreRoute(
+        {
+          tier: 1,
+          sessions: 0,
+          sameIpSessions: 0,
+          active: 0,
+          rpm: 100,
+          requestsToday: 0,
+          ewmaLatencyMs: 100,
+          health: "healthy",
+          failures: 0,
+          probeFailures: 0,
+          isHalfOpen: false,
+          needsEviction: false,
+        },
+        { routeRpm: 0 },
+      ),
+    ).toBe(100);
+  });
 });
