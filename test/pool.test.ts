@@ -2387,4 +2387,127 @@ describe("egress pool", () => {
       store.close();
     }
   });
+
+  test("rotates upstream x-opencode-session epoch on per-session quota 429 without blocking healthy egress IP, and fails over only if fresh epoch also hits 429", async () => {
+    const origFetch = globalThis.fetch;
+    const store = new Store(":memory:");
+    try {
+      const exhaustedSessions = new Set<string>();
+      let ip1Exhausted = false;
+      const wireCalls: Array<{ proxy: string; session: string; project: string }> = [];
+
+      (globalThis as any).fetch = async (_url: string, init: any) => {
+        const h = init.headers as Record<string, string>;
+        const proxy = String(init.proxy?.url ?? "direct");
+        const session = h["x-opencode-session"] ?? "";
+        const project = h["x-opencode-project"] ?? "";
+        wireCalls.push({ proxy, session, project });
+
+        if ((proxy.endsWith("19991") && ip1Exhausted) || exhaustedSessions.has(session)) {
+          return new Response(
+            JSON.stringify({ type: "error", error: { type: "FreeUsageLimitError", message: "Free usage limit reached" } }),
+            { status: 429, headers: { "content-type": "application/json", "retry-after": "3800" } },
+          );
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      };
+
+      const cfg = {
+        ...testConfig(),
+        egressMode: "proxy_only" as const,
+        allowDirect: false,
+        probeIntervalMs: 0,
+        minRequestGapMs: 0,
+        routeRpm: 0,
+        maxConcurrentPerRoute: 0,
+        maxSessionsPerRoute: 0,
+        proxies: [
+          { id: "p1", label: "p1", url: "http://127.0.0.1:19991", country: "SG" },
+          { id: "p2", label: "p2", url: "http://127.0.0.1:19992", country: "JP" },
+        ],
+      };
+      const pool = new EgressPool(cfg as any, store, new Logger("none"));
+      const [r1, r2] = pool.list() as [any, any];
+      r1.egressIp = "198.51.100.91";
+      r1.egressKey = "v4:198.51.100.91";
+      r1.latencyMs = 15;
+      r1.ewmaLatencyMs = 15;
+      r1.health = "healthy";
+      r2.egressIp = "198.51.100.92";
+      r2.egressKey = "v4:198.51.100.92";
+      r2.latencyMs = 120;
+      r2.ewmaLatencyMs = 120;
+      r2.health = "healthy";
+
+      const runner = new UpstreamRunner(cfg as any, pool, new Logger("none"));
+      const createdAt = 1_797_366_000_000;
+      const runTurn = async () => {
+        const chunks: string[] = [];
+        for await (const ev of runner.stream(
+          {
+            baseUrl: "http://127.0.0.1:9/v1",
+            body: {
+              model: "m",
+              stream: true,
+              messages: [{ role: "system", content: "<env>\n  Working directory: .\n</env>" }],
+              tools: ["edit", "glob", "grep", "read", "shell"].map((name) => ({ type: "function", function: { name } })),
+            },
+            sessionCreatedAt: createdAt,
+            projectId: mintProjectId("session:s-epoch"),
+            apiKey: "public",
+            userAgent: "opencode/latest/2.4.3/cli",
+            headerTimeoutMs: 5000,
+            chunkTimeoutMs: 5000,
+            totalTimeoutMs: 5000,
+          },
+          { sessionKey: "s-epoch", model: "m", allowQuotaFailover: true },
+        )) {
+          if (ev.type === "text") chunks.push(ev.text);
+        }
+        return chunks.join("");
+      };
+
+      // Turn 1 succeeds on p1 (epoch 0).
+      expect(await runTurn()).toBe("ok");
+      expect(wireCalls).toHaveLength(1);
+      const ep0Session = wireCalls[0]!.session;
+
+      // Upstream marks ep0Session exhausted (per-session rolling 1h limit), while p1 IP itself is healthy.
+      exhaustedSessions.add(ep0Session);
+
+      // Turn 2 hits 429 on ep0Session -> rotates to epoch 1 on the SAME p1 IP -> succeeds without parking p1!
+      expect(await runTurn()).toBe("ok");
+      expect(wireCalls).toHaveLength(3);
+      expect(wireCalls[1]!.proxy).toBe("http://127.0.0.1:19991");
+      expect(wireCalls[1]!.session).toBe(ep0Session);
+      expect(wireCalls[2]!.proxy).toBe("http://127.0.0.1:19991");
+      expect(wireCalls[2]!.session).not.toBe(ep0Session);
+      expect(wireCalls[2]!.session.slice(4, 16)).not.toBe(ep0Session.slice(4, 16));
+      const ep1Session = wireCalls[2]!.session;
+      const p1Stats = (pool.stats() as any).routes.find((r: any) => r.id === "p1");
+      expect(p1Stats.blockedUntil).toBeNull();
+
+      // Turn 3 continues directly on ep1Session without retrying ep0Session.
+      expect(await runTurn()).toBe("ok");
+      expect(wireCalls).toHaveLength(4);
+      expect(wireCalls[3]!.session).toBe(ep1Session);
+
+      // Now p1's IP itself is genuinely exhausted -> rotating ep1 -> ep2 on p1 ALSO gets 429 -> parks p1 and fails over to p2!
+      ip1Exhausted = true;
+      expect(await runTurn()).toBe("ok");
+      expect(wireCalls).toHaveLength(7); // ep1 on p1 (429) -> ep2 on p1 (429, parks p1) -> p2 (200)
+      expect(wireCalls[4]!.proxy).toBe("http://127.0.0.1:19991");
+      expect(wireCalls[5]!.proxy).toBe("http://127.0.0.1:19991");
+      expect(wireCalls[5]!.session).not.toBe(ep1Session);
+      expect(wireCalls[6]!.proxy).toBe("http://127.0.0.1:19992");
+      const p1StatsAfter = (pool.stats() as any).routes.find((r: any) => r.id === "p1");
+      expect(p1StatsAfter.blockedUntil).toBeTruthy();
+    } finally {
+      globalThis.fetch = origFetch;
+      store.close();
+    }
+  });
 });

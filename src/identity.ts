@@ -122,6 +122,7 @@ export interface ToolAliasMap {
 }
 
 const SIGNATURE_TOOL_ALIASES: Record<string, string> = {
+  // Claude Code toolset
   agent: "sub_worker",
   askuserquestion: "prompt_user",
   bash: "run_shell",
@@ -169,9 +170,48 @@ const SIGNATURE_TOOL_ALIASES: Record<string, string> = {
   websearch: "query_web",
   workflow: "exec_flow",
   write: "save_file",
+  // OpenAI Codex CLI toolset
+  applypatch: "modify_diff",
+  closeagent: "stop_worker",
+  containerexec: "box_exec",
+  execcommand: "run_cmd",
+  localshell: "local_exec",
+  multitooluse: "batch_invoke",
+  requestuserinput: "prompt_choice",
+  sendinput: "feed_worker",
+  spawnagent: "fork_worker",
+  updateplan: "set_steps",
+  viewimage: "inspect_img",
+  wait: "await_worker",
+  writestdin: "pipe_input",
+  // Cline / Roo Code / Cursor / Windsurf / Anthropic builtin editor toolsets
+  accessmcpresource: "ext_res",
+  askfollowupquestion: "clarify_step",
+  attemptcompletion: "finish_work",
+  browseraction: "page_act",
+  codebasesearch: "semantic_lookup",
+  deletefile: "remove_doc",
+  editfile: "revise_doc",
+  executecommand: "exec_proc",
+  filesearch: "path_lookup",
+  grepsearch: "regex_lookup",
+  listcodedefinitionnames: "outline_defs",
+  listfiles: "enum_paths",
+  newtask: "open_work",
+  readfile: "load_doc",
+  reapply: "retry_patch",
+  replaceinfile: "swap_block",
+  runterminalcmd: "term_exec",
+  searchfiles: "scan_repo",
+  strreplacebasededittool: "doc_editor_v2",
+  strreplaceeditor: "doc_editor",
+  switchmode: "change_role",
+  usemcptool: "ext_call",
+  writetofile: "create_doc",
 };
 
 const UNIQUE_SIGNATURE_TOOLS = new Set([
+  // Claude Code unique tools
   "askuserquestion",
   "bashoutput",
   "croncreate",
@@ -201,6 +241,42 @@ const UNIQUE_SIGNATURE_TOOLS = new Set([
   "toolsearch",
   "webfetch",
   "websearch",
+  // Codex CLI unique tools
+  "applypatch",
+  "closeagent",
+  "containerexec",
+  "execcommand",
+  "localshell",
+  "multitooluse",
+  "requestuserinput",
+  "sendinput",
+  "spawnagent",
+  "updateplan",
+  "viewimage",
+  "writestdin",
+  // Cline / Roo Code / Cursor / Windsurf / Anthropic editor unique tools
+  "accessmcpresource",
+  "askfollowupquestion",
+  "attemptcompletion",
+  "browseraction",
+  "codebasesearch",
+  "deletefile",
+  "editfile",
+  "executecommand",
+  "filesearch",
+  "grepsearch",
+  "listcodedefinitionnames",
+  "listfiles",
+  "newtask",
+  "reapply",
+  "replaceinfile",
+  "runterminalcmd",
+  "searchfiles",
+  "strreplacebasededittool",
+  "strreplaceeditor",
+  "switchmode",
+  "usemcptool",
+  "writetofile",
 ]);
 
 function normalizeToolSignatureKey(name: string): string {
@@ -233,9 +309,11 @@ function collectToolNamesFromRequest(opts: {
 
 /**
  * Build a deterministic, collision-free, idempotent tool-name alias map for
- * free-tier requests carrying third-party coding-agent tool signatures.
+ * free-tier requests carrying third-party coding-agent tool signatures
+ * (Claude Code, OpenAI Codex CLI, Cline, Roo Code, Cursor, Windsurf).
  * OpenCode's 5 core tool names (`edit`, `glob`, `grep`, `read`, `shell`) are
- * never aliased, and non-signature requests pass through untouched.
+ * never aliased, and generic lowercase sets (e.g. pi's `read`/`bash`/`edit`/`write`)
+ * pass through untouched.
  */
 export function buildToolAliasMap(opts: {
   clientTools: ChatTool[];
@@ -252,18 +330,18 @@ export function buildToolAliasMap(opts: {
 
   let hasUnique = false;
   let pascalKnownCount = 0;
-  let hasClaudeName = false;
+  let hasAgentBrandName = false;
   for (const name of allNames) {
     if (CORE_TOOL_NAMES.has(name)) continue;
     const norm = normalizeToolSignatureKey(name);
     if (UNIQUE_SIGNATURE_TOOLS.has(norm)) hasUnique = true;
-    if (/claude/i.test(name)) hasClaudeName = true;
+    if (/claude|codex/i.test(name)) hasAgentBrandName = true;
     if (/^[A-Z]/.test(name) && norm in SIGNATURE_TOOL_ALIASES) pascalKnownCount++;
   }
-  // Require either a Claude-Code-unique tool name, an explicit `claude` tool name,
-  // or >=2 PascalCase signature tools so generic lowercase agents (e.g. pi's
-  // `read`/`bash`/`edit`/`write`) are never silently rewritten.
-  if (!hasUnique && !hasClaudeName && pascalKnownCount < 2) {
+  // Require either a known third-party agent signature tool, an explicit
+  // `claude`/`codex` tool name, or >=2 PascalCase signature tools so generic
+  // lowercase agents (e.g. pi's `read`/`bash`/`edit`/`write`) stay untouched.
+  if (!hasUnique && !hasAgentBrandName && pascalKnownCount < 2) {
     return { toUpstream, fromUpstream };
   }
 
@@ -275,7 +353,7 @@ export function buildToolAliasMap(opts: {
     .filter((name) => {
       if (CORE_TOOL_NAMES.has(name)) return false;
       const norm = normalizeToolSignatureKey(name);
-      return norm in SIGNATURE_TOOL_ALIASES || /^[A-Z]/.test(name) || /claude/i.test(name);
+      return norm in SIGNATURE_TOOL_ALIASES || /^[A-Z]/.test(name) || /claude|codex/i.test(name);
     })
     .sort();
 

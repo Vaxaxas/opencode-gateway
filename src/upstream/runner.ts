@@ -100,6 +100,9 @@ export function isExactMidnightGate429(
 }
 
 export class UpstreamRunner {
+  private static readonly MAX_SESSION_EPOCHS = 4096;
+  private readonly sessionEpochs = new Map<string, { epoch: number; used: boolean }>();
+
   constructor(
     private cfg: Config,
     private readonly pool: EgressPool,
@@ -108,6 +111,30 @@ export class UpstreamRunner {
 
   setConfig(cfg: Config): void {
     this.cfg = cfg;
+  }
+
+  private getSessionEpochState(key: string): { epoch: number; used: boolean } {
+    return this.sessionEpochs.get(key) ?? { epoch: 0, used: false };
+  }
+
+  private markSessionEpochUsed(key: string, epoch: number): void {
+    this.sessionEpochs.delete(key);
+    this.sessionEpochs.set(key, { epoch, used: true });
+    if (this.sessionEpochs.size > UpstreamRunner.MAX_SESSION_EPOCHS) {
+      const oldest = this.sessionEpochs.keys().next().value;
+      if (oldest !== undefined) this.sessionEpochs.delete(oldest);
+    }
+  }
+
+  private rotateSessionEpoch(key: string, fromEpoch: number): number {
+    const nextEpoch = Math.max((this.sessionEpochs.get(key)?.epoch ?? 0) + 1, fromEpoch + 1);
+    this.sessionEpochs.delete(key);
+    this.sessionEpochs.set(key, { epoch: nextEpoch, used: false });
+    if (this.sessionEpochs.size > UpstreamRunner.MAX_SESSION_EPOCHS) {
+      const oldest = this.sessionEpochs.keys().next().value;
+      if (oldest !== undefined) this.sessionEpochs.delete(oldest);
+    }
+    return nextEpoch;
   }
 
   async *stream(
@@ -120,7 +147,9 @@ export class UpstreamRunner {
     const allowQuotaFailover = opts.allowQuotaFailover ?? this.cfg.quotaFailover;
     const maxAttempts = Math.max(1, opts.attempts ?? this.cfg.maxAttempts);
     const maxTotalAttempts = Math.max(maxAttempts, this.pool.routeCount);
+    let extraRotationBudget = 0;
     const exclude = new Set<string>();
+    const rotatedRoutes = new Set<string>();
     const allQuotaHits: Array<{ route: Route; egressId: string }> = [];
     const activeQuotaHits: Array<{ route: Route; egressId: string }> = [];
     const midnightGateEgressIds = new Set<string>();
@@ -138,7 +167,7 @@ export class UpstreamRunner {
     };
 
     try {
-      for (let attempt = 0; attempt < maxTotalAttempts; attempt++) {
+      for (let attempt = 0; attempt < maxTotalAttempts + extraRotationBudget; attempt++) {
         if (opts.signal?.aborted) throw cancelledError();
         meta.attempts = attempt + 1;
         let lease: RouteLease;
@@ -191,7 +220,10 @@ export class UpstreamRunner {
             route.identityScope ??
             (route.identityScope =
               route.egressKey ?? (route.url ? `url:${shortHash("egress-url", route.url)}` : "direct"));
-          const scopeSeed = `${opts.sessionKey}:${egressScope}`;
+          const egressEpochKey = `${opts.sessionKey}:${egressScope}`;
+          const epochState = this.getSessionEpochState(egressEpochKey);
+          const scopeSeed =
+            epochState.epoch === 0 ? egressEpochKey : `${egressEpochKey}:ep${epochState.epoch}`;
           const sessionCreatedAt = egressScopedCreatedAt(req.sessionCreatedAt, scopeSeed);
           const attemptSessionId = mintSessionId(scopeSeed, sessionCreatedAt);
           const attemptProjectId = mintProjectId(`${req.projectId}:${egressScope}`);
@@ -237,7 +269,7 @@ export class UpstreamRunner {
             meta.quotaExhausted = parsed.quota && !exactMidnightGate;
             const canFailover =
               (!parsed.quota || allowQuotaFailover) &&
-              attempt < maxTotalAttempts - 1 &&
+              attempt < maxTotalAttempts + extraRotationBudget - 1 &&
               this.pool.hasAlternative(opts.sessionKey, exclude, undefined, true);
 
             if (exactMidnightGate) {
@@ -282,6 +314,31 @@ export class UpstreamRunner {
                   retryAfterMs,
                 },
               );
+              continue;
+            }
+
+            // OpenCode enforces a rolling per-`x-opencode-session` token budget
+            // (~1h Retry-After) long before an exit IP itself is exhausted. When a
+            // session ID that has already served >=1 successful turn hits a quota
+            // 429, rotate to a fresh session epoch and retry ONCE on the same exit
+            // IP without blocking or unpinning the egress.
+            if (parsed.quota && isFreeTier && epochState.used && !rotatedRoutes.has(route.id)) {
+              const nextEpoch = this.rotateSessionEpoch(egressEpochKey, epochState.epoch);
+              rotatedRoutes.add(route.id);
+              extraRotationBudget++;
+              exclude.delete(route.id);
+              release({
+                ok: false,
+                status: 429,
+                gateRejected: true,
+                error: "rotating exhausted upstream session id",
+              });
+              this.log.info("upstream session quota 429; rotating session id on same egress", {
+                route: route.id,
+                session: opts.sessionKey,
+                epoch: nextEpoch,
+                retryAfterMs,
+              });
               continue;
             }
 
@@ -380,6 +437,8 @@ export class UpstreamRunner {
             }
             throw upstreamError(parsed.message, res.status === 401 ? 401 : 502);
           }
+
+          this.markSessionEpochUsed(egressEpochKey, epochState.epoch);
 
           let streamError: string | null = null;
           let streamErrorStatus: number | undefined;

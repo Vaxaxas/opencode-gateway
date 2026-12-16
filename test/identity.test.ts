@@ -240,6 +240,27 @@ describe("identity", () => {
     expect(buildToolAliasMap({ clientTools: mk(claudeTools), cfg: filterOnlyCfg }).toUpstream.get("NotebookEdit")).toBe(
       "patch_cell",
     );
+
+    // Codex CLI & Cline/Roo snake_case signature toolsets are aliased & restored, while pi's read/bash/edit/write stay untouched.
+    const codexTools = ["exec_command", "write_stdin", "update_plan", "apply_patch", "view_image", "wait"];
+    const codexMap = buildToolAliasMap({ clientTools: mk(codexTools), cfg });
+    expect(codexMap.toUpstream.size).toBe(codexTools.length);
+    for (const orig of codexTools) {
+      const alias = aliasToolToUpstream(orig, codexMap);
+      expect(alias).not.toBe(orig);
+      expect(CORE_TOOL_NAMES.has(alias)).toBe(false);
+      expect(restoreToolName(alias, codexMap)).toBe(orig);
+    }
+
+    const clineTools = ["execute_command", "read_file", "write_to_file", "replace_in_file", "attempt_completion"];
+    const clineMap = buildToolAliasMap({ clientTools: mk(clineTools), cfg });
+    expect(clineMap.toUpstream.size).toBe(clineTools.length);
+    for (const orig of clineTools) {
+      expect(restoreToolName(aliasToolToUpstream(orig, clineMap), clineMap)).toBe(orig);
+    }
+
+    const piTools = ["read", "bash", "edit", "write"];
+    expect(buildToolAliasMap({ clientTools: mk(piTools), cfg }).toUpstream.size).toBe(0);
   });
 });
 
